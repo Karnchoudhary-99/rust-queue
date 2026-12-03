@@ -196,10 +196,21 @@ fn free_port() -> u16 {
     port
 }
 
+/// A spawned `rq-server` that is killed and reaped when dropped, so a
+/// test panic cannot leak a zombie process.
+struct ServerGuard(std::process::Child);
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Spawn a real `rq-server` process on a free port; wait until it
-/// accepts connections. Returns the child process (kill it when done)
-/// and its address.
-fn start_server_process() -> (std::process::Child, std::net::SocketAddr) {
+/// accepts connections. Returns the guard (kill it when done) and its
+/// address.
+fn start_server_process() -> (ServerGuard, std::net::SocketAddr) {
     let port = free_port();
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_rq-server"))
@@ -209,9 +220,10 @@ fn start_server_process() -> (std::process::Child, std::net::SocketAddr) {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn rq-server");
+    let guard = ServerGuard(child);
     for _ in 0..100 {
         if TcpStream::connect(addr).is_ok() {
-            return (child, addr);
+            return (guard, addr);
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -220,7 +232,7 @@ fn start_server_process() -> (std::process::Child, std::net::SocketAddr) {
 
 #[test]
 fn cli_dry_run_consumes_tasks() {
-    let (mut server, addr) = start_server_process();
+    let (_server, addr) = start_server_process();
     let mut client = connect(&addr);
     client.enqueue("jobs", task("cli-1")).expect("enqueue");
     drop(client);
@@ -246,12 +258,11 @@ fn cli_dry_run_consumes_tasks() {
     let mut checker = connect(&addr);
     let status = checker.status("jobs").expect("status");
     assert_eq!((status.queued, status.claimed, status.dead), (0, 0, 0));
-    server.kill().expect("kill server");
 }
 
 #[test]
 fn cli_exec_failure_dead_letters() {
-    let (mut server, addr) = start_server_process();
+    let (_server, addr) = start_server_process();
     let mut client = connect(&addr);
     client
         .enqueue("jobs", task("cli-2").with_max_attempts(1))
@@ -280,7 +291,6 @@ fn cli_exec_failure_dead_letters() {
     let mut checker = connect(&addr);
     let status = checker.status("jobs").expect("status");
     assert_eq!(status.dead, 1);
-    server.kill().expect("kill server");
 }
 
 #[test]
