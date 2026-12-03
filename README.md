@@ -13,7 +13,7 @@ claiming, visibility timeouts, retries with backoff, and dead-lettering.
 - [x] TCP server + wire protocol (enqueue/claim/ack/fail over the network)
 - [x] Worker client library + CLI
 - [x] Delayed + scheduled jobs
-- [ ] Metrics + admin HTTP endpoints
+- [x] Metrics + admin HTTP endpoints
 - [ ] Benchmarks + docs
 
 ## Quick start
@@ -81,6 +81,19 @@ every interval, skip missed runs instead of backfilling, and survive
 restarts in durable mode (`<data-dir>/schedules.json`). See
 [docs/scheduled-jobs.md](docs/scheduled-jobs.md) for the rules and
 honest limitations.
+
+## Metrics + admin HTTP endpoints
+
+```sh
+rq-server --data-dir ./data --admin-addr 127.0.0.1:7879
+curl 127.0.0.1:7879/healthz   # {"status":"ok"}
+curl 127.0.0.1:7879/metrics   # Prometheus text: op counters + per-queue gauges
+curl 127.0.0.1:7879/queues    # JSON queue counts
+```
+
+Off by default; bind to localhost. See
+[docs/metrics.md](docs/metrics.md) for the counter table, a scrape
+example, and the honest limitations (no auth, counters only).
 
 ## Design
 
