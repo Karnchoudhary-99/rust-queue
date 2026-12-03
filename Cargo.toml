@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "rq"
 path = "src/bin/rq.rs"
 
+[[bin]]
+name = "rq-server"
+path = "src/bin/rq-server.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

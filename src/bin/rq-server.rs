@@ -1,0 +1,64 @@
+//! `rq-server` — the rust-queue TCP server.
+//!
+//! ```sh
+//! rq-server                              # in-memory, 127.0.0.1:7878
+//! rq-server --addr 127.0.0.1:9000         # in-memory, custom address
+//! rq-server --data-dir ./data             # durable: queues survive restarts
+//! ```
+//!
+//! Clients speak newline-delimited JSON (see `docs/wire-protocol.md`).
+//! Ctrl-C stops the server; in durable mode every mutation was already
+//! `fsync`ed, so no queued task is lost.
+use rust_queue::Server;
+use std::env;
+use std::process::ExitCode;
+
+fn usage() -> String {
+    "usage: rq-server [--addr <host:port>] [--data-dir <path>]".to_string()
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut addr = "127.0.0.1:7878".to_string();
+    let mut data_dir: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--addr" => {
+                i += 1;
+                addr = args.get(i).ok_or("--addr needs a host:port")?.clone();
+            }
+            "--data-dir" => {
+                i += 1;
+                data_dir = Some(args.get(i).ok_or("--data-dir needs a path")?.clone());
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            other => return Err(format!("unexpected argument: {other}\n{}", usage())),
+        }
+        i += 1;
+    }
+    let server = match &data_dir {
+        Some(dir) => {
+            eprintln!("rq-server: durable mode, data dir {dir}");
+            Server::durable(dir)
+        }
+        None => {
+            eprintln!("rq-server: in-memory mode (tasks vanish on exit)");
+            Server::in_memory()
+        }
+    };
+    server.serve_addr(&addr).map_err(|e| e.to_string())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("rq-server: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
