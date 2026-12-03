@@ -91,8 +91,14 @@ impl Queue {
             let better = match best {
                 None => true,
                 Some(b) => {
+                    // Highest priority first; FIFO by creation time within a
+                    // priority; id as the final tie-break so the choice is
+                    // deterministic even when created_at ties.
                     task.priority > b.priority
                         || (task.priority == b.priority && task.created_at < b.created_at)
+                        || (task.priority == b.priority
+                            && task.created_at == b.created_at
+                            && task.id < b.id)
                 }
             };
             if better {
