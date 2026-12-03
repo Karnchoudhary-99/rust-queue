@@ -10,7 +10,7 @@ claiming, visibility timeouts, retries with backoff, and dead-lettering.
 - [x] Project scaffold (Cargo workspace, README roadmap, license, gitignore, CI)
 - [x] Core queue: enqueue / claim / ack / fail / dead-letter (in-memory)
 - [x] Persistence (append-only log + snapshots)
-- [ ] TCP server + wire protocol (enqueue/claim/ack/fail over the network)
+- [x] TCP server + wire protocol (enqueue/claim/ack/fail over the network)
 - [ ] Worker client library + CLI
 - [ ] Delayed + scheduled jobs
 - [ ] Metrics + admin HTTP endpoints
@@ -37,6 +37,18 @@ applied in memory; `checkpoint` writes an atomic `snapshot.json` and
 truncates the journal. A crash loses at most a torn final journal line,
 which is skipped on reopen. See [docs/persistence.md](docs/persistence.md)
 for the format, recovery procedure, and honest limitations.
+
+## TCP server
+
+```sh
+cargo run --bin rq-server                     # in-memory, 127.0.0.1:7878
+cargo run --bin rq-server -- --data-dir ./data  # durable: queues survive restarts
+```
+
+Clients speak newline-delimited JSON — one request per line, one
+response per line (`ping`, `enqueue`, `claim`, `ack`, `fail`, `status`).
+See [docs/wire-protocol.md](docs/wire-protocol.md) for the full op table
+and a live `nc` example.
 
 ## Design
 

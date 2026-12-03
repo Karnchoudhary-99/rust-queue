@@ -1,0 +1,369 @@
+//! Server tests over real TCP: a server thread on an ephemeral port,
+//! a small NDJSON client, and the full request/response cycle.
+use rust_queue::protocol::{decode_response, encode_request, MAX_LINE_BYTES};
+use rust_queue::{Priority, Request, Response, Server, Task, TaskState};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+
+/// A minimal NDJSON client for the tests.
+struct Client {
+    writer: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl Client {
+    fn connect(addr: &std::net::SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).expect("connect");
+        let reader = BufReader::new(stream.try_clone().expect("clone"));
+        Self {
+            writer: stream,
+            reader,
+        }
+    }
+
+    fn request(&mut self, req: &Request) -> Response {
+        self.writer
+            .write_all(encode_request(req).as_bytes())
+            .expect("write request");
+        self.writer.write_all(b"\n").expect("write newline");
+        self.writer.flush().expect("flush");
+        self.read_response()
+    }
+
+    fn read_response(&mut self) -> Response {
+        let mut line = String::new();
+        let n = self.reader.read_line(&mut line).expect("read response");
+        assert!(n > 0, "server closed the connection");
+        decode_response(&line).expect("parse response")
+    }
+
+    /// Send a raw line (no JSON encoding) and read one raw response line.
+    fn raw(&mut self, line: &str) -> String {
+        self.writer.write_all(line.as_bytes()).expect("write raw");
+        self.writer.write_all(b"\n").expect("write newline");
+        self.writer.flush().expect("flush");
+        let mut out = String::new();
+        self.reader.read_line(&mut out).expect("read raw response");
+        out
+    }
+}
+
+fn start_server(server: Server) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    thread::spawn(move || server.serve(listener).expect("serve"));
+    addr
+}
+
+fn task(id: &str) -> Task {
+    Task::new(id, "q", serde_json::json!({"job": id}))
+}
+
+#[test]
+fn ping_pong_over_tcp() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    assert!(matches!(client.request(&Request::Ping), Response::Pong));
+}
+
+#[test]
+fn enqueue_claim_ack_round_trip() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let enq = client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("low").with_priority(Priority::Low),
+    });
+    assert!(matches!(enq, Response::Enqueued { id, .. } if id == "low"));
+    client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("high").with_priority(Priority::High),
+    });
+
+    // High priority is claimed first even though it was enqueued second.
+    let claimed = client.request(&Request::Claim {
+        queue: "emails".into(),
+        visibility_timeout_secs: 30,
+    });
+    let claimed_id = match claimed {
+        Response::Claimed { task: Some(c), .. } => c.task.id,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(claimed_id, "high");
+
+    let acked = client.request(&Request::Ack {
+        queue: "emails".into(),
+        id: claimed_id,
+    });
+    assert!(matches!(acked, Response::Acked { id, .. } if id == "high"));
+
+    let status = client.request(&Request::Status {
+        queue: "emails".into(),
+    });
+    assert!(matches!(
+        status,
+        Response::Status {
+            queued: 1,
+            claimed: 0,
+            dead: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn claim_empty_queue_returns_none() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let resp = client.request(&Request::Claim {
+        queue: "empty".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(resp, Response::Claimed { task: None, .. }));
+}
+
+#[test]
+fn ack_unknown_task_is_error() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let resp = client.request(&Request::Ack {
+        queue: "q".into(),
+        id: "nope".into(),
+    });
+    assert!(matches!(resp, Response::Error { .. }));
+}
+
+#[test]
+fn duplicate_enqueue_is_error() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("t1"),
+    });
+    let resp = client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("t1"),
+    });
+    assert!(matches!(resp, Response::Error { .. }));
+}
+
+#[test]
+fn fail_retries_then_dead_letters() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("t1").with_max_attempts(1),
+    });
+    let claimed = client.request(&Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
+    let failed = client.request(&Request::Fail {
+        queue: "q".into(),
+        id: "t1".into(),
+        backoff_secs: 0,
+    });
+    assert!(matches!(
+        failed,
+        Response::Failed {
+            state: TaskState::Dead,
+            ..
+        }
+    ));
+    let status = client.request(&Request::Status { queue: "q".into() });
+    assert!(matches!(
+        status,
+        Response::Status {
+            queued: 0,
+            claimed: 0,
+            dead: 1,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn malformed_line_returns_error_and_connection_survives() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let resp = client.raw("this is not json");
+    let parsed = decode_response(&resp).expect("error response parses");
+    assert!(matches!(parsed, Response::Error { .. }));
+    assert!(matches!(client.request(&Request::Ping), Response::Pong));
+}
+
+#[test]
+fn queues_are_isolated() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "a".into(),
+        task: task("t1"),
+    });
+    client.request(&Request::Enqueue {
+        queue: "b".into(),
+        task: task("t2"),
+    });
+    let claimed = client.request(&Request::Claim {
+        queue: "a".into(),
+        visibility_timeout_secs: 30,
+    });
+    match claimed {
+        Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "t1"),
+        other => panic!("unexpected response: {other:?}"),
+    }
+    let status_b = client.request(&Request::Status { queue: "b".into() });
+    assert!(matches!(status_b, Response::Status { queued: 1, .. }));
+}
+
+#[test]
+fn invalid_queue_name_is_rejected() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let resp = client.request(&Request::Enqueue {
+        queue: "../escape".into(),
+        task: task("t1"),
+    });
+    assert!(matches!(resp, Response::Error { .. }));
+}
+
+#[test]
+fn status_of_unknown_queue_is_zero_not_error() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let resp = client.request(&Request::Status {
+        queue: "never-seen".into(),
+    });
+    assert!(matches!(
+        resp,
+        Response::Status {
+            queued: 0,
+            claimed: 0,
+            dead: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn concurrent_clients_enqueue_safely() {
+    let addr = start_server(Server::in_memory());
+    let mut handles = Vec::new();
+    for i in 0..5 {
+        let addr = addr;
+        handles.push(thread::spawn(move || {
+            let mut client = Client::connect(&addr);
+            client.request(&Request::Enqueue {
+                queue: "shared".into(),
+                task: task(&format!("t{i}")),
+            });
+        }));
+    }
+    for h in handles {
+        h.join().expect("client thread");
+    }
+    let mut client = Client::connect(&addr);
+    let status = client.request(&Request::Status {
+        queue: "shared".into(),
+    });
+    assert!(matches!(status, Response::Status { queued: 5, .. }));
+}
+
+#[test]
+fn oversized_line_is_rejected_and_connection_closes() {
+    let addr = start_server(Server::in_memory());
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    // One line, no newline, over the limit: the server must answer with
+    // an error and then close, not grow an unbounded buffer.
+    let big = "x".repeat(MAX_LINE_BYTES + 16);
+    stream.write_all(big.as_bytes()).expect("write big line");
+    stream.flush().expect("flush");
+    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read error response");
+    assert!(n > 0, "server closed without an error response");
+    assert!(matches!(
+        decode_response(&line).expect("parse"),
+        Response::Error { .. }
+    ));
+    // The connection is closed after the oversized line.
+    let mut next = String::new();
+    assert_eq!(reader.read_line(&mut next).expect("read eof"), 0);
+}
+
+#[test]
+fn durable_server_survives_kill_and_restart() {
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    // A scratch data dir unique to this test run.
+    let dir = std::env::temp_dir().join(format!("rq-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir_str = dir.to_str().expect("temp dir is utf-8").to_string();
+
+    // A free port, picked by binding to :0 first.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+
+    fn start_server_process(port: u16, dir: &str) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_rq-server"))
+            .args(["--addr", &format!("127.0.0.1:{port}"), "--data-dir", dir])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn rq-server")
+    }
+
+    fn wait_for_server(addr: &std::net::SocketAddr) {
+        for _ in 0..100 {
+            if TcpStream::connect(addr).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("rq-server did not start listening on {addr}");
+    }
+
+    let mut child = start_server_process(port, &dir_str);
+    wait_for_server(&addr);
+    {
+        let mut client = Client::connect(&addr);
+        client.request(&Request::Enqueue {
+            queue: "jobs".into(),
+            task: task("survivor"),
+        });
+        let status = client.request(&Request::Status {
+            queue: "jobs".into(),
+        });
+        assert!(matches!(status, Response::Status { queued: 1, .. }));
+    }
+    // Hard kill: no graceful shutdown, no flush on exit — the journal
+    // fsync on every mutation is what must save the task.
+    child.kill().expect("kill rq-server");
+    child.wait().expect("wait");
+
+    let mut child2 = start_server_process(port, &dir_str);
+    wait_for_server(&addr);
+    {
+        let mut client = Client::connect(&addr);
+        let claimed = client.request(&Request::Claim {
+            queue: "jobs".into(),
+            visibility_timeout_secs: 30,
+        });
+        match claimed {
+            Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "survivor"),
+            other => panic!("task did not survive restart: {other:?}"),
+        }
+    }
+    child2.kill().expect("kill rq-server (2nd)");
+    child2.wait().expect("wait (2nd)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
