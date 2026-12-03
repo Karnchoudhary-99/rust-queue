@@ -14,7 +14,7 @@ claiming, visibility timeouts, retries with backoff, and dead-lettering.
 - [x] Worker client library + CLI
 - [x] Delayed + scheduled jobs
 - [x] Metrics + admin HTTP endpoints
-- [ ] Benchmarks + docs
+- [x] Benchmarks + docs
 
 ## Quick start
 
@@ -94,6 +94,31 @@ curl 127.0.0.1:7879/queues    # JSON queue counts
 Off by default; bind to localhost. See
 [docs/metrics.md](docs/metrics.md) for the counter table, a scrape
 example, and the honest limitations (no auth, counters only).
+
+## Benchmarks
+
+```sh
+cargo run --release --bin rq-bench                 # full run
+cargo run --release --bin rq-bench -- --quick      # small N, CI-sized
+cargo run --release --bin rq-bench -- --markdown docs/benchmarks.md
+```
+
+Measured 2026-12-03 on this VM (AMD EPYC, 4 cores, rustc 1.99.1):
+
+| Scenario | Ops/s | p50 | p99 |
+| --- | ---: | ---: | ---: |
+| mem enqueue | 1,004,454 | 0.1 us | 4.5 us |
+| mem claim+ack (depth 10,000) | 10,485 | 96.8 us | 270.6 us |
+| durable enqueue (1 fsync/op) | 110,355 | 7.5 us | 35.9 us |
+| tcp enqueue+claim+ack | 9,311 | 110.4 us | 263.4 us |
+
+Two honest findings from the run: claim is an O(queue depth) scan,
+so claim+ack throughput falls as the queue grows (~590k ops/s at
+depth 200 vs ~10.5k ops/s at depth 10,000, both release builds); and
+the first TCP run measured ~62 ms per round-trip until `TCP_NODELAY`
+was enabled on both ends — small NDJSON lines had been hitting the
+Nagle + delayed-ACK interaction. Full table and caveats in
+[docs/benchmarks.md](docs/benchmarks.md).
 
 ## Design
 
