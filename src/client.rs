@@ -85,6 +85,9 @@ impl Client {
     /// in tests so a dead server fails fast instead of hanging the run.
     pub fn connect_timeout(addr: &str, timeout: Duration) -> Result<Self, ClientError> {
         let stream = TcpStream::connect(addr)?;
+        // Match the server: one small NDJSON line each way, so Nagle
+        // would add ~40 ms of delayed-ACK latency per round-trip.
+        stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         let reader = BufReader::new(stream.try_clone()?);

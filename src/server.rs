@@ -471,6 +471,13 @@ impl Server {
 
     /// One client connection: read request lines, write response lines.
     fn serve_conn(&self, stream: TcpStream) {
+        // Small request/response pairs (one NDJSON line each way) hit
+        // the Nagle + delayed-ACK interaction (~40 ms per round-trip
+        // on loopback) unless Nagle is off. This is a latency-critical
+        // path, so disable it; the cost is one small packet per reply.
+        if let Err(e) = stream.set_nodelay(true) {
+            eprintln!("rq-server: set_nodelay: {e}");
+        }
         let reader_stream = match stream.try_clone() {
             Ok(s) => s,
             Err(e) => {
