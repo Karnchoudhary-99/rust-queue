@@ -21,6 +21,7 @@
 use crate::persist::PersistentQueue;
 use crate::protocol::{decode_request, encode_response, Request, Response, MAX_LINE_BYTES};
 use crate::queue::Queue;
+use crate::schedule::ScheduleRegistry;
 use crate::store::{QueueStore, StoreError};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -52,10 +53,11 @@ fn valid_queue_name(name: &str) -> bool {
 type QueueFactory = dyn Fn(&str) -> Result<Box<dyn QueueStore>, StoreError> + Send + Sync;
 
 /// A task-queue server over TCP. Cheap to clone: clones share the same
-/// stores and factory.
+/// stores, factory, and schedules.
 pub struct Server {
     stores: Arc<Mutex<HashMap<String, Box<dyn QueueStore>>>>,
     open: Arc<QueueFactory>,
+    schedules: Arc<Mutex<ScheduleRegistry>>,
 }
 
 impl Clone for Server {
@@ -63,6 +65,7 @@ impl Clone for Server {
         Self {
             stores: Arc::clone(&self.stores),
             open: Arc::clone(&self.open),
+            schedules: Arc::clone(&self.schedules),
         }
     }
 }
@@ -76,6 +79,7 @@ impl Server {
         Self {
             stores: Arc::new(Mutex::new(HashMap::new())),
             open: Arc::new(open),
+            schedules: Arc::new(Mutex::new(ScheduleRegistry::new())),
         }
     }
 
@@ -219,6 +223,53 @@ impl Server {
                         delayed: 0,
                         dead: 0,
                     },
+                }
+            }
+            Request::Schedule {
+                queue,
+                payload,
+                priority,
+                max_attempts,
+                interval_secs,
+            } => {
+                if !valid_queue_name(&queue) {
+                    return Response::Error {
+                        message: format!("invalid queue name: {queue}"),
+                    };
+                }
+                let mut schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
+                match schedules.add(
+                    queue.clone(),
+                    payload,
+                    priority,
+                    max_attempts,
+                    interval_secs,
+                    now,
+                ) {
+                    Ok(schedule) => Response::Scheduled {
+                        id: schedule.id,
+                        queue,
+                        next_run_at: schedule.next_run_at,
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Request::CancelSchedule { id } => {
+                let mut schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
+                if schedules.remove(&id) {
+                    Response::ScheduleCancelled { id }
+                } else {
+                    Response::Error {
+                        message: format!("schedule {id} not found"),
+                    }
+                }
+            }
+            Request::ListSchedules => {
+                let schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
+                Response::Schedules {
+                    schedules: schedules.list(),
                 }
             }
         }
