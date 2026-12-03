@@ -546,3 +546,168 @@ fn schedules_survive_durable_restart() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn server_metrics_count_handled_requests() {
+    let server = Server::in_memory();
+    let enqueue = |id: &str, max_attempts: u32| {
+        server.handle(Request::Enqueue {
+            queue: "q".into(),
+            task: task(id).with_max_attempts(max_attempts),
+            delay_secs: 0,
+        })
+    };
+    assert!(matches!(enqueue("t1", 1), Response::Enqueued { .. }));
+    assert!(matches!(enqueue("t2", 3), Response::Enqueued { .. }));
+    // Claim + fail t1 once: max_attempts 1, so it dead-letters.
+    assert!(matches!(
+        server.handle(Request::Claim {
+            queue: "q".into(),
+            visibility_timeout_secs: 30,
+        }),
+        Response::Claimed { task: Some(_), .. }
+    ));
+    let failed = server.handle(Request::Fail {
+        queue: "q".into(),
+        id: "t1".into(),
+        backoff_secs: 0,
+    });
+    assert!(matches!(
+        failed,
+        Response::Failed {
+            state: TaskState::Dead,
+            ..
+        }
+    ));
+    // Claim + ack t2.
+    let claimed = server.handle(Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    let claimed_id = match claimed {
+        Response::Claimed { task: Some(c), .. } => c.task.id,
+        other => panic!("expected a claim, got {other:?}"),
+    };
+    assert_eq!(claimed_id, "t2");
+    assert!(matches!(
+        server.handle(Request::Ack {
+            queue: "q".into(),
+            id: "t2".into(),
+        }),
+        Response::Acked { .. }
+    ));
+    // One error response, plus a schedule register + cancel.
+    assert!(matches!(
+        server.handle(Request::Ack {
+            queue: "q".into(),
+            id: "nope".into(),
+        }),
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        server.handle(Request::Schedule {
+            queue: "q".into(),
+            payload: serde_json::json!({}),
+            priority: Priority::Normal,
+            max_attempts: 3,
+            interval_secs: 60,
+        }),
+        Response::Scheduled { .. }
+    ));
+    assert!(matches!(
+        server.handle(Request::CancelSchedule {
+            id: "sched-1".into(),
+        }),
+        Response::ScheduleCancelled { .. }
+    ));
+    // Status and ping do not move any counter.
+    server.handle(Request::Status { queue: "q".into() });
+    server.handle(Request::Ping);
+
+    let snap = server.metrics().snapshot();
+    assert_eq!(snap.enqueued, 2);
+    assert_eq!(snap.claimed, 2);
+    assert_eq!(snap.acked, 1);
+    assert_eq!(snap.failed, 1);
+    assert_eq!(snap.dead_lettered, 1);
+    assert_eq!(snap.schedules_registered, 1);
+    assert_eq!(snap.schedules_cancelled, 1);
+    assert_eq!(snap.schedules_fired, 0);
+    assert_eq!(snap.errors, 1);
+}
+
+#[test]
+fn admin_endpoints_live_on_real_server_process() {
+    use std::io::Read;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port()
+    }
+    fn wait_for(addr: &std::net::SocketAddr) {
+        for _ in 0..100 {
+            if TcpStream::connect(addr).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("server did not start listening on {addr}");
+    }
+    fn http_get(addr: &std::net::SocketAddr, path: &str) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect admin");
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .expect("write http");
+        let mut out = String::new();
+        stream.read_to_string(&mut out).expect("read http");
+        out
+    }
+
+    let port = free_port();
+    let admin_port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+    let admin_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_port}").parse().expect("addr");
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_rq-server"))
+        .args([
+            "--addr",
+            &format!("127.0.0.1:{port}"),
+            "--admin-addr",
+            &format!("127.0.0.1:{admin_port}"),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rq-server");
+    wait_for(&addr);
+    wait_for(&admin_addr);
+    {
+        let mut client = Client::connect(&addr);
+        client.request(&Request::Enqueue {
+            queue: "jobs".into(),
+            task: task("j1"),
+            delay_secs: 0,
+        });
+    }
+    let health = http_get(&admin_addr, "/healthz");
+    assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "{health}");
+    assert!(health.contains(r#"{"status":"ok"}"#));
+    let metrics = http_get(&admin_addr, "/metrics");
+    assert!(metrics.starts_with("HTTP/1.1 200 OK\r\n"), "{metrics}");
+    assert!(metrics.contains("rust_queue_enqueued_total 1\n"));
+    assert!(metrics.contains("rust_queue_queued{queue=\"jobs\"} 1\n"));
+    let queues = http_get(&admin_addr, "/queues");
+    assert!(queues.starts_with("HTTP/1.1 200 OK\r\n"), "{queues}");
+    assert!(queues.contains(r#""queue":"jobs""#));
+    let missing = http_get(&admin_addr, "/nope");
+    assert!(
+        missing.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "{missing}"
+    );
+    child.kill().expect("kill rq-server");
+    child.wait().expect("wait");
+}

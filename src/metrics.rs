@@ -1,0 +1,206 @@
+//! Operation metrics: lock-free counters for everything the server
+//! does, rendered as Prometheus text for the admin endpoint.
+//!
+//! Counters are `AtomicU64` so request handling never blocks on
+//! metrics. Only totals are kept — rates and latency percentiles are
+//! a job for the scraper, not the queue.
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Counters for one server. Cheap to clone: clones share the counts.
+#[derive(Debug, Default)]
+pub struct Metrics {
+    enqueued: AtomicU64,
+    claimed: AtomicU64,
+    acked: AtomicU64,
+    failed: AtomicU64,
+    dead_lettered: AtomicU64,
+    schedules_registered: AtomicU64,
+    schedules_cancelled: AtomicU64,
+    schedules_fired: AtomicU64,
+    errors: AtomicU64,
+}
+
+impl Metrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn inc_enqueued(&self) {
+        self.enqueued.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_claimed(&self) {
+        self.claimed.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_acked(&self) {
+        self.acked.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_failed(&self) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_dead_lettered(&self) {
+        self.dead_lettered.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_schedules_registered(&self) {
+        self.schedules_registered.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_schedules_cancelled(&self) {
+        self.schedules_cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_schedules_fired(&self) {
+        self.schedules_fired.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_errors(&self) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A plain snapshot of every counter.
+    pub fn snapshot(&self) -> MetricsSnapshot {
+        MetricsSnapshot {
+            enqueued: self.enqueued.load(Ordering::Relaxed),
+            claimed: self.claimed.load(Ordering::Relaxed),
+            acked: self.acked.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            dead_lettered: self.dead_lettered.load(Ordering::Relaxed),
+            schedules_registered: self.schedules_registered.load(Ordering::Relaxed),
+            schedules_cancelled: self.schedules_cancelled.load(Ordering::Relaxed),
+            schedules_fired: self.schedules_fired.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Prometheus text exposition for the counters. Per-queue gauges
+    /// are appended by the caller via [`MetricsSnapshot::render_with_queues`].
+    pub fn render_prometheus(&self) -> String {
+        self.snapshot().render_with_queues(&[])
+    }
+}
+
+/// A point-in-time copy of every counter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetricsSnapshot {
+    pub enqueued: u64,
+    pub claimed: u64,
+    pub acked: u64,
+    pub failed: u64,
+    pub dead_lettered: u64,
+    pub schedules_registered: u64,
+    pub schedules_cancelled: u64,
+    pub schedules_fired: u64,
+    pub errors: u64,
+}
+
+impl MetricsSnapshot {
+    /// Render counters plus one gauge set per queue:
+    /// `rust_queue_queued{queue="x"}`, `..._claimed`, `..._delayed`,
+    /// `..._dead`. Queues are the `(name, queued, claimed, delayed,
+    /// dead)` tuples from the server.
+    pub fn render_with_queues(&self, queues: &[(&str, usize, usize, usize, usize)]) -> String {
+        let mut out = String::new();
+        let counters = [
+            (
+                "rust_queue_enqueued_total",
+                self.enqueued,
+                "Tasks enqueued.",
+            ),
+            ("rust_queue_claimed_total", self.claimed, "Tasks claimed."),
+            ("rust_queue_acked_total", self.acked, "Tasks acknowledged."),
+            (
+                "rust_queue_failed_total",
+                self.failed,
+                "Tasks failed (retried or dead-lettered).",
+            ),
+            (
+                "rust_queue_dead_lettered_total",
+                self.dead_lettered,
+                "Tasks dead-lettered.",
+            ),
+            (
+                "rust_queue_schedules_registered_total",
+                self.schedules_registered,
+                "Schedules registered.",
+            ),
+            (
+                "rust_queue_schedules_cancelled_total",
+                self.schedules_cancelled,
+                "Schedules cancelled.",
+            ),
+            (
+                "rust_queue_schedules_fired_total",
+                self.schedules_fired,
+                "Scheduled tasks fired.",
+            ),
+            (
+                "rust_queue_errors_total",
+                self.errors,
+                "Requests answered with an error.",
+            ),
+        ];
+        for (name, value, help) in counters {
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+            ));
+        }
+        for (name, help) in [
+            ("rust_queue_queued", "Ready-to-claim tasks per queue."),
+            ("rust_queue_claimed", "Claimed tasks per queue."),
+            ("rust_queue_delayed", "Delayed tasks per queue."),
+            ("rust_queue_dead", "Dead-lettered tasks per queue."),
+        ] {
+            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+        }
+        for (queue, queued, claimed, delayed, dead) in queues {
+            out.push_str(&format!(
+                "rust_queue_queued{{queue=\"{queue}\"}} {queued}\n"
+            ));
+            out.push_str(&format!(
+                "rust_queue_claimed{{queue=\"{queue}\"}} {claimed}\n"
+            ));
+            out.push_str(&format!(
+                "rust_queue_delayed{{queue=\"{queue}\"}} {delayed}\n"
+            ));
+            out.push_str(&format!("rust_queue_dead{{queue=\"{queue}\"}} {dead}\n"));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counters_accumulate_and_snapshot() {
+        let m = Metrics::new();
+        m.inc_enqueued();
+        m.inc_enqueued();
+        m.inc_claimed();
+        m.inc_dead_lettered();
+        let snap = m.snapshot();
+        assert_eq!(snap.enqueued, 2);
+        assert_eq!(snap.claimed, 1);
+        assert_eq!(snap.acked, 0);
+        assert_eq!(snap.dead_lettered, 1);
+    }
+
+    #[test]
+    fn prometheus_render_has_counters_and_queue_gauges() {
+        let m = Metrics::new();
+        m.inc_enqueued();
+        m.inc_schedules_fired();
+        let text = m.snapshot().render_with_queues(&[("emails", 2, 1, 0, 3)]);
+        assert!(text.contains("rust_queue_enqueued_total 1\n"));
+        assert!(text.contains("rust_queue_schedules_fired_total 1\n"));
+        assert!(text.contains("rust_queue_queued{queue=\"emails\"} 2\n"));
+        assert!(text.contains("rust_queue_claimed{queue=\"emails\"} 1\n"));
+        assert!(text.contains("rust_queue_dead{queue=\"emails\"} 3\n"));
+        assert!(text.contains("# TYPE rust_queue_enqueued_total counter\n"));
+        assert!(text.contains("# TYPE rust_queue_queued gauge\n"));
+    }
+
+    #[test]
+    fn empty_queues_render_no_gauge_samples() {
+        let text = Metrics::new().render_prometheus();
+        assert!(text.contains("rust_queue_enqueued_total 0\n"));
+        assert!(!text.contains("rust_queue_queued{"));
+    }
+}

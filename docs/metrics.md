@@ -1,0 +1,87 @@
+# Metrics + admin HTTP endpoints
+
+`rq-server` exposes an optional admin HTTP endpoint for operators.
+Start it with a second port:
+
+```sh
+rq-server --data-dir ./data --admin-addr 127.0.0.1:7879
+```
+
+Off by default. The admin port shares the server's stores and
+counters, so what it reports is live.
+
+## Endpoints
+
+### `GET /healthz`
+
+```json
+{"status": "ok"}
+```
+
+For load-balancer health checks. It answers as long as the process
+is up; it does not check queue health.
+
+### `GET /metrics`
+
+Prometheus text exposition (`text/plain; version=0.0.4`):
+
+```text
+# HELP rust_queue_enqueued_total Tasks enqueued.
+# TYPE rust_queue_enqueued_total counter
+rust_queue_enqueued_total 42
+# HELP rust_queue_queued Ready-to-claim tasks per queue.
+# TYPE rust_queue_queued gauge
+rust_queue_queued{queue="emails"} 3
+```
+
+Counters (all `rust_queue_*_total`):
+
+| Counter | Meaning |
+| --- | --- |
+| `enqueued` | Tasks enqueued (includes schedule firings). |
+| `claimed` | Tasks claimed (each claim, including re-claims). |
+| `acked` | Tasks acknowledged. |
+| `failed` | Tasks failed (retries and dead-letters together). |
+| `dead_lettered` | Tasks dead-lettered. |
+| `schedules_registered` | Schedules registered. |
+| `schedules_cancelled` | Schedules cancelled. |
+| `schedules_fired` | Scheduled tasks fired. |
+| `errors` | Requests answered with an `error` response. |
+
+Gauges, one set per loaded queue: `rust_queue_queued`,
+`rust_queue_claimed`, `rust_queue_delayed`, `rust_queue_dead`.
+Only queues the server has loaded appear — a queue that was never
+touched has no gauge series (it has no counts to report).
+
+Scrape example:
+
+```yaml
+scrape_configs:
+  - job_name: rust-queue
+    static_configs:
+      - targets: ["127.0.0.1:7879"]
+```
+
+### `GET /queues`
+
+JSON array of one object per loaded queue:
+
+```json
+[{"queue":"emails","queued":3,"claimed":1,"delayed":0,"dead":0}]
+```
+
+## Honest limitations
+
+- **No authentication.** The admin port is an operator endpoint:
+  bind it to localhost and put auth in front of it if it ever
+  leaves the box.
+- **Counters only, no histograms.** There is no request-latency
+  tracking — rates and latency are a job for the scraper.
+- **In-memory counters.** Counters reset on restart (queue contents
+  do not, in durable mode). Do not use them as an audit log.
+- **Loaded queues only.** `/metrics` gauges and `/queues` list the
+  queues the server has loaded since startup; a durable queue that
+  has not been touched yet this run is invisible until its first
+  request.
+- **No keep-alive.** Each admin connection handles one request and
+  closes — fine for a scraper, not a general HTTP server.
