@@ -1,0 +1,250 @@
+//! Persistence tests: journal replay, torn-line tolerance, snapshots.
+use rust_queue::persist::{replay, Journal, PersistentQueue, Record, Snapshot};
+use rust_queue::{Priority, Queue, QueueError, Task, TaskState};
+use std::fs;
+use std::path::PathBuf;
+
+fn tmpdir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rq-persist-test-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn demo_task(id: &str) -> Task {
+    Task::new(id, "demo", serde_json::json!({"job": id})).with_priority(Priority::High)
+}
+
+fn as_json(records: &[Record]) -> Vec<String> {
+    records
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap())
+        .collect()
+}
+
+#[test]
+fn journal_append_and_replay_round_trips_all_record_types() {
+    let dir = tmpdir("journal-roundtrip");
+    let path = dir.join("journal.log");
+    let records = vec![
+        Record::Enqueued {
+            task: demo_task("t1"),
+        },
+        Record::Claimed {
+            id: "t1".into(),
+            attempts: 1,
+            claim_deadline: 1_000_030,
+        },
+        Record::Failed {
+            id: "t1".into(),
+            state: TaskState::Queued,
+            not_before: 1_000_060,
+        },
+        Record::Acked { id: "t1".into() },
+    ];
+    let mut journal = Journal::open(&path).unwrap();
+    for record in &records {
+        journal.append(record).unwrap();
+    }
+    drop(journal);
+
+    let replayed = replay(&path).unwrap();
+    assert_eq!(replayed.skipped_lines, 0);
+    assert_eq!(as_json(&replayed.records), as_json(&records));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replay_skips_a_torn_final_line_and_keeps_earlier_records() {
+    let dir = tmpdir("journal-torn");
+    let path = dir.join("journal.log");
+    let mut journal = Journal::open(&path).unwrap();
+    journal
+        .append(&Record::Enqueued {
+            task: demo_task("t1"),
+        })
+        .unwrap();
+    journal
+        .append(&Record::Enqueued {
+            task: demo_task("t2"),
+        })
+        .unwrap();
+    drop(journal);
+    // Simulate a crash mid-write: a partial JSON line with no newline,
+    // appended after the two durable records.
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    f.write_all(b"{\"op\":\"enqueued\",\"task\":").unwrap();
+    drop(f);
+
+    let replayed = replay(&path).unwrap();
+    assert_eq!(replayed.records.len(), 2);
+    assert_eq!(replayed.skipped_lines, 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replay_of_missing_journal_is_empty_and_blank_lines_are_ignored() {
+    let dir = tmpdir("journal-missing");
+    let replayed = replay(dir.join("nope.log")).unwrap();
+    assert!(replayed.records.is_empty());
+    assert_eq!(replayed.skipped_lines, 0);
+
+    let path = dir.join("journal.log");
+    fs::write(&path, "\n\n{\"op\":\"acked\",\"id\":\"t1\"}\n\n").unwrap();
+    let replayed = replay(&path).unwrap();
+    assert_eq!(replayed.records.len(), 1);
+    assert_eq!(replayed.skipped_lines, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_round_trips_queue_state_and_leaves_no_temp_file() {
+    let dir = tmpdir("snapshot");
+    let mut q = Queue::new("demo");
+    q.enqueue(demo_task("t1")).unwrap();
+    q.enqueue(demo_task("t2").with_priority(Priority::Low))
+        .unwrap();
+    q.claim(1_000_000, 30).unwrap();
+    q.fail("t1", 1_000_000, 10).unwrap();
+
+    let path = dir.join("snapshot.json");
+    Snapshot::from_queue(&q).write_to(&path).unwrap();
+    assert!(!dir.join("snapshot.json.tmp").exists());
+
+    let snap = Snapshot::read_from(&path).unwrap().expect("snapshot");
+    assert_eq!(snap.format_version, 1);
+    assert_eq!(snap.queue, "demo");
+    assert_eq!(snap.tasks.len(), 2);
+    let restored = Queue::restore(snap.queue, snap.tasks, snap.dead);
+    assert_eq!(restored.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_read_of_missing_file_is_none() {
+    let dir = tmpdir("snapshot-missing");
+    assert!(Snapshot::read_from(dir.join("nope.json"))
+        .unwrap()
+        .is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn durable_enqueue_claim_ack_survives_reopen() {
+    let dir = tmpdir("pq-reopen");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.enqueue(demo_task("t2")).unwrap();
+        let claimed = pq.claim(1_000_000, 30).unwrap().unwrap();
+        assert_eq!(claimed.task.id, "t1"); // same priority: FIFO by creation
+        pq.ack(&claimed.task.id).unwrap();
+    } // "crash": drop without checkpoint
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().len(), 1);
+    assert!(pq.queue().get("t1").is_none());
+    assert!(pq.queue().get("t2").is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_task_retries_with_backoff_then_dead_letters_across_reopens() {
+    let dir = tmpdir("pq-fail");
+    let mut t1 = demo_task("t1");
+    t1.max_attempts = 2;
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(t1).unwrap();
+        let claimed = pq.claim(1_000, 30).unwrap().unwrap();
+        let state = pq.fail(&claimed.task.id, 1_000, 60).unwrap();
+        assert_eq!(state, TaskState::Queued);
+    }
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert!(pq.claim(1_000, 30).unwrap().is_none()); // still backing off
+    let claimed = pq.claim(1_061, 30).unwrap().unwrap();
+    let state = pq.fail(&claimed.task.id, 1_061, 60).unwrap();
+    assert_eq!(state, TaskState::Dead);
+    drop(pq);
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().len(), 0);
+    assert_eq!(pq.queue().dead_len(), 1);
+    assert_eq!(pq.queue().dead_tasks()[0].id, "t1");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_enqueue_rejected_after_reopen() {
+    let dir = tmpdir("pq-dup");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+    }
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    let err = pq.enqueue(demo_task("t1")).unwrap_err();
+    assert!(matches!(
+        err,
+        rust_queue::persist::PersistError::Queue(QueueError::Duplicate(_, _))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn visibility_timeout_is_respected_across_reopen() {
+    let dir = tmpdir("pq-visibility");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        let claimed = pq.claim(1_000, 30).unwrap().unwrap();
+        assert_eq!(claimed.task.id, "t1");
+    } // crash while claimed, no ack
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert!(pq.claim(1_010, 30).unwrap().is_none()); // still invisible
+    let reclaimed = pq.claim(1_031, 30).unwrap().unwrap(); // deadline passed
+    assert_eq!(reclaimed.task.id, "t1");
+    assert_eq!(reclaimed.task.attempts, 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_loads_snapshot_only_and_journal_keeps_working() {
+    let dir = tmpdir("pq-checkpoint");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.enqueue(demo_task("t2")).unwrap();
+        pq.checkpoint().unwrap();
+        assert_eq!(fs::metadata(dir.join("journal.log")).unwrap().len(), 0);
+        assert!(dir.join("snapshot.json").exists());
+    }
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        assert_eq!(pq.queue().len(), 2);
+        pq.enqueue(demo_task("t3")).unwrap();
+        assert!(fs::metadata(dir.join("journal.log")).unwrap().len() > 0);
+    }
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().len(), 3);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn torn_journal_tail_is_reported_and_state_stays_intact() {
+    let dir = tmpdir("pq-torn");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+    }
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("journal.log"))
+        .unwrap();
+    f.write_all(b"{\"op\":\"enqueued\",\"task\":").unwrap();
+    drop(f);
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.skipped_journal_lines(), 1);
+    assert_eq!(pq.queue().len(), 1);
+    assert!(pq.queue().get("t1").is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
