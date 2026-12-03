@@ -94,6 +94,10 @@ pub enum Response {
         queue: String,
         queued: usize,
         claimed: usize,
+        /// Queued tasks whose `not_before` is still in the future.
+        /// Defaults to 0 for responses from older servers.
+        #[serde(default)]
+        delayed: usize,
         dead: usize,
     },
     Error {
@@ -214,6 +218,7 @@ mod tests {
                 queue: "q".into(),
                 queued: 2,
                 claimed: 1,
+                delayed: 1,
                 dead: 0,
             },
             Response::Error {

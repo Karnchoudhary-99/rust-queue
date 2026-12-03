@@ -34,21 +34,25 @@ pub trait QueueStore: Send {
 
     fn fail(&mut self, id: &str, now: u64, backoff_secs: u64) -> Result<TaskState, StoreError>;
 
-    /// `(queued, claimed, dead)` counts, for status reporting.
-    fn counts(&self) -> (usize, usize, usize);
+    /// `(queued, claimed, delayed, dead)` counts, for status reporting.
+    /// `queued` is ready-to-claim tasks only; tasks whose `not_before`
+    /// is still in the future are reported as `delayed`.
+    fn counts(&self, now: u64) -> (usize, usize, usize, usize);
 }
 
-fn count_states(queue: &Queue) -> (usize, usize, usize) {
+fn count_states(queue: &Queue, now: u64) -> (usize, usize, usize, usize) {
     let mut queued = 0;
     let mut claimed = 0;
+    let mut delayed = 0;
     for task in queue.tasks() {
         match task.state {
+            TaskState::Queued if task.not_before > now => delayed += 1,
             TaskState::Queued => queued += 1,
             TaskState::Claimed => claimed += 1,
             _ => {}
         }
     }
-    (queued, claimed, queue.dead_len())
+    (queued, claimed, delayed, queue.dead_len())
 }
 
 impl QueueStore for Queue {
@@ -76,8 +80,8 @@ impl QueueStore for Queue {
         Ok(Queue::fail(self, id, now, backoff_secs)?)
     }
 
-    fn counts(&self) -> (usize, usize, usize) {
-        count_states(self)
+    fn counts(&self, now: u64) -> (usize, usize, usize, usize) {
+        count_states(self, now)
     }
 }
 
@@ -106,7 +110,7 @@ impl QueueStore for PersistentQueue {
         Ok(PersistentQueue::fail(self, id, now, backoff_secs)?)
     }
 
-    fn counts(&self) -> (usize, usize, usize) {
-        count_states(self.queue())
+    fn counts(&self, now: u64) -> (usize, usize, usize, usize) {
+        count_states(self.queue(), now)
     }
 }

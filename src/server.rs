@@ -195,11 +195,12 @@ impl Server {
                 // Status is read-only: it must not create the queue.
                 match stores.get(&queue) {
                     Some(store) => {
-                        let (queued, claimed, dead) = store.counts();
+                        let (queued, claimed, delayed, dead) = store.counts(now);
                         Response::Status {
                             queue,
                             queued,
                             claimed,
+                            delayed,
                             dead,
                         }
                     }
@@ -207,6 +208,7 @@ impl Server {
                         queue,
                         queued: 0,
                         claimed: 0,
+                        delayed: 0,
                         dead: 0,
                     },
                 }

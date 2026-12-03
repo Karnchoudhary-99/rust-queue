@@ -62,6 +62,8 @@ pub enum ClientError {
 pub struct QueueStatus {
     pub queued: usize,
     pub claimed: usize,
+    /// Queued tasks whose `not_before` is still in the future.
+    pub delayed: usize,
     pub dead: usize,
 }
 
@@ -224,11 +226,13 @@ impl Client {
             Response::Status {
                 queued,
                 claimed,
+                delayed,
                 dead,
                 ..
             } => Ok(QueueStatus {
                 queued,
                 claimed,
+                delayed,
                 dead,
             }),
             other => Err(ClientError::UnexpectedResponse {
