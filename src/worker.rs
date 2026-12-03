@@ -1,0 +1,229 @@
+//! Worker loop: claim tasks, run a handler, ack on success / fail on
+//! error.
+//!
+//! A [`Worker`] owns a [`Client`] and a [`WorkerConfig`] and runs the
+//! loop every queue consumer needs:
+//!
+//! ```text
+//! claim -> handler(task) -> Ok: ack | Err: fail (retry with backoff)
+//! ```
+//!
+//! Shutdown is deliberately boring: there is no signal handling and
+//! no in-process stop flag. Kill the process (SIGINT/SIGTERM) and any
+//! task claimed but not yet acked simply reappears in the queue when
+//! its visibility timeout expires — that is what the timeout is for.
+//! Bound a run with [`WorkerConfig::max_tasks`] when you need a
+//! deterministic stop (demos, tests, one-shot jobs).
+//!
+//! Transport errors (server down, connection dropped) do not kill the
+//! worker at once: the loop sleeps for `poll_interval` and retries,
+//! giving up only after `max_consecutive_errors` in a row. A
+//! supervisor (systemd, Kubernetes, a shell loop) restarts the worker
+//! with a fresh connection after that.
+use crate::client::{Client, ClientError};
+use crate::task::{Task, TaskState};
+use std::time::Duration;
+use thiserror::Error;
+
+/// What a handler returns when a task cannot be processed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandlerError {
+    /// Human-readable reason; logged by the worker.
+    pub message: String,
+    /// Advisory only. The server retries a failed task until
+    /// `max_attempts` either way — the worker cannot skip the retry
+    /// policy, it can only choose the backoff. Return `retry: false`
+    /// for a permanent failure so logs (and callers) can tell it apart
+    /// from a transient one; the task is still dead-lettered after its
+    /// remaining attempts.
+    pub retry: bool,
+}
+
+impl HandlerError {
+    /// A transient failure: worth retrying after the backoff.
+    pub fn retry(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retry: true,
+        }
+    }
+
+    /// A permanent failure: retrying will not help (bad payload,
+    /// unknown job type, ...). The task still consumes an attempt.
+    pub fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retry: false,
+        }
+    }
+}
+
+impl std::fmt::Display for HandlerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for HandlerError {}
+
+impl From<String> for HandlerError {
+    fn from(message: String) -> Self {
+        Self::retry(message)
+    }
+}
+
+impl From<&str> for HandlerError {
+    fn from(message: &str) -> Self {
+        Self::retry(message)
+    }
+}
+
+/// Configuration for a [`Worker`].
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    /// Queue to consume.
+    pub queue: String,
+    /// How long a claimed task stays invisible to other workers.
+    /// Must exceed the handler's worst-case runtime, or another
+    /// worker may claim the same task twice.
+    pub visibility_timeout_secs: u64,
+    /// How long to sleep between claims when the queue is empty (and
+    /// after a transport error).
+    pub poll_interval: Duration,
+    /// Delay before a failed task becomes claimable again.
+    pub backoff_secs: u64,
+    /// Stop after this many tasks have been processed (`None` = run
+    /// forever). A processed task is one that was claimed, whether it
+    /// was acked or failed.
+    pub max_tasks: Option<usize>,
+    /// Give up after this many transport errors in a row.
+    pub max_consecutive_errors: usize,
+}
+
+impl WorkerConfig {
+    pub fn new(queue: impl Into<String>) -> Self {
+        Self {
+            queue: queue.into(),
+            ..Default::default()
+        }
+    }
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            queue: "default".to_string(),
+            visibility_timeout_secs: 30,
+            poll_interval: Duration::from_millis(500),
+            backoff_secs: 5,
+            max_tasks: None,
+            max_consecutive_errors: 5,
+        }
+    }
+}
+
+/// Run totals for a [`Worker`]. `processed` counts claimed tasks
+/// (acked + failed); `dead` is a subset of `failed`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerStats {
+    pub processed: usize,
+    pub acked: usize,
+    pub failed: usize,
+    pub dead: usize,
+    /// Transport errors seen (including ones the worker recovered from).
+    pub errors: usize,
+}
+
+/// Errors that stop a [`Worker::run`] loop.
+#[derive(Debug, Error)]
+pub enum WorkerError {
+    /// The client failed `max_consecutive_errors` times in a row.
+    #[error("client error: {0}")]
+    Client(#[from] ClientError),
+}
+
+/// A queue consumer: claims tasks and hands them to a handler.
+pub struct Worker {
+    client: Client,
+    config: WorkerConfig,
+    stats: WorkerStats,
+}
+
+impl Worker {
+    pub fn new(client: Client, config: WorkerConfig) -> Self {
+        Self {
+            client,
+            config,
+            stats: WorkerStats::default(),
+        }
+    }
+
+    /// Run totals so far (also the return value of [`Worker::run`]).
+    pub fn stats(&self) -> WorkerStats {
+        self.stats
+    }
+
+    /// Run the claim/handle/ack loop until `max_tasks` is reached, or
+    /// until the client fails `max_consecutive_errors` times in a row.
+    /// Handler failures never stop the loop: the task is failed with
+    /// the configured backoff and the worker moves on.
+    pub fn run<F>(&mut self, mut handler: F) -> Result<WorkerStats, WorkerError>
+    where
+        F: FnMut(&Task) -> Result<(), HandlerError>,
+    {
+        let mut consecutive_errors = 0usize;
+        loop {
+            if let Some(max) = self.config.max_tasks {
+                if self.stats.processed >= max {
+                    break;
+                }
+            }
+            match self
+                .client
+                .claim(&self.config.queue, self.config.visibility_timeout_secs)
+            {
+                Ok(Some(claimed)) => {
+                    consecutive_errors = 0;
+                    self.stats.processed += 1;
+                    let id = claimed.task.id.clone();
+                    match handler(&claimed.task) {
+                        Ok(()) => {
+                            self.client.ack(&self.config.queue, &id)?;
+                            self.stats.acked += 1;
+                        }
+                        Err(e) => {
+                            let kind = if e.retry { "retryable" } else { "permanent" };
+                            eprintln!("rq-worker: task {id} failed ({kind}): {}", e.message);
+                            let state = self.client.fail(
+                                &self.config.queue,
+                                &id,
+                                self.config.backoff_secs,
+                            )?;
+                            self.stats.failed += 1;
+                            if state == TaskState::Dead {
+                                self.stats.dead += 1;
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    consecutive_errors = 0;
+                    std::thread::sleep(self.config.poll_interval);
+                }
+                Err(e) => {
+                    consecutive_errors += 1;
+                    self.stats.errors += 1;
+                    eprintln!(
+                        "rq-worker: claim error ({consecutive_errors}/{}): {e}",
+                        self.config.max_consecutive_errors
+                    );
+                    if consecutive_errors >= self.config.max_consecutive_errors {
+                        return Err(WorkerError::Client(e));
+                    }
+                    std::thread::sleep(self.config.poll_interval);
+                }
+            }
+        }
+        Ok(self.stats)
+    }
+}
