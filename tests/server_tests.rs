@@ -74,11 +74,13 @@ fn enqueue_claim_ack_round_trip() {
     let enq = client.request(&Request::Enqueue {
         queue: "emails".into(),
         task: task("low").with_priority(Priority::Low),
+        delay_secs: 0,
     });
     assert!(matches!(enq, Response::Enqueued { id, .. } if id == "low"));
     client.request(&Request::Enqueue {
         queue: "emails".into(),
         task: task("high").with_priority(Priority::High),
+        delay_secs: 0,
     });
 
     // High priority is claimed first even though it was enqueued second.
@@ -141,10 +143,12 @@ fn duplicate_enqueue_is_error() {
     client.request(&Request::Enqueue {
         queue: "q".into(),
         task: task("t1"),
+        delay_secs: 0,
     });
     let resp = client.request(&Request::Enqueue {
         queue: "q".into(),
         task: task("t1"),
+        delay_secs: 0,
     });
     assert!(matches!(resp, Response::Error { .. }));
 }
@@ -156,6 +160,7 @@ fn fail_retries_then_dead_letters() {
     client.request(&Request::Enqueue {
         queue: "q".into(),
         task: task("t1").with_max_attempts(1),
+        delay_secs: 0,
     });
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
@@ -203,10 +208,12 @@ fn queues_are_isolated() {
     client.request(&Request::Enqueue {
         queue: "a".into(),
         task: task("t1"),
+        delay_secs: 0,
     });
     client.request(&Request::Enqueue {
         queue: "b".into(),
         task: task("t2"),
+        delay_secs: 0,
     });
     let claimed = client.request(&Request::Claim {
         queue: "a".into(),
@@ -227,6 +234,7 @@ fn invalid_queue_name_is_rejected() {
     let resp = client.request(&Request::Enqueue {
         queue: "../escape".into(),
         task: task("t1"),
+        delay_secs: 0,
     });
     assert!(matches!(resp, Response::Error { .. }));
 }
@@ -259,6 +267,7 @@ fn concurrent_clients_enqueue_safely() {
             client.request(&Request::Enqueue {
                 queue: "shared".into(),
                 task: task(&format!("t{i}")),
+                delay_secs: 0,
             });
         }));
     }
@@ -338,6 +347,7 @@ fn durable_server_survives_kill_and_restart() {
         client.request(&Request::Enqueue {
             queue: "jobs".into(),
             task: task("survivor"),
+            delay_secs: 0,
         });
         let status = client.request(&Request::Status {
             queue: "jobs".into(),

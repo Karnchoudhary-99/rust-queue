@@ -123,15 +123,23 @@ impl Server {
         let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         match req {
             Request::Ping => Response::Pong,
-            Request::Enqueue { queue, mut task } => {
+            Request::Enqueue {
+                queue,
+                mut task,
+                delay_secs,
+            } => {
                 match self.store(&mut stores, &queue) {
                     Ok(store) => {
                         // The server is authoritative about which queue a
                         // task belongs to, and stamps creation time when
-                        // the client left it unset.
+                        // the client left it unset. A requested delay
+                        // moves the task's earliest claim time forward.
                         task.queue = queue.clone();
                         if task.created_at == 0 {
                             task.created_at = now;
+                        }
+                        if delay_secs > 0 {
+                            task.not_before = now + delay_secs;
                         }
                         let id = task.id.clone();
                         match store.enqueue(task) {

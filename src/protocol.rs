@@ -37,8 +37,15 @@ pub enum Request {
     Ping,
     /// Enqueue `task` in `queue`, creating the queue if needed.
     /// The server stamps `created_at` with the current time when the
-    /// client left it at 0.
-    Enqueue { queue: String, task: Task },
+    /// client left it at 0. When `delay_secs` is non-zero the task is
+    /// not claimable until `now + delay_secs` (the server sets
+    /// `not_before`); it overrides any `not_before` on the task.
+    Enqueue {
+        queue: String,
+        task: Task,
+        #[serde(default)]
+        delay_secs: u64,
+    },
     /// Claim the highest-priority ready task. `None` when the queue is
     /// empty or every task is claimed/delayed.
     Claim {
@@ -143,6 +150,7 @@ mod tests {
             Request::Enqueue {
                 queue: "emails".into(),
                 task: sample_task(),
+                delay_secs: 60,
             },
             Request::Claim {
                 queue: "emails".into(),
@@ -166,6 +174,18 @@ mod tests {
             assert!(!line.contains('\n'));
             let back = decode_request(&line).expect("round-trip");
             assert_eq!(encode_request(&back), line);
+        }
+    }
+
+    #[test]
+    fn enqueue_delay_defaults_to_zero() {
+        let req = decode_request(
+            r#"{"op":"enqueue","queue":"q","task":{"id":"t1","queue":"q","payload":null,"priority":"Normal","state":"Queued","not_before":0,"attempts":0,"max_attempts":3,"claim_deadline":0,"created_at":0}}"#,
+        )
+        .unwrap();
+        match req {
+            Request::Enqueue { delay_secs, .. } => assert_eq!(delay_secs, 0),
+            other => panic!("unexpected variant: {other:?}"),
         }
     }
 
