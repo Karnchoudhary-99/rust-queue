@@ -6,8 +6,10 @@
 //! to a dead-letter queue.
 pub mod persist;
 pub mod queue;
+pub mod store;
 pub mod task;
 
 pub use persist::{Journal, PersistentQueue, Record, Replay, Snapshot};
 pub use queue::{ClaimedTask, Queue, QueueError};
+pub use store::{QueueStore, StoreError};
 pub use task::{Priority, Task, TaskState};

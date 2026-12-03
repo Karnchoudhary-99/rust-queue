@@ -1,6 +1,7 @@
 //! In-memory queue store: enqueue, claim with visibility timeout,
 //! acknowledge, fail with backoff, dead-lettering, requeue of expired claims.
 use crate::task::{Task, TaskState};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, thiserror::Error)]
@@ -238,7 +239,7 @@ impl Queue {
 }
 
 /// A task handed to a worker, with its claim deadline.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimedTask {
     pub task: Task,
     pub claim_deadline: u64,
