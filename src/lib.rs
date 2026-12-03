@@ -5,11 +5,13 @@
 //! to the queue. Failed tasks retry with backoff up to a limit, then move
 //! to a dead-letter queue.
 pub mod persist;
+pub mod protocol;
 pub mod queue;
 pub mod store;
 pub mod task;
 
 pub use persist::{Journal, PersistentQueue, Record, Replay, Snapshot};
+pub use protocol::{Request, Response};
 pub use queue::{ClaimedTask, Queue, QueueError};
 pub use store::{QueueStore, StoreError};
 pub use task::{Priority, Task, TaskState};
