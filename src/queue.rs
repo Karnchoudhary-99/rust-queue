@@ -69,6 +69,20 @@ impl Queue {
     pub fn claim(&mut self, now: u64, visibility_timeout_secs: u64) -> Option<ClaimedTask> {
         // Expired claims return to the queue first.
         self.requeue_expired(now);
+        let id = self.next_claimable(now)?.id.clone();
+        let task = self.tasks.get_mut(&id)?;
+        task.state = TaskState::Claimed;
+        task.attempts += 1;
+        task.claim_deadline = now + visibility_timeout_secs;
+        Some(ClaimedTask {
+            task: task.clone(),
+            claim_deadline: task.claim_deadline,
+        })
+    }
+
+    /// The task [`claim`](Self::claim) would pick right now, without
+    /// mutating anything. Used to journal a claim before applying it.
+    pub fn next_claimable(&self, now: u64) -> Option<&Task> {
         let mut best: Option<&Task> = None;
         for task in self.tasks.values() {
             if !task.is_ready(now) {
@@ -85,15 +99,7 @@ impl Queue {
                 best = Some(task);
             }
         }
-        let id = best?.id.clone();
-        let task = self.tasks.get_mut(&id)?;
-        task.state = TaskState::Claimed;
-        task.attempts += 1;
-        task.claim_deadline = now + visibility_timeout_secs;
-        Some(ClaimedTask {
-            task: task.clone(),
-            claim_deadline: task.claim_deadline,
-        })
+        best
     }
 
     /// Acknowledge a claimed task: it is done and removed.
@@ -149,6 +155,79 @@ impl Queue {
 
     pub fn dead_tasks(&self) -> &[Task] {
         &self.dead
+    }
+
+    /// All live tasks (queued, claimed, or delayed).
+    pub fn tasks(&self) -> impl Iterator<Item = &Task> {
+        self.tasks.values()
+    }
+
+    /// Rebuild a queue from a snapshot's tasks and dead-letter list.
+    pub fn restore(name: impl Into<String>, tasks: Vec<Task>, dead: Vec<Task>) -> Self {
+        Self {
+            name: name.into(),
+            tasks: tasks.into_iter().map(|t| (t.id.clone(), t)).collect(),
+            dead,
+        }
+    }
+
+    /// Apply one journal [`Record`](crate::persist::Record) to this queue.
+    /// This is the reducer used when replaying a journal: every record
+    /// produced by [`PersistentQueue`](crate::persist::PersistentQueue)
+    /// round-trips through here.
+    pub fn apply_record(&mut self, record: &crate::persist::Record) -> Result<(), QueueError> {
+        use crate::persist::Record;
+        match record {
+            Record::Enqueued { task } => self.enqueue(task.clone()),
+            Record::Claimed {
+                id,
+                attempts,
+                claim_deadline,
+            } => {
+                let task = self
+                    .tasks
+                    .get_mut(id)
+                    .ok_or_else(|| QueueError::NotFound(id.clone()))?;
+                task.state = TaskState::Claimed;
+                task.attempts = *attempts;
+                task.claim_deadline = *claim_deadline;
+                Ok(())
+            }
+            Record::Acked { id } => {
+                let task = self
+                    .tasks
+                    .get(id)
+                    .ok_or_else(|| QueueError::NotFound(id.clone()))?;
+                if task.state != TaskState::Claimed {
+                    return Err(QueueError::NotClaimed(id.clone()));
+                }
+                self.tasks.remove(id);
+                Ok(())
+            }
+            Record::Failed {
+                id,
+                state,
+                not_before,
+            } => {
+                let task = self
+                    .tasks
+                    .get_mut(id)
+                    .ok_or_else(|| QueueError::NotFound(id.clone()))?;
+                if task.state != TaskState::Claimed {
+                    return Err(QueueError::NotClaimed(id.clone()));
+                }
+                if *state == TaskState::Dead {
+                    task.state = TaskState::Dead;
+                    let dead = self.tasks.remove(id).unwrap();
+                    self.dead.push(dead);
+                } else {
+                    task.state = TaskState::Queued;
+                    task.not_before = *not_before;
+                    task.claim_deadline = 0;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
