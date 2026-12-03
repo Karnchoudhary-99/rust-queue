@@ -15,6 +15,9 @@
 use crate::task::{Priority, Task};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::Path;
 
 /// What can go wrong when registering a schedule.
 #[derive(Debug, thiserror::Error)]
@@ -140,6 +143,50 @@ impl ScheduleRegistry {
     pub fn is_empty(&self) -> bool {
         self.schedules.is_empty()
     }
+
+    /// Persist all schedules (and the id counter) to `path`,
+    /// atomically via temp file + rename. A restart reloads them, so
+    /// recurring jobs survive a server restart in durable mode.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = ScheduleFile {
+            next_id: self.next_id,
+            schedules: self.list(),
+        };
+        let data = serde_json::to_string_pretty(&file).expect("schedules are serializable");
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, data)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Load schedules saved by [`save`](Self::save). Returns an empty
+    /// registry when the file does not exist yet.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let data = fs::read_to_string(path)?;
+        let file: ScheduleFile = serde_json::from_str(&data)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(Self {
+            schedules: file
+                .schedules
+                .into_iter()
+                .map(|s| (s.id.clone(), s))
+                .collect(),
+            next_id: file.next_id,
+        })
+    }
+}
+
+/// On-disk shape of the schedule registry.
+#[derive(Debug, Serialize, Deserialize)]
+struct ScheduleFile {
+    next_id: u64,
+    schedules: Vec<Schedule>,
 }
 
 #[cfg(test)]
@@ -239,5 +286,49 @@ mod tests {
         assert!(!reg.remove("sched-1"));
         assert_eq!(reg.list().len(), 1);
         assert_eq!(reg.list()[0].id, "sched-2");
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let dir = std::env::temp_dir().join(format!("rq-sched-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("schedules.json");
+        let mut reg = registry();
+        reg.add(
+            "q",
+            serde_json::json!({"job": "x"}),
+            Priority::High,
+            2,
+            60,
+            1000,
+        )
+        .unwrap();
+        reg.add("q", serde_json::json!({}), Priority::Normal, 3, 30, 1000)
+            .unwrap();
+        reg.take_due(1060);
+        reg.save(&path).unwrap();
+
+        let loaded = ScheduleRegistry::load(&path).unwrap();
+        assert_eq!(loaded.len(), 2);
+        // The id counter survives, so the next schedule is sched-3.
+        let mut loaded = loaded;
+        let s3 = loaded
+            .add("q", serde_json::json!({}), Priority::Normal, 3, 10, 0)
+            .unwrap();
+        assert_eq!(s3.id, "sched-3");
+        // The fired schedule kept its advanced next_run_at and run count.
+        let s1 = loaded.get("sched-1").unwrap();
+        assert_eq!(s1.runs, 1);
+        assert_eq!(s1.next_run_at, 1120);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_missing_file_is_empty_registry() {
+        let path = std::env::temp_dir().join("rq-sched-test-missing.json");
+        let _ = std::fs::remove_file(&path);
+        let reg = ScheduleRegistry::load(&path).unwrap();
+        assert!(reg.is_empty());
     }
 }

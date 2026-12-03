@@ -58,6 +58,8 @@ pub struct Server {
     stores: Arc<Mutex<HashMap<String, Box<dyn QueueStore>>>>,
     open: Arc<QueueFactory>,
     schedules: Arc<Mutex<ScheduleRegistry>>,
+    /// Where schedules are saved in durable mode (`None` = in-memory).
+    schedule_path: Option<PathBuf>,
 }
 
 impl Clone for Server {
@@ -66,6 +68,7 @@ impl Clone for Server {
             stores: Arc::clone(&self.stores),
             open: Arc::clone(&self.open),
             schedules: Arc::clone(&self.schedules),
+            schedule_path: self.schedule_path.clone(),
         }
     }
 }
@@ -80,6 +83,7 @@ impl Server {
             stores: Arc::new(Mutex::new(HashMap::new())),
             open: Arc::new(open),
             schedules: Arc::new(Mutex::new(ScheduleRegistry::new())),
+            schedule_path: None,
         }
     }
 
@@ -90,13 +94,40 @@ impl Server {
 
     /// Durable server: each queue is persisted under
     /// `<data-dir>/<queue-name>/` and reloaded on first use after a
-    /// restart.
+    /// restart. Schedules live in `<data-dir>/schedules.json` and are
+    /// reloaded at startup; a corrupt schedules file is logged and
+    /// the server starts with an empty registry (queued tasks are
+    /// the durable-critical state — schedules can be re-registered).
     pub fn durable(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
-        Self::new(move |name| {
+        let schedule_path = data_dir.join("schedules.json");
+        let schedules = match ScheduleRegistry::load(&schedule_path) {
+            Ok(reg) => reg,
+            Err(e) => {
+                eprintln!("rq-server: ignoring corrupt schedules file {schedule_path:?}: {e}");
+                ScheduleRegistry::new()
+            }
+        };
+        let mut server = Self::new(move |name| {
             let queue = PersistentQueue::open(data_dir.join(name), name)?;
             Ok(Box::new(queue))
-        })
+        });
+        server.schedules = Arc::new(Mutex::new(schedules));
+        server.schedule_path = Some(schedule_path);
+        server
+    }
+
+    /// Save the schedule registry to disk when durable. Failures are
+    /// logged, not fatal: the in-memory registry stays correct, and
+    /// only a restart would lose the change.
+    fn save_schedules(&self) {
+        let Some(path) = &self.schedule_path else {
+            return;
+        };
+        let schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = schedules.save(path) {
+            eprintln!("rq-server: failed to save schedules to {path:?}: {e}");
+        }
     }
 
     /// Load the store for `queue`, creating it via the factory when it
@@ -237,28 +268,38 @@ impl Server {
                         message: format!("invalid queue name: {queue}"),
                     };
                 }
-                let mut schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
-                match schedules.add(
-                    queue.clone(),
-                    payload,
-                    priority,
-                    max_attempts,
-                    interval_secs,
-                    now,
-                ) {
-                    Ok(schedule) => Response::Scheduled {
-                        id: schedule.id,
-                        queue,
-                        next_run_at: schedule.next_run_at,
-                    },
+                let result = {
+                    let mut schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
+                    schedules.add(
+                        queue.clone(),
+                        payload,
+                        priority,
+                        max_attempts,
+                        interval_secs,
+                        now,
+                    )
+                };
+                match result {
+                    Ok(schedule) => {
+                        self.save_schedules();
+                        Response::Scheduled {
+                            id: schedule.id,
+                            queue,
+                            next_run_at: schedule.next_run_at,
+                        }
+                    }
                     Err(e) => Response::Error {
                         message: e.to_string(),
                     },
                 }
             }
             Request::CancelSchedule { id } => {
-                let mut schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
-                if schedules.remove(&id) {
+                let removed = {
+                    let mut schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
+                    schedules.remove(&id)
+                };
+                if removed {
+                    self.save_schedules();
                     Response::ScheduleCancelled { id }
                 } else {
                     Response::Error {
@@ -308,6 +349,10 @@ impl Server {
                 ),
             }
         }
+        drop(stores);
+        // Persist the advanced next_run_at / run counts, so a restart
+        // does not re-fire what already fired.
+        self.save_schedules();
     }
 
     /// Spawn the scheduler ticker: a background thread that fires due
