@@ -1,0 +1,239 @@
+//! Blocking TCP client for the rust-queue wire protocol.
+//!
+//! [`Client`] is a thin wrapper over one TCP connection: it writes one
+//! NDJSON request line and reads one response line per call. It is
+//! deliberately synchronous (std only, no async runtime) — a worker
+//! process runs one client per thread, and [`crate::worker::Worker`]
+//! drives the claim/handle/ack loop on top of it.
+//!
+//! A client is bound to a single connection for its whole lifetime:
+//! if the server closes it (or the connection drops), calls start
+//! failing with [`ClientError::Io`] or [`ClientError::Protocol`] and
+//! the caller should reconnect with a fresh [`Client::connect`].
+//! [`crate::worker::Worker`] does not reconnect for you — it counts
+//! consecutive transport errors and gives up after
+//! [`crate::worker::WorkerConfig::max_consecutive_errors`], so a
+//! supervisor (systemd, Kubernetes, or a shell loop) can restart it
+//! with a clean connection.
+use crate::protocol::{decode_response, encode_request, Request, Response, MAX_LINE_BYTES};
+use crate::queue::ClaimedTask;
+use crate::task::{Task, TaskState};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+use thiserror::Error;
+
+/// Default read/write timeout on a client connection: a dead server
+/// must not stall a worker forever. Long-running handlers run outside
+/// the client call, so 30 s is generous for a single request/response.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Errors a [`Client`] call can return.
+#[derive(Debug, Error)]
+pub enum ClientError {
+    /// The TCP connection failed (connect, read, or write).
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The server's response was not a valid response line, or it
+    /// closed the connection mid-request.
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    /// The server answered with an `error` response (unknown task id,
+    /// invalid queue name, duplicate task id, ...). The message is the
+    /// server's, verbatim.
+    #[error("server error: {0}")]
+    Server(String),
+    /// The server answered with a well-formed response of the wrong
+    /// kind for the request that was sent.
+    #[error("unexpected response: expected {expected}, got {got:?}")]
+    UnexpectedResponse {
+        expected: &'static str,
+        got: Box<Response>,
+    },
+    /// The server sent a response line longer than
+    /// [`MAX_LINE_BYTES`]; the connection is left in an unknown state
+    /// and should be dropped.
+    #[error("response line exceeds {MAX_LINE_BYTES} bytes")]
+    ResponseTooLong,
+}
+
+/// Queue depth snapshot, as returned by [`Client::status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueStatus {
+    pub queued: usize,
+    pub claimed: usize,
+    pub dead: usize,
+}
+
+/// A blocking client for one rust-queue server connection.
+pub struct Client {
+    writer: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl Client {
+    /// Connect to `addr` (e.g. `"127.0.0.1:7878"`) with
+    /// [`DEFAULT_TIMEOUT`] read/write timeouts.
+    pub fn connect(addr: &str) -> Result<Self, ClientError> {
+        Self::connect_timeout(addr, DEFAULT_TIMEOUT)
+    }
+
+    /// Connect with explicit read/write timeouts. Use a short timeout
+    /// in tests so a dead server fails fast instead of hanging the run.
+    pub fn connect_timeout(addr: &str, timeout: Duration) -> Result<Self, ClientError> {
+        let stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        let reader = BufReader::new(stream.try_clone()?);
+        Ok(Self {
+            writer: stream,
+            reader,
+        })
+    }
+
+    /// Send one request and read one response line. This is the raw
+    /// form of every typed method below: it returns the response
+    /// as-is, including [`Response::Error`], so callers can inspect
+    /// server errors themselves.
+    pub fn request(&mut self, req: &Request) -> Result<Response, ClientError> {
+        let line = encode_request(req);
+        self.writer.write_all(line.as_bytes())?;
+        self.writer.write_all(b"\n")?;
+        self.writer.flush()?;
+        let mut buf = Vec::new();
+        // Cap the read like the server does: a peer that never sends a
+        // newline must not grow this buffer unboundedly.
+        let n = (&mut self.reader)
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            return Err(ClientError::Protocol(
+                "server closed the connection".to_string(),
+            ));
+        }
+        if buf.len() > MAX_LINE_BYTES {
+            return Err(ClientError::ResponseTooLong);
+        }
+        let text = String::from_utf8_lossy(&buf);
+        decode_response(&text).map_err(ClientError::Protocol)
+    }
+
+    /// Turn an `error` response into [`ClientError::Server`], pass any
+    /// other response through.
+    fn ok_or_server(resp: Response) -> Result<Response, ClientError> {
+        match resp {
+            Response::Error { message } => Err(ClientError::Server(message)),
+            other => Ok(other),
+        }
+    }
+
+    /// Liveness check.
+    pub fn ping(&mut self) -> Result<(), ClientError> {
+        match Self::ok_or_server(self.request(&Request::Ping)?)? {
+            Response::Pong => Ok(()),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "pong",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Enqueue `task` in `queue`, creating the queue if needed.
+    /// Returns the task id the server stored.
+    pub fn enqueue(&mut self, queue: &str, task: Task) -> Result<String, ClientError> {
+        let req = Request::Enqueue {
+            queue: queue.to_string(),
+            task,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Enqueued { id, .. } => Ok(id),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "enqueued",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Claim the highest-priority ready task, or `None` when the queue
+    /// is empty or every task is claimed/delayed.
+    pub fn claim(
+        &mut self,
+        queue: &str,
+        visibility_timeout_secs: u64,
+    ) -> Result<Option<ClaimedTask>, ClientError> {
+        let req = Request::Claim {
+            queue: queue.to_string(),
+            visibility_timeout_secs,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Claimed { task, .. } => Ok(task),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "claimed",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Acknowledge a claimed task: it is done and removed.
+    pub fn ack(&mut self, queue: &str, id: &str) -> Result<(), ClientError> {
+        let req = Request::Ack {
+            queue: queue.to_string(),
+            id: id.to_string(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Acked { .. } => Ok(()),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "acked",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Fail a claimed task: it retries with `backoff_secs` delay, or
+    /// is dead-lettered once `max_attempts` is reached. Returns the
+    /// task's state after the failure ([`TaskState::Queued`] for a
+    /// retry, [`TaskState::Dead`] for a dead-letter).
+    pub fn fail(
+        &mut self,
+        queue: &str,
+        id: &str,
+        backoff_secs: u64,
+    ) -> Result<TaskState, ClientError> {
+        let req = Request::Fail {
+            queue: queue.to_string(),
+            id: id.to_string(),
+            backoff_secs,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Failed { state, .. } => Ok(state),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "failed",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Queue depth and dead-letter counts. A never-seen queue reports
+    /// all zeros (the server does not create it for a status check).
+    pub fn status(&mut self, queue: &str) -> Result<QueueStatus, ClientError> {
+        let req = Request::Status {
+            queue: queue.to_string(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Status {
+                queued,
+                claimed,
+                dead,
+                ..
+            } => Ok(QueueStatus {
+                queued,
+                claimed,
+                dead,
+            }),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "status",
+                got: Box::new(other),
+            }),
+        }
+    }
+}
