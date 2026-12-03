@@ -1,0 +1,315 @@
+//! Client + worker tests over real TCP: a server thread on an
+//! ephemeral port, the library [`Client`], and the [`Worker`] loop.
+use rust_queue::{
+    Client, ClientError, HandlerError, Priority, Server, Task, TaskState, Worker, WorkerConfig,
+};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+fn start_server(server: Server) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    thread::spawn(move || server.serve(listener).expect("serve"));
+    addr
+}
+
+fn task(id: &str) -> Task {
+    Task::new(id, "q", serde_json::json!({"job": id}))
+}
+
+fn connect(addr: &std::net::SocketAddr) -> Client {
+    Client::connect_timeout(&addr.to_string(), Duration::from_secs(5)).expect("connect")
+}
+
+#[test]
+fn client_round_trip_enqueue_claim_ack_status() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client.ping().expect("ping");
+
+    let id = client
+        .enqueue("emails", task("t1").with_priority(Priority::High))
+        .expect("enqueue");
+    assert_eq!(id, "t1");
+    client.enqueue("emails", task("t2")).expect("enqueue t2");
+
+    let claimed = client.claim("emails", 30).expect("claim").expect("a task");
+    assert_eq!(claimed.task.id, "t1"); // high priority first
+    client.ack("emails", "t1").expect("ack");
+
+    let status = client.status("emails").expect("status");
+    assert_eq!(status.queued, 1);
+    assert_eq!(status.claimed, 0);
+    assert_eq!(status.dead, 0);
+
+    // A never-seen queue reports all zeros instead of an error.
+    let status = client.status("never-seen").expect("status");
+    assert_eq!((status.queued, status.claimed, status.dead), (0, 0, 0));
+}
+
+#[test]
+fn client_claim_empty_returns_none() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    assert!(client.claim("empty", 30).expect("claim").is_none());
+}
+
+#[test]
+fn client_server_error_surfaces_for_unknown_task() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    let err = client.ack("q", "no-such-task").unwrap_err();
+    assert!(
+        matches!(err, ClientError::Server(_)),
+        "expected server error, got {err:?}"
+    );
+    // Duplicate enqueue is a server error too.
+    client.enqueue("q", task("dup")).expect("enqueue");
+    let err = client.enqueue("q", task("dup")).unwrap_err();
+    assert!(matches!(err, ClientError::Server(_)));
+}
+
+#[test]
+fn client_fail_retries_then_dead_letters() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client
+        .enqueue("q", task("flaky").with_max_attempts(2))
+        .expect("enqueue");
+
+    // First failure: backoff 0, immediately claimable, still queued.
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    let state = client.fail("q", &claimed.task.id, 0).expect("fail");
+    assert_eq!(state, TaskState::Queued);
+
+    // Second failure exhausts max_attempts: dead-lettered.
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    let state = client.fail("q", &claimed.task.id, 0).expect("fail");
+    assert_eq!(state, TaskState::Dead);
+
+    let status = client.status("q").expect("status");
+    assert_eq!((status.queued, status.claimed, status.dead), (0, 0, 1));
+}
+
+#[test]
+fn client_connect_to_nothing_is_io_error() {
+    // Port 1 on loopback refuses connections; a fast failure, not a hang.
+    let err = Client::connect_timeout("127.0.0.1:1", Duration::from_secs(2)).unwrap_err();
+    assert!(matches!(err, ClientError::Io(_)), "got {err:?}");
+}
+
+fn worker_client(addr: &std::net::SocketAddr) -> Client {
+    connect(addr)
+}
+
+#[test]
+fn worker_acks_successful_tasks() {
+    let addr = start_server(Server::in_memory());
+    let mut seeder = connect(&addr);
+    for id in ["w1", "w2", "w3"] {
+        seeder.enqueue("jobs", task(id)).expect("enqueue");
+    }
+    drop(seeder);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_in_handler = Arc::clone(&seen);
+    let config = WorkerConfig {
+        queue: "jobs".to_string(),
+        poll_interval: Duration::from_millis(10),
+        max_tasks: Some(3),
+        ..WorkerConfig::default()
+    };
+    let mut worker = Worker::new(worker_client(&addr), config);
+    let stats = worker
+        .run(|t: &Task| {
+            seen_in_handler.lock().unwrap().push(t.id.clone());
+            Ok(())
+        })
+        .expect("worker run");
+    assert_eq!(stats.processed, 3);
+    assert_eq!(stats.acked, 3);
+    assert_eq!(stats.failed, 0);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+
+    let mut checker = connect(&addr);
+    let status = checker.status("jobs").expect("status");
+    assert_eq!((status.queued, status.claimed, status.dead), (0, 0, 0));
+}
+
+#[test]
+fn worker_fails_and_dead_letters_after_max_attempts() {
+    let addr = start_server(Server::in_memory());
+    let mut seeder = connect(&addr);
+    seeder
+        .enqueue("jobs", task("doomed").with_max_attempts(1))
+        .expect("enqueue");
+    drop(seeder);
+
+    let config = WorkerConfig {
+        queue: "jobs".to_string(),
+        poll_interval: Duration::from_millis(10),
+        backoff_secs: 0,
+        max_tasks: Some(1),
+        ..WorkerConfig::default()
+    };
+    let mut worker = Worker::new(worker_client(&addr), config);
+    let stats = worker
+        .run(|_: &Task| Err(HandlerError::permanent("bad payload")))
+        .expect("worker run");
+    assert_eq!(
+        (stats.processed, stats.acked, stats.failed, stats.dead),
+        (1, 0, 1, 1)
+    );
+
+    let mut checker = connect(&addr);
+    let status = checker.status("jobs").expect("status");
+    assert_eq!(status.dead, 1);
+}
+
+#[test]
+fn worker_polls_empty_queue_until_task_arrives() {
+    let addr = start_server(Server::in_memory());
+    let addr_for_seeder = addr;
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        let mut seeder = connect(&addr_for_seeder);
+        seeder.enqueue("late", task("late-1")).expect("enqueue");
+    });
+
+    let config = WorkerConfig {
+        queue: "late".to_string(),
+        poll_interval: Duration::from_millis(10),
+        max_tasks: Some(1),
+        ..WorkerConfig::default()
+    };
+    let mut worker = Worker::new(worker_client(&addr), config);
+    let stats = worker.run(|_: &Task| Ok(())).expect("worker run");
+    assert_eq!(stats.acked, 1);
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    port
+}
+
+/// Spawn a real `rq-server` process on a free port; wait until it
+/// accepts connections. Returns the child process (kill it when done)
+/// and its address.
+fn start_server_process() -> (std::process::Child, std::net::SocketAddr) {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_rq-server"))
+        .arg("--addr")
+        .arg(addr.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn rq-server");
+    for _ in 0..100 {
+        if TcpStream::connect(addr).is_ok() {
+            return (child, addr);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("rq-server did not start on {addr}");
+}
+
+#[test]
+fn cli_dry_run_consumes_tasks() {
+    let (mut server, addr) = start_server_process();
+    let mut client = connect(&addr);
+    client.enqueue("jobs", task("cli-1")).expect("enqueue");
+    drop(client);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rq-worker"))
+        .arg("--addr")
+        .arg(addr.to_string())
+        .arg("--queue")
+        .arg("jobs")
+        .arg("--dry-run")
+        .arg("--max-tasks")
+        .arg("1")
+        .output()
+        .expect("run rq-worker");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("cli-1"), "stdout was: {stdout}");
+
+    let mut checker = connect(&addr);
+    let status = checker.status("jobs").expect("status");
+    assert_eq!((status.queued, status.claimed, status.dead), (0, 0, 0));
+    server.kill().expect("kill server");
+}
+
+#[test]
+fn cli_exec_failure_dead_letters() {
+    let (mut server, addr) = start_server_process();
+    let mut client = connect(&addr);
+    client
+        .enqueue("jobs", task("cli-2").with_max_attempts(1))
+        .expect("enqueue");
+    drop(client);
+
+    // `false` exits non-zero, so the task fails and — with only one
+    // attempt — is dead-lettered.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rq-worker"))
+        .arg("--addr")
+        .arg(addr.to_string())
+        .arg("--queue")
+        .arg("jobs")
+        .arg("--exec")
+        .arg("false")
+        .arg("--max-tasks")
+        .arg("1")
+        .output()
+        .expect("run rq-worker");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut checker = connect(&addr);
+    let status = checker.status("jobs").expect("status");
+    assert_eq!(status.dead, 1);
+    server.kill().expect("kill server");
+}
+
+#[test]
+fn worker_stops_when_server_disappears_mid_run() {
+    // A fake server that accepts one connection, reads one line, then
+    // closes without answering — the worker's first claim gets EOF,
+    // and the next claim fails on the dead connection.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    thread::spawn(move || {
+        // Accept exactly one connection, read one line, then close
+        // without answering — the client gets EOF on its first claim.
+        if let Ok((mut stream, _)) = listener.accept() {
+            use std::io::Read;
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+        }
+    });
+    let client =
+        Client::connect_timeout(&addr.to_string(), Duration::from_secs(2)).expect("connect");
+    let config = WorkerConfig {
+        queue: "q".to_string(),
+        poll_interval: Duration::from_millis(1),
+        max_consecutive_errors: 2,
+        max_tasks: Some(10),
+        ..WorkerConfig::default()
+    };
+    let mut worker = Worker::new(client, config);
+    let err = worker.run(|_: &Task| Ok(())).unwrap_err();
+    assert!(matches!(err, rust_queue::WorkerError::Client(_)));
+    assert!(worker.stats().errors >= 2);
+}

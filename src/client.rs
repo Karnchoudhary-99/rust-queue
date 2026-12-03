@@ -66,6 +66,7 @@ pub struct QueueStatus {
 }
 
 /// A blocking client for one rust-queue server connection.
+#[derive(Debug)]
 pub struct Client {
     writer: TcpStream,
     reader: BufReader<TcpStream>,
