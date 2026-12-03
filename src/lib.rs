@@ -8,6 +8,6 @@ pub mod persist;
 pub mod queue;
 pub mod task;
 
-pub use persist::{Journal, Record, Replay, Snapshot};
+pub use persist::{Journal, PersistentQueue, Record, Replay, Snapshot};
 pub use queue::{ClaimedTask, Queue, QueueError};
 pub use task::{Priority, Task, TaskState};

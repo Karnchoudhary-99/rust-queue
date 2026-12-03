@@ -11,7 +11,7 @@
 //!   (temp file + rename) by [`PersistentQueue::checkpoint`], after which
 //!   the journal is truncated.
 
-use crate::queue::Queue;
+use crate::queue::{ClaimedTask, Queue, QueueError};
 use crate::task::{Task, TaskState};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -88,11 +88,15 @@ impl Journal {
     }
 
     /// Truncate the journal to empty (used after a checkpoint snapshot).
+    /// The writer buffer is always empty here — `append` flushes and
+    /// fsyncs every record — but flush explicitly so the truncate can
+    /// never resurrect buffered bytes.
     pub fn truncate(&mut self) -> Result<(), PersistError> {
-        drop(std::mem::replace(
-            &mut self.writer,
-            BufWriter::new(File::create(&self.path)?),
-        ));
+        self.writer.flush()?;
+        self.writer.get_ref().sync_all()?;
+        let file = File::create(&self.path)?;
+        file.sync_all()?;
+        drop(file);
         let file = OpenOptions::new().append(true).open(&self.path)?;
         self.writer = BufWriter::new(file);
         Ok(())
@@ -134,7 +138,141 @@ pub fn replay(path: impl AsRef<Path>) -> Result<Replay, PersistError> {
     Ok(out)
 }
 
-/// A full point-in-time copy of a queue, for snapshots.
+/// A queue whose every mutation is journaled before it is applied.
+///
+/// Open with [`PersistentQueue::open`]: the snapshot (if any) is loaded,
+/// then the journal is replayed on top. Dropping the value is a "crash":
+/// reopening the same directory restores the exact state, minus at most
+/// a torn final journal line.
+pub struct PersistentQueue {
+    queue: Queue,
+    journal: Journal,
+    snapshot_path: PathBuf,
+    /// Journal lines skipped as malformed during the last open.
+    skipped_journal_lines: usize,
+}
+
+impl PersistentQueue {
+    /// Open (or create) the durable queue in `dir`, named `name`.
+    /// A snapshot in the directory wins over `name` — it is the truth
+    /// about what the queue was called.
+    pub fn open(dir: impl AsRef<Path>, name: &str) -> Result<Self, PersistError> {
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir)?;
+        let snapshot_path = dir.join("snapshot.json");
+        let journal_path = dir.join("journal.log");
+        let mut queue = match Snapshot::read_from(&snapshot_path)? {
+            Some(snap) => Queue::restore(snap.queue, snap.tasks, snap.dead),
+            None => Queue::new(name),
+        };
+        let Replay {
+            records,
+            skipped_lines,
+        } = replay(&journal_path)?;
+        for record in &records {
+            queue.apply_record(record)?;
+        }
+        let journal = Journal::open(journal_path)?;
+        Ok(Self {
+            queue,
+            journal,
+            snapshot_path,
+            skipped_journal_lines: skipped_lines,
+        })
+    }
+
+    /// The in-memory queue (read-only view).
+    pub fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    /// Malformed journal lines skipped when this queue was opened.
+    pub fn skipped_journal_lines(&self) -> usize {
+        self.skipped_journal_lines
+    }
+
+    /// Enqueue a task; the record is fsynced before the task is visible.
+    pub fn enqueue(&mut self, task: Task) -> Result<(), PersistError> {
+        if self.queue.get(&task.id).is_some() {
+            return Err(QueueError::Duplicate(task.id, self.queue.name().into()).into());
+        }
+        self.journal
+            .append(&Record::Enqueued { task: task.clone() })?;
+        Ok(self.queue.enqueue(task)?)
+    }
+
+    /// Claim the highest-priority ready task, journaling the claim first.
+    pub fn claim(
+        &mut self,
+        now: u64,
+        visibility_timeout_secs: u64,
+    ) -> Result<Option<ClaimedTask>, PersistError> {
+        // Expired claims return deterministically; requeueing is not a
+        // journaled mutation, so it is safe to run before the peek.
+        self.queue.requeue_expired(now);
+        let Some(next) = self.queue.next_claimable(now) else {
+            return Ok(None);
+        };
+        let record = Record::Claimed {
+            id: next.id.clone(),
+            attempts: next.attempts + 1,
+            claim_deadline: now + visibility_timeout_secs,
+        };
+        // A journal failure must not apply the claim: the task stays queued.
+        self.journal.append(&record)?;
+        Ok(self.queue.claim(now, visibility_timeout_secs))
+    }
+
+    /// Acknowledge a claimed task, journaling the ack first.
+    pub fn ack(&mut self, id: &str) -> Result<Task, PersistError> {
+        let task = self
+            .queue
+            .get(id)
+            .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        if task.state != TaskState::Claimed {
+            return Err(QueueError::NotClaimed(id.into()).into());
+        }
+        self.journal.append(&Record::Acked { id: id.into() })?;
+        Ok(self.queue.ack(id)?)
+    }
+
+    /// Fail a claimed task (retry with backoff, or dead-letter),
+    /// journaling the outcome first.
+    pub fn fail(
+        &mut self,
+        id: &str,
+        now: u64,
+        backoff_secs: u64,
+    ) -> Result<TaskState, PersistError> {
+        let task = self
+            .queue
+            .get(id)
+            .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        if task.state != TaskState::Claimed {
+            return Err(QueueError::NotClaimed(id.into()).into());
+        }
+        let (state, not_before) = if task.attempts >= task.max_attempts {
+            (TaskState::Dead, 0)
+        } else {
+            (TaskState::Queued, now + backoff_secs)
+        };
+        self.journal.append(&Record::Failed {
+            id: id.into(),
+            state,
+            not_before,
+        })?;
+        Ok(self.queue.fail(id, now, backoff_secs)?)
+    }
+
+    /// Write a snapshot of the full queue state and truncate the journal.
+    /// After a checkpoint, reopening loads the snapshot only.
+    pub fn checkpoint(&mut self) -> Result<(), PersistError> {
+        Snapshot::from_queue(&self.queue).write_to(&self.snapshot_path)?;
+        self.journal.truncate()?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub format_version: u32,
