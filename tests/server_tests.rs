@@ -254,7 +254,6 @@ fn concurrent_clients_enqueue_safely() {
     let addr = start_server(Server::in_memory());
     let mut handles = Vec::new();
     for i in 0..5 {
-        let addr = addr;
         handles.push(thread::spawn(move || {
             let mut client = Client::connect(&addr);
             client.request(&Request::Enqueue {
