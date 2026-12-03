@@ -12,7 +12,7 @@ claiming, visibility timeouts, retries with backoff, and dead-lettering.
 - [x] Persistence (append-only log + snapshots)
 - [x] TCP server + wire protocol (enqueue/claim/ack/fail over the network)
 - [x] Worker client library + CLI
-- [ ] Delayed + scheduled jobs
+- [x] Delayed + scheduled jobs
 - [ ] Metrics + admin HTTP endpoints
 - [ ] Benchmarks + docs
 
@@ -63,6 +63,23 @@ code; `Worker` runs the claim/handle/ack loop with retry stats; and
 `rq-worker` consumes a queue by running a command per task
 (`RQ_TASK_ID`, `RQ_QUEUE`, `RQ_PAYLOAD` in the environment, exit 0
 acks). See [docs/worker.md](docs/worker.md) for the API, flags, and
+honest limitations.
+
+## Delayed + scheduled jobs
+
+```sh
+# enqueue with delay_secs=3600 via the client, or the raw NDJSON op
+{"op":"enqueue","queue":"emails","task":{...},"delay_secs":3600}
+{"op":"schedule","queue":"reports","payload":{"job":"nightly"},"interval_secs":3600}
+{"op":"list_schedules"}
+{"op":"cancel_schedule","id":"sched-1"}
+```
+
+Delayed tasks are unclaimable until their time comes and show as
+`delayed` in status; schedules fire a fresh task (`sched-1-3`, ...)
+every interval, skip missed runs instead of backfilling, and survive
+restarts in durable mode (`<data-dir>/schedules.json`). See
+[docs/scheduled-jobs.md](docs/scheduled-jobs.md) for the rules and
 honest limitations.
 
 ## Design
