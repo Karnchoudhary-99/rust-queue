@@ -275,6 +275,53 @@ impl Server {
         }
     }
 
+    /// Fire every schedule that is due right now: one fresh task per
+    /// due schedule, enqueued into its queue (created lazily, durable
+    /// when the server is). A failed enqueue is logged and skipped —
+    /// the schedule's `next_run_at` has already advanced, so a failed
+    /// firing is lost rather than retried (the registry documents
+    /// this: missed runs are skipped, never backfilled).
+    pub fn fire_due_schedules(&self) {
+        let now = now_secs();
+        let due = {
+            let mut schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
+            schedules.take_due(now)
+        };
+        if due.is_empty() {
+            return;
+        }
+        let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        for schedule in due {
+            let task = schedule.fired_task(schedule.runs);
+            let id = task.id.clone();
+            match self.store(&mut stores, &schedule.queue) {
+                Ok(store) => match store.enqueue(task) {
+                    Ok(()) => {}
+                    Err(e) => eprintln!(
+                        "rq-server: schedule {} failed to enqueue {id}: {e}",
+                        schedule.id
+                    ),
+                },
+                Err(e) => eprintln!(
+                    "rq-server: schedule {} failed to open queue: {e}",
+                    schedule.id
+                ),
+            }
+        }
+    }
+
+    /// Spawn the scheduler ticker: a background thread that fires due
+    /// schedules once a second for the lifetime of the process. Call
+    /// once per server (the thread is detached; stopping the process
+    /// stops it).
+    pub fn start_scheduler(&self) {
+        let server = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            server.fire_due_schedules();
+        });
+    }
+
     /// Serve on an already-bound listener forever (until the listener
     /// is closed). Each connection gets its own thread.
     pub fn serve(&self, listener: TcpListener) -> std::io::Result<()> {

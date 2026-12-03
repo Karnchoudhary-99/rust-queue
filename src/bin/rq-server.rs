@@ -50,6 +50,7 @@ fn run() -> Result<(), String> {
             Server::in_memory()
         }
     };
+    server.start_scheduler();
     server.serve_addr(&addr).map_err(|e| e.to_string())
 }
 
