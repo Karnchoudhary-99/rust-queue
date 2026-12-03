@@ -1,0 +1,188 @@
+//! `rq-worker` — consume tasks from a rust-queue server.
+//!
+//! ```sh
+//! rq-server &                                   # start a server first
+//! rq-worker --queue emails --dry-run            # print payloads, ack them
+//! rq-worker --queue emails --exec "python3 send_mail.py"
+//! rq-worker --queue emails --exec "sh worker.sh" --max-tasks 10
+//! ```
+//!
+//! With `--exec <command>`, each claimed task runs the command with
+//! the task's payload available as environment variables:
+//!
+//! - `RQ_TASK_ID` — the task id
+//! - `RQ_QUEUE` — the queue name
+//! - `RQ_PAYLOAD` — the task payload as compact JSON
+//!
+//! Exit status 0 acks the task; anything else fails it (retry with
+//! backoff, dead-letter after `max_attempts`). The command is split
+//! on whitespace — no shell is involved, so quote arguments yourself
+//! with a wrapper script if you need shell features.
+//!
+//! Without `--exec`, `--dry-run` prints each task's id and payload to
+//! stdout and acks it. Exactly one of `--exec` / `--dry-run` is
+//! required.
+//!
+//! Stopping: Ctrl-C / SIGTERM kills the process; a claimed-but-unacked
+//! task reappears in the queue when its visibility timeout expires.
+//! Use `--max-tasks N` for a bounded run (demos, one-shot jobs).
+use rust_queue::{Client, HandlerError, Task, Worker, WorkerConfig};
+use std::env;
+use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+struct Args {
+    addr: String,
+    queue: String,
+    exec: Option<Vec<String>>,
+    dry_run: bool,
+    max_tasks: Option<usize>,
+    poll_ms: u64,
+    visibility_timeout_secs: u64,
+    backoff_secs: u64,
+}
+
+fn usage() -> String {
+    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff 5]".to_string()
+}
+
+fn parse_args() -> Result<Args, String> {
+    let raw: Vec<String> = env::args().skip(1).collect();
+    let mut args = Args {
+        addr: "127.0.0.1:7878".to_string(),
+        queue: String::new(),
+        exec: None,
+        dry_run: false,
+        max_tasks: None,
+        poll_ms: 500,
+        visibility_timeout_secs: 30,
+        backoff_secs: 5,
+    };
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--addr" => {
+                i += 1;
+                args.addr = raw.get(i).ok_or("--addr needs a host:port")?.clone();
+            }
+            "--queue" => {
+                i += 1;
+                args.queue = raw.get(i).ok_or("--queue needs a name")?.clone();
+            }
+            "--exec" => {
+                i += 1;
+                let cmd = raw.get(i).ok_or("--exec needs a command")?.clone();
+                args.exec = Some(cmd.split_whitespace().map(str::to_string).collect());
+            }
+            "--dry-run" => args.dry_run = true,
+            "--max-tasks" => {
+                i += 1;
+                let v = raw.get(i).ok_or("--max-tasks needs a number")?;
+                args.max_tasks = Some(v.parse().map_err(|_| "--max-tasks needs a number")?);
+            }
+            "--poll-ms" => {
+                i += 1;
+                let v = raw.get(i).ok_or("--poll-ms needs a number")?;
+                args.poll_ms = v.parse().map_err(|_| "--poll-ms needs a number")?;
+            }
+            "--visibility-timeout" => {
+                i += 1;
+                let v = raw.get(i).ok_or("--visibility-timeout needs seconds")?;
+                args.visibility_timeout_secs = v
+                    .parse()
+                    .map_err(|_| "--visibility-timeout needs seconds")?;
+            }
+            "--backoff" => {
+                i += 1;
+                let v = raw.get(i).ok_or("--backoff needs seconds")?;
+                args.backoff_secs = v.parse().map_err(|_| "--backoff needs seconds")?;
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            other => return Err(format!("unexpected argument: {other}\n{}", usage())),
+        }
+        i += 1;
+    }
+    if args.queue.is_empty() {
+        return Err(format!("--queue is required\n{}", usage()));
+    }
+    match (&args.exec, args.dry_run) {
+        (Some(_), true) => {
+            return Err("--exec and --dry-run are mutually exclusive".to_string());
+        }
+        (None, false) => {
+            return Err("one of --exec <cmd...> or --dry-run is required".to_string());
+        }
+        _ => {}
+    }
+    Ok(args)
+}
+
+fn exec_handler(cmd: Vec<String>) -> impl FnMut(&Task) -> Result<(), HandlerError> {
+    move |task: &Task| {
+        let payload = serde_json::to_string(&task.payload).unwrap_or_default();
+        let status = Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .env("RQ_TASK_ID", &task.id)
+            .env("RQ_QUEUE", &task.queue)
+            .env("RQ_PAYLOAD", payload)
+            .status()
+            .map_err(|e| HandlerError::retry(format!("spawn failed: {e}")))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(HandlerError::retry(format!(
+                "command exited with status {status}"
+            )))
+        }
+    }
+}
+
+fn dry_run_handler(task: &Task) -> Result<(), HandlerError> {
+    println!("task {} {}", task.id, task.payload);
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    let client = Client::connect(&args.addr).map_err(|e| e.to_string())?;
+    let config = WorkerConfig {
+        queue: args.queue.clone(),
+        visibility_timeout_secs: args.visibility_timeout_secs,
+        poll_interval: Duration::from_millis(args.poll_ms),
+        backoff_secs: args.backoff_secs,
+        max_tasks: args.max_tasks,
+        ..WorkerConfig::default()
+    };
+    let mode = match &args.exec {
+        Some(cmd) => format!("exec {}", cmd.join(" ")),
+        None => "dry-run".to_string(),
+    };
+    eprintln!(
+        "rq-worker: queue={} addr={} mode={}",
+        args.queue, args.addr, mode
+    );
+    let mut worker = Worker::new(client, config);
+    let stats = match &args.exec {
+        Some(cmd) => worker.run(exec_handler(cmd.clone())),
+        None => worker.run(dry_run_handler),
+    }
+    .map_err(|e| e.to_string())?;
+    eprintln!(
+        "rq-worker: done — processed={} acked={} failed={} dead={} errors={}",
+        stats.processed, stats.acked, stats.failed, stats.dead, stats.errors
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("rq-worker: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

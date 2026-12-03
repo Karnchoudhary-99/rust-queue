@@ -4,16 +4,20 @@
 //! visibility timeout; a claimed task that is not finished in time returns
 //! to the queue. Failed tasks retry with backoff up to a limit, then move
 //! to a dead-letter queue.
+pub mod client;
 pub mod persist;
 pub mod protocol;
 pub mod queue;
 pub mod server;
 pub mod store;
 pub mod task;
+pub mod worker;
 
+pub use client::{Client, ClientError, QueueStatus};
 pub use persist::{Journal, PersistentQueue, Record, Replay, Snapshot};
 pub use protocol::{Request, Response};
 pub use queue::{ClaimedTask, Queue, QueueError};
 pub use server::Server;
 pub use store::{QueueStore, StoreError};
 pub use task::{Priority, Task, TaskState};
+pub use worker::{HandlerError, Worker, WorkerConfig, WorkerError, WorkerStats};
