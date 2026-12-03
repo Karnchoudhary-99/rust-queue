@@ -5,6 +5,7 @@
 //! to the queue. Failed tasks retry with backoff up to a limit, then move
 //! to a dead-letter queue.
 pub mod admin;
+pub mod bench;
 pub mod client;
 pub mod metrics;
 pub mod persist;
