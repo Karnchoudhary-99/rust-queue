@@ -272,3 +272,78 @@ fn oversized_line_is_rejected_and_connection_closes() {
     let mut next = String::new();
     assert_eq!(reader.read_line(&mut next).expect("read eof"), 0);
 }
+
+#[test]
+fn durable_server_survives_kill_and_restart() {
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    // A scratch data dir unique to this test run.
+    let dir = std::env::temp_dir().join(format!("rq-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir_str = dir.to_str().expect("temp dir is utf-8").to_string();
+
+    // A free port, picked by binding to :0 first.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+
+    fn start_server_process(port: u16, dir: &str) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_rq-server"))
+            .args(["--addr", &format!("127.0.0.1:{port}"), "--data-dir", dir])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn rq-server")
+    }
+
+    fn wait_for_server(addr: &std::net::SocketAddr) {
+        for _ in 0..100 {
+            if TcpStream::connect(addr).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("rq-server did not start listening on {addr}");
+    }
+
+    let mut child = start_server_process(port, &dir_str);
+    wait_for_server(&addr);
+    {
+        let mut client = Client::connect(&addr);
+        client.request(&Request::Enqueue {
+            queue: "jobs".into(),
+            task: task("survivor"),
+        });
+        let status = client.request(&Request::Status {
+            queue: "jobs".into(),
+        });
+        assert!(matches!(status, Response::Status { queued: 1, .. }));
+    }
+    // Hard kill: no graceful shutdown, no flush on exit — the journal
+    // fsync on every mutation is what must save the task.
+    child.kill().expect("kill rq-server");
+    child.wait().expect("wait");
+
+    let mut child2 = start_server_process(port, &dir_str);
+    wait_for_server(&addr);
+    {
+        let mut client = Client::connect(&addr);
+        let claimed = client.request(&Request::Claim {
+            queue: "jobs".into(),
+            visibility_timeout_secs: 30,
+        });
+        match claimed {
+            Response::Claimed {
+                task: Some(c), ..
+            } => assert_eq!(c.task.id, "survivor"),
+            other => panic!("task did not survive restart: {other:?}"),
+        }
+    }
+    child2.kill().expect("kill rq-server (2nd)");
+    child2.wait().expect("wait (2nd)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
