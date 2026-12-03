@@ -546,3 +546,92 @@ fn schedules_survive_durable_restart() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn server_metrics_count_handled_requests() {
+    let server = Server::in_memory();
+    let enqueue = |id: &str, max_attempts: u32| {
+        server.handle(Request::Enqueue {
+            queue: "q".into(),
+            task: task(id).with_max_attempts(max_attempts),
+            delay_secs: 0,
+        })
+    };
+    assert!(matches!(enqueue("t1", 1), Response::Enqueued { .. }));
+    assert!(matches!(enqueue("t2", 3), Response::Enqueued { .. }));
+    // Claim + fail t1 once: max_attempts 1, so it dead-letters.
+    assert!(matches!(
+        server.handle(Request::Claim {
+            queue: "q".into(),
+            visibility_timeout_secs: 30,
+        }),
+        Response::Claimed { task: Some(_), .. }
+    ));
+    let failed = server.handle(Request::Fail {
+        queue: "q".into(),
+        id: "t1".into(),
+        backoff_secs: 0,
+    });
+    assert!(matches!(
+        failed,
+        Response::Failed {
+            state: TaskState::Dead,
+            ..
+        }
+    ));
+    // Claim + ack t2.
+    let claimed = server.handle(Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    let claimed_id = match claimed {
+        Response::Claimed { task: Some(c), .. } => c.task.id,
+        other => panic!("expected a claim, got {other:?}"),
+    };
+    assert_eq!(claimed_id, "t2");
+    assert!(matches!(
+        server.handle(Request::Ack {
+            queue: "q".into(),
+            id: "t2".into(),
+        }),
+        Response::Acked { .. }
+    ));
+    // One error response, plus a schedule register + cancel.
+    assert!(matches!(
+        server.handle(Request::Ack {
+            queue: "q".into(),
+            id: "nope".into(),
+        }),
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        server.handle(Request::Schedule {
+            queue: "q".into(),
+            payload: serde_json::json!({}),
+            priority: Priority::Normal,
+            max_attempts: 3,
+            interval_secs: 60,
+        }),
+        Response::Scheduled { .. }
+    ));
+    assert!(matches!(
+        server.handle(Request::CancelSchedule {
+            id: "sched-1".into(),
+        }),
+        Response::ScheduleCancelled { .. }
+    ));
+    // Status and ping do not move any counter.
+    server.handle(Request::Status { queue: "q".into() });
+    server.handle(Request::Ping);
+
+    let snap = server.metrics().snapshot();
+    assert_eq!(snap.enqueued, 2);
+    assert_eq!(snap.claimed, 2);
+    assert_eq!(snap.acked, 1);
+    assert_eq!(snap.failed, 1);
+    assert_eq!(snap.dead_lettered, 1);
+    assert_eq!(snap.schedules_registered, 1);
+    assert_eq!(snap.schedules_cancelled, 1);
+    assert_eq!(snap.schedules_fired, 0);
+    assert_eq!(snap.errors, 1);
+}
