@@ -1,0 +1,249 @@
+//! Admin HTTP endpoint: a tiny std-only HTTP/1.1 server on a second
+//! port, for health checks, Prometheus metrics, and queue listings.
+//!
+//! Endpoints:
+//!
+//! - `GET /healthz` — `{"status":"ok"}`, for load balancers.
+//! - `GET /metrics` — Prometheus text: operation counters plus one
+//!   gauge set per loaded queue.
+//! - `GET /queues` — JSON array of `{queue, queued, claimed,
+//!   delayed, dead}` for every loaded queue.
+//!
+//! Anything else is 404; non-GET methods are 405. This is an
+//! operator endpoint, not a public API: bind it to localhost (the
+//! default) and put auth in front of it if it ever leaves the box.
+use crate::server::Server;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+/// Cap on the request head (request line + headers): an admin client
+/// that sends more than this is broken, and the connection is closed.
+const MAX_HEAD_BYTES: usize = 8192;
+
+/// Pure routing: method + path in, `(status, content-type, body)` out.
+/// No sockets involved, so tests drive it directly.
+pub fn route(method: &str, path: &str, server: &Server) -> (u16, &'static str, String) {
+    if method != "GET" {
+        return (
+            405,
+            "application/json",
+            r#"{"error":"method not allowed"}"#.to_string(),
+        );
+    }
+    match path {
+        "/healthz" => (200, "application/json", r#"{"status":"ok"}"#.to_string()),
+        "/metrics" => {
+            let queues: Vec<(String, (usize, usize, usize, usize))> = server
+                .queue_names()
+                .iter()
+                .filter_map(|name| server.counts_for(name).map(|c| (name.clone(), c)))
+                .collect();
+            let refs: Vec<(&str, usize, usize, usize, usize)> = queues
+                .iter()
+                .map(|(name, (q, c, d, dead))| (name.as_str(), *q, *c, *d, *dead))
+                .collect();
+            (
+                200,
+                "text/plain; version=0.0.4",
+                server.metrics().snapshot().render_with_queues(&refs),
+            )
+        }
+        "/queues" => {
+            let queues: Vec<serde_json::Value> = server
+                .queue_names()
+                .iter()
+                .filter_map(|name| {
+                    server
+                        .counts_for(name)
+                        .map(|(queued, claimed, delayed, dead)| {
+                            serde_json::json!({
+                                "queue": name,
+                                "queued": queued,
+                                "claimed": claimed,
+                                "delayed": delayed,
+                                "dead": dead,
+                            })
+                        })
+                })
+                .collect();
+            (
+                200,
+                "application/json",
+                serde_json::to_string(&queues).expect("queues are serializable"),
+            )
+        }
+        _ => (
+            404,
+            "application/json",
+            r#"{"error":"not found"}"#.to_string(),
+        ),
+    }
+}
+
+/// Serve the admin endpoint on an already-bound listener forever.
+/// Each connection gets its own thread.
+pub fn serve_admin(listener: TcpListener, server: Server) -> std::io::Result<()> {
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let server = server.clone();
+                std::thread::spawn(move || serve_conn(stream, &server));
+            }
+            Err(e) => eprintln!("rq-server: admin accept error: {e}"),
+        }
+    }
+    Ok(())
+}
+
+/// Bind `addr` and serve the admin endpoint forever.
+pub fn serve_admin_addr(server: Server, addr: &str) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    eprintln!("rq-server: admin listening on {}", listener.local_addr()?);
+    serve_admin(listener, server)
+}
+
+/// One admin connection: read the request head, route, write the
+/// response, close. HTTP/1.0-style: no keep-alive.
+fn serve_conn(mut stream: TcpStream, server: &Server) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let Ok(reader_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let mut head = Vec::new();
+    let n = match (&mut reader)
+        .take(MAX_HEAD_BYTES as u64 + 1)
+        .read_until(b'\n', &mut head)
+    {
+        Ok(n) => n,
+        Err(_) => return,
+    };
+    if n == 0 || head.len() > MAX_HEAD_BYTES {
+        return;
+    }
+    let request_line = String::from_utf8_lossy(&head);
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    // Drain headers until the blank line (bounded by the reader).
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return,
+            Ok(_) => {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let (status, content_type, body) = route(method, path, server);
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "OK",
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Request;
+    use crate::task::Task;
+
+    fn seeded_server() -> Server {
+        let server = Server::in_memory();
+        server.handle(Request::Enqueue {
+            queue: "emails".into(),
+            task: Task::new("t1", "emails", serde_json::json!({"to": "a@b.c"})),
+            delay_secs: 0,
+        });
+        server.handle(Request::Enqueue {
+            queue: "emails".into(),
+            task: Task::new("t2", "emails", serde_json::json!({"to": "d@e.f"})),
+            delay_secs: 0,
+        });
+        server.handle(Request::Claim {
+            queue: "emails".into(),
+            visibility_timeout_secs: 30,
+        });
+        server.handle(Request::Ack {
+            queue: "nope".into(),
+            id: "nope".into(),
+        });
+        server
+    }
+
+    #[test]
+    fn healthz_is_ok_json() {
+        let server = Server::in_memory();
+        let (status, content_type, body) = route("GET", "/healthz", &server);
+        assert_eq!(status, 200);
+        assert_eq!(content_type, "application/json");
+        assert_eq!(body, r#"{"status":"ok"}"#);
+    }
+
+    #[test]
+    fn metrics_reflects_handled_requests_and_queue_gauges() {
+        let server = seeded_server();
+        let (status, content_type, body) = route("GET", "/metrics", &server);
+        assert_eq!(status, 200);
+        assert!(content_type.starts_with("text/plain"));
+        assert!(body.contains("rust_queue_enqueued_total 2\n"));
+        assert!(body.contains("rust_queue_claimed_total 1\n"));
+        assert!(body.contains("rust_queue_errors_total 1\n"));
+        assert!(body.contains("rust_queue_queued{queue=\"emails\"} 1\n"));
+        assert!(body.contains("rust_queue_claimed{queue=\"emails\"} 1\n"));
+    }
+
+    #[test]
+    fn queues_lists_loaded_queues_as_json() {
+        let server = seeded_server();
+        let (status, _, body) = route("GET", "/queues", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let queues = parsed.as_array().unwrap();
+        // Two queues are loaded: "emails" plus "nope", which the failed
+        // ack in the seed created (ack on an unknown queue creates it).
+        assert_eq!(queues.len(), 2);
+        let emails = queues
+            .iter()
+            .find(|q| q["queue"] == "emails")
+            .expect("emails queue listed");
+        assert_eq!(emails["queued"], 1);
+        assert_eq!(emails["claimed"], 1);
+    }
+
+    #[test]
+    fn unknown_path_is_404_and_post_is_405() {
+        let server = Server::in_memory();
+        assert_eq!(route("GET", "/nope", &server).0, 404);
+        assert_eq!(route("POST", "/healthz", &server).0, 405);
+    }
+
+    #[test]
+    fn admin_serves_over_a_real_socket() {
+        use std::io::Read;
+        let server = seeded_server();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || serve_admin(listener, server).expect("serve"));
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            .expect("write");
+        let mut out = String::new();
+        stream.read_to_string(&mut out).expect("read");
+        assert!(out.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(out.contains("{\"status\":\"ok\"}"));
+    }
+}
