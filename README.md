@@ -9,7 +9,7 @@ claiming, visibility timeouts, retries with backoff, and dead-lettering.
 
 - [x] Project scaffold (Cargo workspace, README roadmap, license, gitignore, CI)
 - [x] Core queue: enqueue / claim / ack / fail / dead-letter (in-memory)
-- [ ] Persistence (append-only log + snapshots)
+- [x] Persistence (append-only log + snapshots)
 - [ ] TCP server + wire protocol (enqueue/claim/ack/fail over the network)
 - [ ] Worker client library + CLI
 - [ ] Delayed + scheduled jobs
@@ -22,6 +22,21 @@ claiming, visibility timeouts, retries with backoff, and dead-lettering.
 cargo test
 cargo run -- claim   # demo: enqueue 3 tasks, claim + ack one
 ```
+
+## Persistence
+
+```sh
+cargo run -- --data-dir ./data        # enqueue 3 tasks, durably
+cargo run -- --data-dir ./data claim  # claim + ack one (survives restarts)
+cargo run -- --data-dir ./data status
+cargo run -- --data-dir ./data checkpoint  # snapshot + truncate journal
+```
+
+Every mutation is appended to `journal.log` and `fsync`ed *before* it is
+applied in memory; `checkpoint` writes an atomic `snapshot.json` and
+truncates the journal. A crash loses at most a torn final journal line,
+which is skipped on reopen. See [docs/persistence.md](docs/persistence.md)
+for the format, recovery procedure, and honest limitations.
 
 ## Design
 
