@@ -635,3 +635,79 @@ fn server_metrics_count_handled_requests() {
     assert_eq!(snap.schedules_fired, 0);
     assert_eq!(snap.errors, 1);
 }
+
+#[test]
+fn admin_endpoints_live_on_real_server_process() {
+    use std::io::Read;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port()
+    }
+    fn wait_for(addr: &std::net::SocketAddr) {
+        for _ in 0..100 {
+            if TcpStream::connect(addr).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("server did not start listening on {addr}");
+    }
+    fn http_get(addr: &std::net::SocketAddr, path: &str) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect admin");
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .expect("write http");
+        let mut out = String::new();
+        stream.read_to_string(&mut out).expect("read http");
+        out
+    }
+
+    let port = free_port();
+    let admin_port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+    let admin_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_port}").parse().expect("addr");
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_rq-server"))
+        .args([
+            "--addr",
+            &format!("127.0.0.1:{port}"),
+            "--admin-addr",
+            &format!("127.0.0.1:{admin_port}"),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rq-server");
+    wait_for(&addr);
+    wait_for(&admin_addr);
+    {
+        let mut client = Client::connect(&addr);
+        client.request(&Request::Enqueue {
+            queue: "jobs".into(),
+            task: task("j1"),
+            delay_secs: 0,
+        });
+    }
+    let health = http_get(&admin_addr, "/healthz");
+    assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "{health}");
+    assert!(health.contains(r#"{"status":"ok"}"#));
+    let metrics = http_get(&admin_addr, "/metrics");
+    assert!(metrics.starts_with("HTTP/1.1 200 OK\r\n"), "{metrics}");
+    assert!(metrics.contains("rust_queue_enqueued_total 1\n"));
+    assert!(metrics.contains("rust_queue_queued{queue=\"jobs\"} 1\n"));
+    let queues = http_get(&admin_addr, "/queues");
+    assert!(queues.starts_with("HTTP/1.1 200 OK\r\n"), "{queues}");
+    assert!(queues.contains(r#""queue":"jobs""#));
+    let missing = http_get(&admin_addr, "/nope");
+    assert!(
+        missing.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "{missing}"
+    );
+    child.kill().expect("kill rq-server");
+    child.wait().expect("wait");
+}
