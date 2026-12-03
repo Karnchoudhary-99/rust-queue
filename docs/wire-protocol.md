@@ -1,0 +1,86 @@
+# Wire protocol
+
+`rq-server` speaks **newline-delimited JSON (NDJSON)** over TCP: one
+request object per line, one response object per line. No length prefix,
+no binary framing — the protocol is debuggable with `nc` and scriptable
+with `jq`.
+
+```sh
+rq-server --data-dir ./data        # durable server on 127.0.0.1:7878
+```
+
+## Requests
+
+Every request is a JSON object with an `op` field. `queue` names a
+queue (created on first use); the server validates names as single safe
+path components — non-empty, no `/`, `\`, `.` or `..` — because in
+durable mode a queue is a directory.
+
+| `op` | Fields | Meaning |
+| --- | --- | --- |
+| `ping` | — | Liveness check. |
+| `enqueue` | `queue`, `task` | Enqueue `task` in `queue`. The server overwrites the task's `queue` field with the request's queue, and stamps `created_at` with the current time when the client left it at 0. Duplicate ids are rejected. |
+| `claim` | `queue`, `visibility_timeout_secs` (default 30) | Claim the highest-priority ready task; `task: null` when nothing is claimable. The claim expires after the visibility timeout, returning the task to the queue. |
+| `ack` | `queue`, `id` | Acknowledge a claimed task: it is done and removed. |
+| `fail` | `queue`, `id`, `backoff_secs` (default 5) | Fail a claimed task: retry with backoff, or dead-letter it once `max_attempts` is reached. |
+| `status` | `queue` | Queue depth and dead-letter counts. Read-only: it does **not** create the queue, and an unknown queue reports all zeros. |
+
+## Responses
+
+Every response is a JSON object with an `op` field matching the request:
+
+```json
+{"op": "pong"}
+{"op": "enqueued", "queue": "emails", "id": "t1"}
+{"op": "claimed", "queue": "emails", "task": {"task": {...}, "claim_deadline": 1733333333}}
+{"op": "claimed", "queue": "emails", "task": null}
+{"op": "acked", "queue": "emails", "id": "t1"}
+{"op": "failed", "queue": "emails", "id": "t1", "state": "Queued"}
+{"op": "status", "queue": "emails", "queued": 2, "claimed": 1, "dead": 0}
+{"op": "error", "message": "task nope not found"}
+```
+
+Errors never close the connection (except an over-long line, below):
+a bad request yields an `error` response and the next line is read
+normally. Error messages are the store's own (`task … not found`,
+`task … is not claimed`, `task … already exists in queue …`).
+
+## Example session
+
+```sh
+$ printf '%s\n' \
+  '{"op":"enqueue","queue":"emails","task":{"id":"t1","queue":"emails","payload":{"to":"a@b.c"},"priority":"High","state":"Queued","not_before":0,"attempts":0,"max_attempts":3,"claim_deadline":0,"created_at":0}}' \
+  '{"op":"claim","queue":"emails"}' \
+  '{"op":"ack","queue":"emails","id":"t1"}' \
+  | nc 127.0.0.1 7878
+{"op":"enqueued","queue":"emails","id":"t1"}
+{"op":"claimed","queue":"emails","task":{"task":{"id":"t1",...},"claim_deadline":...}}
+{"op":"acked","queue":"emails","id":"t1"}
+```
+
+## Durable layout
+
+In durable mode (`--data-dir`), each queue is a [`PersistentQueue`]
+under `<data-dir>/<queue-name>/` (`journal.log` + `snapshot.json`),
+exactly the layout documented in `persistence.md`. A server restart
+reloads each queue lazily on first use; the restart test in
+`tests/server_tests.rs` kills the process with SIGKILL and verifies a
+queued task is still claimable afterwards.
+
+## Honest limitations
+
+- **No authentication, no TLS.** The server binds `127.0.0.1` by
+  default and trusts every client that can connect. Do not expose it
+  to an untrusted network.
+- **One global lock.** All queues share a single `Mutex`, locked for
+  the duration of one request. Concurrent clients are correct, but
+  requests never run in parallel; throughput is bounded by that lock
+  (and by `fsync` in durable mode).
+- **One request line is capped at 1 MiB.** A longer line gets an
+  `error` response and the connection is closed, so the rest of the
+  line cannot desync framing.
+- **Ack/fail/claim on an unknown queue name create that (empty)
+  queue.** Only `status` is read-only. In durable mode that means a
+  mistyped queue name leaves behind an empty directory.
+- **Thread per connection.** Connection count is bounded only by the
+  OS; there is no connection limit or idle timeout yet.
