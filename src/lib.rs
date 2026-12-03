@@ -1,0 +1,11 @@
+//! rust-queue: a Redis-style distributed task queue.
+//!
+//! Core concepts: named queues hold [`Task`]s. Workers claim tasks with a
+//! visibility timeout; a claimed task that is not finished in time returns
+//! to the queue. Failed tasks retry with backoff up to a limit, then move
+//! to a dead-letter queue.
+pub mod queue;
+pub mod task;
+
+pub use queue::{ClaimedTask, Queue, QueueError};
+pub use task::{Priority, Task, TaskState};
