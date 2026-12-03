@@ -11,7 +11,7 @@ claiming, visibility timeouts, retries with backoff, and dead-lettering.
 - [x] Core queue: enqueue / claim / ack / fail / dead-letter (in-memory)
 - [x] Persistence (append-only log + snapshots)
 - [x] TCP server + wire protocol (enqueue/claim/ack/fail over the network)
-- [ ] Worker client library + CLI
+- [x] Worker client library + CLI
 - [ ] Delayed + scheduled jobs
 - [ ] Metrics + admin HTTP endpoints
 - [ ] Benchmarks + docs
@@ -49,6 +49,21 @@ Clients speak newline-delimited JSON — one request per line, one
 response per line (`ping`, `enqueue`, `claim`, `ack`, `fail`, `status`).
 See [docs/wire-protocol.md](docs/wire-protocol.md) for the full op table
 and a live `nc` example.
+
+## Worker client + CLI
+
+```sh
+cargo run --bin rq-server &  # start a server first
+cargo run --bin rq-worker -- --queue demo --dry-run --max-tasks 3
+cargo run --bin rq-worker -- --queue demo --exec "python3 send_mail.py"
+```
+
+`Client` (blocking, std-only) speaks the wire protocol from Rust
+code; `Worker` runs the claim/handle/ack loop with retry stats; and
+`rq-worker` consumes a queue by running a command per task
+(`RQ_TASK_ID`, `RQ_QUEUE`, `RQ_PAYLOAD` in the environment, exit 0
+acks). See [docs/worker.md](docs/worker.md) for the API, flags, and
+honest limitations.
 
 ## Design
 

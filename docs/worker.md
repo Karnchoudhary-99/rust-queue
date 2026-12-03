@@ -1,0 +1,107 @@
+# Worker client library + `rq-worker` CLI
+
+The server is only half a queue: something has to *do* the work. The
+client library (`src/client.rs`) and worker loop (`src/worker.rs`) are
+that half, and `rq-worker` is the ready-made consumer process.
+
+## `Client`: a blocking TCP client
+
+```rust
+use rust_queue::{Client, Task};
+
+let mut client = Client::connect("127.0.0.1:7878")?;
+client.ping()?;
+let id = client.enqueue("emails", Task::new("t1", "emails", serde_json::json!({"to": "a@b.c"})))?;
+let claimed = client.claim("emails", 30)?;   // Option<ClaimedTask>
+client.ack("emails", "t1")?;
+let state = client.fail("emails", "t1", 5)?; // TaskState::Queued (retry) or Dead
+let status = client.status("emails")?;       // QueueStatus { queued, claimed, dead }
+```
+
+Notes:
+
+- One `Client` = one TCP connection, synchronous, std-only. A worker
+  process runs one client per thread.
+- Every call writes one NDJSON request line and reads one response
+  line (same framing as `docs/wire-protocol.md`, same 1 MiB cap).
+- Read/write timeouts default to 30 s (`Client::connect_timeout`
+  overrides). A dead server fails a call instead of hanging the
+  worker.
+- `Client::request(&Request)` is the raw form: it returns the
+  response as-is, including `Response::Error`. The typed methods map
+  that to `ClientError::Server` and a wrong-kind response to
+  `ClientError::UnexpectedResponse`.
+- A client never reconnects. If the connection drops, calls fail with
+  `ClientError::Io` / `ClientError::Protocol` and the caller should
+  build a fresh client. `Worker` counts consecutive transport errors
+  and gives up after `max_consecutive_errors` (default 5) so a
+  supervisor can restart it cleanly.
+
+## `Worker`: the claim/handle/ack loop
+
+```rust
+use rust_queue::{Client, HandlerError, Worker, WorkerConfig};
+
+let client = Client::connect("127.0.0.1:7878")?;
+let config = WorkerConfig {
+    queue: "emails".to_string(),
+    max_tasks: Some(100), // None = run forever
+    ..WorkerConfig::default()
+};
+let mut worker = Worker::new(client, config);
+let stats = worker.run(|task| {
+    send_email(&task.payload).map_err(|e| HandlerError::retry(e.to_string()))
+})?;
+println!("acked={} failed={} dead={}", stats.acked, stats.failed, stats.dead);
+```
+
+- The handler returns `Ok(())` → ack, `Err(HandlerError)` → fail
+  with the configured backoff. `HandlerError::retry` vs
+  `HandlerError::permanent` is advisory only: the server retries a
+  failed task until `max_attempts` either way, then dead-letters it.
+  A permanent failure still consumes an attempt — the distinction
+  exists so logs can tell a bad payload from a transient outage.
+- An empty queue is polled every `poll_interval` (default 500 ms).
+- Handler failures never stop the loop. Transport errors sleep and
+  retry; after `max_consecutive_errors` in a row the run returns
+  `WorkerError::Client`.
+- Shutdown: kill the process. A claimed-but-unacked task reappears
+  when its visibility timeout expires — that is what the timeout is
+  for. There is deliberately no in-process stop flag or signal
+  handling.
+
+## `rq-worker`: the CLI consumer
+
+```sh
+rq-server &                                    # start a server first
+rq-worker --queue emails --dry-run             # print payloads, ack them
+rq-worker --queue emails --exec "python3 send_mail.py"
+rq-worker --queue emails --exec "sh worker.sh" --max-tasks 10
+```
+
+With `--exec <command>`, each claimed task runs the command with:
+
+- `RQ_TASK_ID` — the task id
+- `RQ_QUEUE` — the queue name
+- `RQ_PAYLOAD` — the task payload as compact JSON
+
+Exit status 0 acks the task; anything else fails it (retry with
+backoff, dead-letter after `max_attempts`). The command is split on
+whitespace — no shell is involved, so use a wrapper script if you
+need shell features.
+
+Flags: `--addr` (default `127.0.0.1:7878`), `--queue` (required),
+`--poll-ms` (default 500), `--visibility-timeout` (default 30 s),
+`--backoff` (default 5 s), `--max-tasks` (default: run forever).
+
+## Honest limitations
+
+- One connection per client, no pooling and no reconnect — a worker
+  that loses its server must be restarted by its supervisor.
+- The worker loop is single-threaded: one task at a time per worker.
+  Scale by running more `rq-worker` processes (the visibility
+  timeout keeps them from double-claiming).
+- `--exec` splits on whitespace; commands with quoted arguments need
+  a wrapper script.
+- `HandlerError::permanent` does not skip the server's retry policy:
+  the task still retries until `max_attempts`.
