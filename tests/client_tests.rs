@@ -323,3 +323,61 @@ fn worker_stops_when_server_disappears_mid_run() {
     assert!(matches!(err, rust_queue::WorkerError::Client(_)));
     assert!(worker.stats().errors >= 2);
 }
+
+#[test]
+fn client_enqueue_delayed_reports_delayed_then_claims() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client
+        .enqueue_delayed("q", task("later"), 3600)
+        .expect("enqueue delayed");
+    // Still delayed: nothing to claim, status shows it as delayed.
+    assert!(client.claim("q", 30).expect("claim").is_none());
+    let status = client.status("q").expect("status");
+    assert_eq!((status.queued, status.delayed, status.dead), (0, 1, 0));
+    // A short delay becomes claimable.
+    client
+        .enqueue_delayed("q", task("soon"), 1)
+        .expect("enqueue delayed");
+    thread::sleep(Duration::from_millis(1200));
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    assert_eq!(claimed.task.id, "soon");
+}
+
+#[test]
+fn client_schedule_list_cancel_round_trip() {
+    let server = Server::in_memory();
+    server.start_scheduler();
+    let addr = start_server(server);
+    let mut client = connect(&addr);
+    let id = client
+        .schedule(
+            "ticks",
+            serde_json::json!({"job": "tick"}),
+            Priority::Normal,
+            3,
+            1,
+        )
+        .expect("schedule");
+    assert_eq!(id, "sched-1");
+    let listed = client.list_schedules().expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].queue, "ticks");
+    assert_eq!(listed[0].interval_secs, 1);
+
+    // The ticker fires the schedule into the queue.
+    thread::sleep(Duration::from_millis(1500));
+    let status = client.status("ticks").expect("status");
+    assert!(status.queued >= 1, "schedule did not fire: {status:?}");
+
+    client.cancel_schedule(&id).expect("cancel");
+    assert!(client.list_schedules().expect("list").is_empty());
+    // Cancelling twice is a server error.
+    let err = client.cancel_schedule(&id).unwrap_err();
+    assert!(matches!(err, ClientError::Server(_)));
+    // A zero interval is a server error too.
+    let err = client
+        .schedule("q", serde_json::json!({}), Priority::Normal, 3, 0)
+        .unwrap_err();
+    assert!(matches!(err, ClientError::Server(_)));
+}
