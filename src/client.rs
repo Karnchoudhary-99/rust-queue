@@ -62,6 +62,8 @@ pub enum ClientError {
 pub struct QueueStatus {
     pub queued: usize,
     pub claimed: usize,
+    /// Queued tasks whose `not_before` is still in the future.
+    pub delayed: usize,
     pub dead: usize,
 }
 
@@ -142,14 +144,77 @@ impl Client {
     /// Enqueue `task` in `queue`, creating the queue if needed.
     /// Returns the task id the server stored.
     pub fn enqueue(&mut self, queue: &str, task: Task) -> Result<String, ClientError> {
+        self.enqueue_delayed(queue, task, 0)
+    }
+
+    /// Enqueue `task` in `queue`, not claimable until `delay_secs`
+    /// seconds from now. Returns the task id the server stored.
+    pub fn enqueue_delayed(
+        &mut self,
+        queue: &str,
+        task: Task,
+        delay_secs: u64,
+    ) -> Result<String, ClientError> {
         let req = Request::Enqueue {
             queue: queue.to_string(),
             task,
+            delay_secs,
         };
         match Self::ok_or_server(self.request(&req)?)? {
             Response::Enqueued { id, .. } => Ok(id),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "enqueued",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Register a recurring job: every `interval_secs` seconds the
+    /// server enqueues a fresh task with `payload` into `queue`.
+    /// Returns the schedule id (e.g. `sched-1`).
+    pub fn schedule(
+        &mut self,
+        queue: &str,
+        payload: serde_json::Value,
+        priority: crate::task::Priority,
+        max_attempts: u32,
+        interval_secs: u64,
+    ) -> Result<String, ClientError> {
+        let req = Request::Schedule {
+            queue: queue.to_string(),
+            payload,
+            priority,
+            max_attempts,
+            interval_secs,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Scheduled { id, .. } => Ok(id),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "scheduled",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Cancel a schedule by id.
+    pub fn cancel_schedule(&mut self, id: &str) -> Result<(), ClientError> {
+        let req = Request::CancelSchedule { id: id.to_string() };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::ScheduleCancelled { .. } => Ok(()),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "schedule_cancelled",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// List all registered schedules, sorted by id.
+    pub fn list_schedules(&mut self) -> Result<Vec<crate::schedule::Schedule>, ClientError> {
+        let req = Request::ListSchedules;
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Schedules { schedules } => Ok(schedules),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "schedules",
                 got: Box::new(other),
             }),
         }
@@ -224,11 +289,13 @@ impl Client {
             Response::Status {
                 queued,
                 claimed,
+                delayed,
                 dead,
                 ..
             } => Ok(QueueStatus {
                 queued,
                 claimed,
+                delayed,
                 dead,
             }),
             other => Err(ClientError::UnexpectedResponse {

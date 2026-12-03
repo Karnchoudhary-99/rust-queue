@@ -19,11 +19,14 @@ durable mode a queue is a directory.
 | `op` | Fields | Meaning |
 | --- | --- | --- |
 | `ping` | — | Liveness check. |
-| `enqueue` | `queue`, `task` | Enqueue `task` in `queue`. The server overwrites the task's `queue` field with the request's queue, and stamps `created_at` with the current time when the client left it at 0. Duplicate ids are rejected. |
+| `enqueue` | `queue`, `task`, `delay_secs` (default 0) | Enqueue `task` in `queue`. The server overwrites the task's `queue` field with the request's queue, and stamps `created_at` with the current time when the client left it at 0. Duplicate ids are rejected. A non-zero `delay_secs` sets `not_before = now + delay_secs`, so the task is unclaimable until then (see [scheduled-jobs.md](scheduled-jobs.md)). |
 | `claim` | `queue`, `visibility_timeout_secs` (default 30) | Claim the highest-priority ready task; `task: null` when nothing is claimable. The claim expires after the visibility timeout, returning the task to the queue. |
 | `ack` | `queue`, `id` | Acknowledge a claimed task: it is done and removed. |
 | `fail` | `queue`, `id`, `backoff_secs` (default 5) | Fail a claimed task: retry with backoff, or dead-letter it once `max_attempts` is reached. |
-| `status` | `queue` | Queue depth and dead-letter counts. Read-only: it does **not** create the queue, and an unknown queue reports all zeros. |
+| `status` | `queue` | Queue depth and dead-letter counts, including `delayed` (queued tasks whose `not_before` is still in the future). Read-only: it does **not** create the queue, and an unknown queue reports all zeros. |
+| `schedule` | `queue`, `payload`, `priority` (default Normal), `max_attempts` (default 3), `interval_secs` | Register a recurring job: every `interval_secs` seconds the server enqueues a fresh task with `payload` into `queue`. `interval_secs` must be ≥ 1. See [scheduled-jobs.md](scheduled-jobs.md). |
+| `cancel_schedule` | `id` | Cancel a schedule; unknown ids are an error. |
+| `list_schedules` | — | List all schedules, sorted by id. |
 
 ## Responses
 
@@ -36,7 +39,10 @@ Every response is a JSON object with an `op` field matching the request:
 {"op": "claimed", "queue": "emails", "task": null}
 {"op": "acked", "queue": "emails", "id": "t1"}
 {"op": "failed", "queue": "emails", "id": "t1", "state": "Queued"}
-{"op": "status", "queue": "emails", "queued": 2, "claimed": 1, "dead": 0}
+{"op": "status", "queue": "emails", "queued": 2, "claimed": 1, "delayed": 0, "dead": 0}
+{"op": "scheduled", "id": "sched-1", "queue": "reports", "next_run_at": 1764787200}
+{"op": "schedule_cancelled", "id": "sched-1"}
+{"op": "schedules", "schedules": [{"id": "sched-1", "queue": "reports", "payload": {"job": "nightly"}, "priority": "Normal", "max_attempts": 3, "interval_secs": 3600, "next_run_at": 1764787200, "runs": 0}]}
 {"op": "error", "message": "task nope not found"}
 ```
 

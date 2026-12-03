@@ -74,11 +74,13 @@ fn enqueue_claim_ack_round_trip() {
     let enq = client.request(&Request::Enqueue {
         queue: "emails".into(),
         task: task("low").with_priority(Priority::Low),
+        delay_secs: 0,
     });
     assert!(matches!(enq, Response::Enqueued { id, .. } if id == "low"));
     client.request(&Request::Enqueue {
         queue: "emails".into(),
         task: task("high").with_priority(Priority::High),
+        delay_secs: 0,
     });
 
     // High priority is claimed first even though it was enqueued second.
@@ -141,10 +143,12 @@ fn duplicate_enqueue_is_error() {
     client.request(&Request::Enqueue {
         queue: "q".into(),
         task: task("t1"),
+        delay_secs: 0,
     });
     let resp = client.request(&Request::Enqueue {
         queue: "q".into(),
         task: task("t1"),
+        delay_secs: 0,
     });
     assert!(matches!(resp, Response::Error { .. }));
 }
@@ -156,6 +160,7 @@ fn fail_retries_then_dead_letters() {
     client.request(&Request::Enqueue {
         queue: "q".into(),
         task: task("t1").with_max_attempts(1),
+        delay_secs: 0,
     });
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
@@ -203,10 +208,12 @@ fn queues_are_isolated() {
     client.request(&Request::Enqueue {
         queue: "a".into(),
         task: task("t1"),
+        delay_secs: 0,
     });
     client.request(&Request::Enqueue {
         queue: "b".into(),
         task: task("t2"),
+        delay_secs: 0,
     });
     let claimed = client.request(&Request::Claim {
         queue: "a".into(),
@@ -227,6 +234,7 @@ fn invalid_queue_name_is_rejected() {
     let resp = client.request(&Request::Enqueue {
         queue: "../escape".into(),
         task: task("t1"),
+        delay_secs: 0,
     });
     assert!(matches!(resp, Response::Error { .. }));
 }
@@ -259,6 +267,7 @@ fn concurrent_clients_enqueue_safely() {
             client.request(&Request::Enqueue {
                 queue: "shared".into(),
                 task: task(&format!("t{i}")),
+                delay_secs: 0,
             });
         }));
     }
@@ -338,6 +347,7 @@ fn durable_server_survives_kill_and_restart() {
         client.request(&Request::Enqueue {
             queue: "jobs".into(),
             task: task("survivor"),
+            delay_secs: 0,
         });
         let status = client.request(&Request::Status {
             queue: "jobs".into(),
@@ -364,5 +374,175 @@ fn durable_server_survives_kill_and_restart() {
     }
     child2.kill().expect("kill rq-server (2nd)");
     child2.wait().expect("wait (2nd)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delayed_task_is_not_claimable_until_its_time() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    // A task delayed by an hour: not claimable, visible as delayed.
+    client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("later"),
+        delay_secs: 3600,
+    });
+    let claimed = client.request(&Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(claimed, Response::Claimed { task: None, .. }));
+    let status = client.request(&Request::Status { queue: "q".into() });
+    assert!(matches!(
+        status,
+        Response::Status {
+            queued: 0,
+            delayed: 1,
+            ..
+        }
+    ));
+    // A 1-second delay becomes claimable after the second passes.
+    client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("soon"),
+        delay_secs: 1,
+    });
+    let claimed = client.request(&Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(claimed, Response::Claimed { task: None, .. }));
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let claimed = client.request(&Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    match claimed {
+        Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "soon"),
+        other => panic!("delayed task never became claimable: {other:?}"),
+    }
+}
+
+#[test]
+fn schedule_fires_recurring_tasks_and_cancel_stops_it() {
+    let server = Server::in_memory();
+    server.start_scheduler();
+    let addr = start_server(server);
+    let mut client = Client::connect(&addr);
+    let scheduled = client.request(&Request::Schedule {
+        queue: "ticks".into(),
+        payload: serde_json::json!({"job": "tick"}),
+        priority: Priority::Normal,
+        max_attempts: 3,
+        interval_secs: 1,
+    });
+    let id = match scheduled {
+        Response::Scheduled { id, .. } => id,
+        other => panic!("schedule failed: {other:?}"),
+    };
+    assert_eq!(id, "sched-1");
+
+    // At least two firings in ~2.5s (1s ticker, 1s interval).
+    std::thread::sleep(std::time::Duration::from_millis(2600));
+    let status = client.request(&Request::Status {
+        queue: "ticks".into(),
+    });
+    let queued = match status {
+        Response::Status { queued, .. } => queued,
+        other => panic!("unexpected status: {other:?}"),
+    };
+    assert!(queued >= 2, "expected >= 2 fired tasks, got {queued}");
+
+    // Fired tasks trace back to the schedule.
+    let claimed = client.request(&Request::Claim {
+        queue: "ticks".into(),
+        visibility_timeout_secs: 30,
+    });
+    match claimed {
+        Response::Claimed { task: Some(c), .. } => {
+            assert!(c.task.id.starts_with("sched-1-"), "id: {}", c.task.id)
+        }
+        other => panic!("no fired task to claim: {other:?}"),
+    }
+
+    // Cancel stops further firings.
+    let cancelled = client.request(&Request::CancelSchedule { id: id.clone() });
+    assert!(matches!(
+        cancelled,
+        Response::ScheduleCancelled { id: got } if got == id
+    ));
+    let listed = client.request(&Request::ListSchedules);
+    assert!(matches!(listed, Response::Schedules { schedules } if schedules.is_empty()));
+    let before = match client.request(&Request::Status {
+        queue: "ticks".into(),
+    }) {
+        Response::Status { queued, .. } => queued,
+        other => panic!("unexpected status: {other:?}"),
+    };
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let after = match client.request(&Request::Status {
+        queue: "ticks".into(),
+    }) {
+        Response::Status { queued, .. } => queued,
+        other => panic!("unexpected status: {other:?}"),
+    };
+    // `before` was measured after the claim above, so with the
+    // schedule cancelled the count must not move at all.
+    assert_eq!(after, before, "cancelled schedule kept firing");
+}
+
+#[test]
+fn schedule_validation_errors() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let zero = client.request(&Request::Schedule {
+        queue: "q".into(),
+        payload: serde_json::json!({}),
+        priority: Priority::Normal,
+        max_attempts: 3,
+        interval_secs: 0,
+    });
+    assert!(matches!(zero, Response::Error { .. }));
+    let bad_queue = client.request(&Request::Schedule {
+        queue: "../escape".into(),
+        payload: serde_json::json!({}),
+        priority: Priority::Normal,
+        max_attempts: 3,
+        interval_secs: 60,
+    });
+    assert!(matches!(bad_queue, Response::Error { .. }));
+    let unknown = client.request(&Request::CancelSchedule {
+        id: "sched-99".into(),
+    });
+    assert!(matches!(unknown, Response::Error { .. }));
+}
+
+#[test]
+fn schedules_survive_durable_restart() {
+    let dir = std::env::temp_dir().join(format!("rq-sched-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let server = Server::durable(&dir);
+    let scheduled = server.handle(Request::Schedule {
+        queue: "nightly".into(),
+        payload: serde_json::json!({"job": "report"}),
+        priority: Priority::High,
+        max_attempts: 2,
+        interval_secs: 3600,
+    });
+    assert!(matches!(scheduled, Response::Scheduled { .. }));
+    drop(server);
+
+    // A fresh server on the same data dir reloads the schedule.
+    let server2 = Server::durable(&dir);
+    let listed = server2.handle(Request::ListSchedules);
+    match listed {
+        Response::Schedules { schedules } => {
+            assert_eq!(schedules.len(), 1);
+            assert_eq!(schedules[0].id, "sched-1");
+            assert_eq!(schedules[0].queue, "nightly");
+            assert_eq!(schedules[0].priority, Priority::High);
+        }
+        other => panic!("schedules did not survive restart: {other:?}"),
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

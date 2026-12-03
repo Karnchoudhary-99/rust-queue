@@ -21,6 +21,7 @@
 use crate::persist::PersistentQueue;
 use crate::protocol::{decode_request, encode_response, Request, Response, MAX_LINE_BYTES};
 use crate::queue::Queue;
+use crate::schedule::ScheduleRegistry;
 use crate::store::{QueueStore, StoreError};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -52,10 +53,13 @@ fn valid_queue_name(name: &str) -> bool {
 type QueueFactory = dyn Fn(&str) -> Result<Box<dyn QueueStore>, StoreError> + Send + Sync;
 
 /// A task-queue server over TCP. Cheap to clone: clones share the same
-/// stores and factory.
+/// stores, factory, and schedules.
 pub struct Server {
     stores: Arc<Mutex<HashMap<String, Box<dyn QueueStore>>>>,
     open: Arc<QueueFactory>,
+    schedules: Arc<Mutex<ScheduleRegistry>>,
+    /// Where schedules are saved in durable mode (`None` = in-memory).
+    schedule_path: Option<PathBuf>,
 }
 
 impl Clone for Server {
@@ -63,6 +67,8 @@ impl Clone for Server {
         Self {
             stores: Arc::clone(&self.stores),
             open: Arc::clone(&self.open),
+            schedules: Arc::clone(&self.schedules),
+            schedule_path: self.schedule_path.clone(),
         }
     }
 }
@@ -76,6 +82,8 @@ impl Server {
         Self {
             stores: Arc::new(Mutex::new(HashMap::new())),
             open: Arc::new(open),
+            schedules: Arc::new(Mutex::new(ScheduleRegistry::new())),
+            schedule_path: None,
         }
     }
 
@@ -86,13 +94,40 @@ impl Server {
 
     /// Durable server: each queue is persisted under
     /// `<data-dir>/<queue-name>/` and reloaded on first use after a
-    /// restart.
+    /// restart. Schedules live in `<data-dir>/schedules.json` and are
+    /// reloaded at startup; a corrupt schedules file is logged and
+    /// the server starts with an empty registry (queued tasks are
+    /// the durable-critical state — schedules can be re-registered).
     pub fn durable(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
-        Self::new(move |name| {
+        let schedule_path = data_dir.join("schedules.json");
+        let schedules = match ScheduleRegistry::load(&schedule_path) {
+            Ok(reg) => reg,
+            Err(e) => {
+                eprintln!("rq-server: ignoring corrupt schedules file {schedule_path:?}: {e}");
+                ScheduleRegistry::new()
+            }
+        };
+        let mut server = Self::new(move |name| {
             let queue = PersistentQueue::open(data_dir.join(name), name)?;
             Ok(Box::new(queue))
-        })
+        });
+        server.schedules = Arc::new(Mutex::new(schedules));
+        server.schedule_path = Some(schedule_path);
+        server
+    }
+
+    /// Save the schedule registry to disk when durable. Failures are
+    /// logged, not fatal: the in-memory registry stays correct, and
+    /// only a restart would lose the change.
+    fn save_schedules(&self) {
+        let Some(path) = &self.schedule_path else {
+            return;
+        };
+        let schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = schedules.save(path) {
+            eprintln!("rq-server: failed to save schedules to {path:?}: {e}");
+        }
     }
 
     /// Load the store for `queue`, creating it via the factory when it
@@ -123,15 +158,23 @@ impl Server {
         let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         match req {
             Request::Ping => Response::Pong,
-            Request::Enqueue { queue, mut task } => {
+            Request::Enqueue {
+                queue,
+                mut task,
+                delay_secs,
+            } => {
                 match self.store(&mut stores, &queue) {
                     Ok(store) => {
                         // The server is authoritative about which queue a
                         // task belongs to, and stamps creation time when
-                        // the client left it unset.
+                        // the client left it unset. A requested delay
+                        // moves the task's earliest claim time forward.
                         task.queue = queue.clone();
                         if task.created_at == 0 {
                             task.created_at = now;
+                        }
+                        if delay_secs > 0 {
+                            task.not_before = now + delay_secs;
                         }
                         let id = task.id.clone();
                         match store.enqueue(task) {
@@ -195,11 +238,12 @@ impl Server {
                 // Status is read-only: it must not create the queue.
                 match stores.get(&queue) {
                     Some(store) => {
-                        let (queued, claimed, dead) = store.counts();
+                        let (queued, claimed, delayed, dead) = store.counts(now);
                         Response::Status {
                             queue,
                             queued,
                             claimed,
+                            delayed,
                             dead,
                         }
                     }
@@ -207,11 +251,120 @@ impl Server {
                         queue,
                         queued: 0,
                         claimed: 0,
+                        delayed: 0,
                         dead: 0,
                     },
                 }
             }
+            Request::Schedule {
+                queue,
+                payload,
+                priority,
+                max_attempts,
+                interval_secs,
+            } => {
+                if !valid_queue_name(&queue) {
+                    return Response::Error {
+                        message: format!("invalid queue name: {queue}"),
+                    };
+                }
+                let result = {
+                    let mut schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
+                    schedules.add(
+                        queue.clone(),
+                        payload,
+                        priority,
+                        max_attempts,
+                        interval_secs,
+                        now,
+                    )
+                };
+                match result {
+                    Ok(schedule) => {
+                        self.save_schedules();
+                        Response::Scheduled {
+                            id: schedule.id,
+                            queue,
+                            next_run_at: schedule.next_run_at,
+                        }
+                    }
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Request::CancelSchedule { id } => {
+                let removed = {
+                    let mut schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
+                    schedules.remove(&id)
+                };
+                if removed {
+                    self.save_schedules();
+                    Response::ScheduleCancelled { id }
+                } else {
+                    Response::Error {
+                        message: format!("schedule {id} not found"),
+                    }
+                }
+            }
+            Request::ListSchedules => {
+                let schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
+                Response::Schedules {
+                    schedules: schedules.list(),
+                }
+            }
         }
+    }
+
+    /// Fire every schedule that is due right now: one fresh task per
+    /// due schedule, enqueued into its queue (created lazily, durable
+    /// when the server is). A failed enqueue is logged and skipped —
+    /// the schedule's `next_run_at` has already advanced, so a failed
+    /// firing is lost rather than retried (the registry documents
+    /// this: missed runs are skipped, never backfilled).
+    pub fn fire_due_schedules(&self) {
+        let now = now_secs();
+        let due = {
+            let mut schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
+            schedules.take_due(now)
+        };
+        if due.is_empty() {
+            return;
+        }
+        let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        for schedule in due {
+            let task = schedule.fired_task(schedule.runs);
+            let id = task.id.clone();
+            match self.store(&mut stores, &schedule.queue) {
+                Ok(store) => match store.enqueue(task) {
+                    Ok(()) => {}
+                    Err(e) => eprintln!(
+                        "rq-server: schedule {} failed to enqueue {id}: {e}",
+                        schedule.id
+                    ),
+                },
+                Err(e) => eprintln!(
+                    "rq-server: schedule {} failed to open queue: {e}",
+                    schedule.id
+                ),
+            }
+        }
+        drop(stores);
+        // Persist the advanced next_run_at / run counts, so a restart
+        // does not re-fire what already fired.
+        self.save_schedules();
+    }
+
+    /// Spawn the scheduler ticker: a background thread that fires due
+    /// schedules once a second for the lifetime of the process. Call
+    /// once per server (the thread is detached; stopping the process
+    /// stops it).
+    pub fn start_scheduler(&self) {
+        let server = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            server.fire_due_schedules();
+        });
     }
 
     /// Serve on an already-bound listener forever (until the listener

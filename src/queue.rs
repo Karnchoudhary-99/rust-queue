@@ -48,6 +48,15 @@ impl Queue {
             .count()
     }
 
+    /// Tasks queued but not yet claimable because their `not_before`
+    /// is in the future (delayed enqueue or retry backoff).
+    pub fn delayed_len(&self, now: u64) -> usize {
+        self.tasks
+            .values()
+            .filter(|t| t.state == TaskState::Queued && t.not_before > now)
+            .count()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

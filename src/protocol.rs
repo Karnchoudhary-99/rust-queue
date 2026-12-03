@@ -20,6 +20,7 @@
 //! [`MAX_LINE_BYTES`]): a bad request yields
 //! `{"op":"error","message":"..."}` and the next line is read normally.
 use crate::queue::ClaimedTask;
+use crate::schedule::Schedule;
 use crate::task::{Task, TaskState};
 use serde::{Deserialize, Serialize};
 
@@ -37,8 +38,15 @@ pub enum Request {
     Ping,
     /// Enqueue `task` in `queue`, creating the queue if needed.
     /// The server stamps `created_at` with the current time when the
-    /// client left it at 0.
-    Enqueue { queue: String, task: Task },
+    /// client left it at 0. When `delay_secs` is non-zero the task is
+    /// not claimable until `now + delay_secs` (the server sets
+    /// `not_before`); it overrides any `not_before` on the task.
+    Enqueue {
+        queue: String,
+        task: Task,
+        #[serde(default)]
+        delay_secs: u64,
+    },
     /// Claim the highest-priority ready task. `None` when the queue is
     /// empty or every task is claimed/delayed.
     Claim {
@@ -58,6 +66,27 @@ pub enum Request {
     },
     /// Queue depth and dead-letter counts.
     Status { queue: String },
+    /// Register a recurring job: every `interval_secs` seconds the
+    /// server enqueues a fresh task with `payload` into `queue`.
+    /// Answered by [`Response::Scheduled`].
+    Schedule {
+        queue: String,
+        payload: serde_json::Value,
+        #[serde(default)]
+        priority: crate::task::Priority,
+        #[serde(default = "default_max_attempts")]
+        max_attempts: u32,
+        interval_secs: u64,
+    },
+    /// Cancel a schedule by id. Answered by
+    /// [`Response::ScheduleCancelled`], or an error when unknown.
+    CancelSchedule { id: String },
+    /// List all schedules. Answered by [`Response::Schedules`].
+    ListSchedules,
+}
+
+fn default_max_attempts() -> u32 {
+    3
 }
 
 fn default_visibility_timeout() -> u64 {
@@ -94,7 +123,25 @@ pub enum Response {
         queue: String,
         queued: usize,
         claimed: usize,
+        /// Queued tasks whose `not_before` is still in the future.
+        /// Defaults to 0 for responses from older servers.
+        #[serde(default)]
+        delayed: usize,
         dead: usize,
+    },
+    /// A schedule was registered; `next_run_at` is its first firing.
+    Scheduled {
+        id: String,
+        queue: String,
+        next_run_at: u64,
+    },
+    /// A schedule was cancelled.
+    ScheduleCancelled {
+        id: String,
+    },
+    /// All registered schedules, sorted by id.
+    Schedules {
+        schedules: Vec<Schedule>,
     },
     Error {
         message: String,
@@ -139,6 +186,7 @@ mod tests {
             Request::Enqueue {
                 queue: "emails".into(),
                 task: sample_task(),
+                delay_secs: 60,
             },
             Request::Claim {
                 queue: "emails".into(),
@@ -156,12 +204,56 @@ mod tests {
             Request::Status {
                 queue: "emails".into(),
             },
+            Request::Schedule {
+                queue: "emails".into(),
+                payload: serde_json::json!({"to": "a@b.c"}),
+                priority: Priority::High,
+                max_attempts: 2,
+                interval_secs: 3600,
+            },
+            Request::CancelSchedule {
+                id: "sched-1".into(),
+            },
+            Request::ListSchedules,
         ];
         for req in requests {
             let line = encode_request(&req);
             assert!(!line.contains('\n'));
             let back = decode_request(&line).expect("round-trip");
             assert_eq!(encode_request(&back), line);
+        }
+    }
+
+    #[test]
+    fn enqueue_delay_defaults_to_zero() {
+        let req = decode_request(
+            r#"{"op":"enqueue","queue":"q","task":{"id":"t1","queue":"q","payload":null,"priority":"Normal","state":"Queued","not_before":0,"attempts":0,"max_attempts":3,"claim_deadline":0,"created_at":0}}"#,
+        )
+        .unwrap();
+        match req {
+            Request::Enqueue { delay_secs, .. } => assert_eq!(delay_secs, 0),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schedule_uses_defaults_when_omitted() {
+        let req = decode_request(
+            r#"{"op":"schedule","queue":"q","payload":{"job":"x"},"interval_secs":60}"#,
+        )
+        .unwrap();
+        match req {
+            Request::Schedule {
+                priority,
+                max_attempts,
+                interval_secs,
+                ..
+            } => {
+                assert_eq!(priority, Priority::Normal);
+                assert_eq!(max_attempts, 3);
+                assert_eq!(interval_secs, 60);
+            }
+            other => panic!("unexpected variant: {other:?}"),
         }
     }
 
@@ -214,8 +306,18 @@ mod tests {
                 queue: "q".into(),
                 queued: 2,
                 claimed: 1,
+                delayed: 1,
                 dead: 0,
             },
+            Response::Scheduled {
+                id: "sched-1".into(),
+                queue: "q".into(),
+                next_run_at: 1234,
+            },
+            Response::ScheduleCancelled {
+                id: "sched-1".into(),
+            },
+            Response::Schedules { schedules: vec![] },
             Response::Error {
                 message: "boom".into(),
             },
