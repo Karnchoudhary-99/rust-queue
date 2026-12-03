@@ -18,6 +18,7 @@
 //! `error` response and the connection stays open; a line over
 //! [`MAX_LINE_BYTES`](crate::protocol::MAX_LINE_BYTES) yields an error
 //! and the connection is closed.
+use crate::metrics::Metrics;
 use crate::persist::PersistentQueue;
 use crate::protocol::{decode_request, encode_response, Request, Response, MAX_LINE_BYTES};
 use crate::queue::Queue;
@@ -36,6 +37,21 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// The op tag of a request, for metrics counting.
+fn op_name(req: &Request) -> &'static str {
+    match req {
+        Request::Ping => "ping",
+        Request::Enqueue { .. } => "enqueue",
+        Request::Claim { .. } => "claim",
+        Request::Ack { .. } => "ack",
+        Request::Fail { .. } => "fail",
+        Request::Status { .. } => "status",
+        Request::Schedule { .. } => "schedule",
+        Request::CancelSchedule { .. } => "cancel_schedule",
+        Request::ListSchedules => "list_schedules",
+    }
 }
 
 /// A queue name is also a directory name in durable mode, so it must be
@@ -58,6 +74,7 @@ pub struct Server {
     stores: Arc<Mutex<HashMap<String, Box<dyn QueueStore>>>>,
     open: Arc<QueueFactory>,
     schedules: Arc<Mutex<ScheduleRegistry>>,
+    metrics: Arc<Metrics>,
     /// Where schedules are saved in durable mode (`None` = in-memory).
     schedule_path: Option<PathBuf>,
 }
@@ -68,6 +85,7 @@ impl Clone for Server {
             stores: Arc::clone(&self.stores),
             open: Arc::clone(&self.open),
             schedules: Arc::clone(&self.schedules),
+            metrics: Arc::clone(&self.metrics),
             schedule_path: self.schedule_path.clone(),
         }
     }
@@ -83,6 +101,7 @@ impl Server {
             stores: Arc::new(Mutex::new(HashMap::new())),
             open: Arc::new(open),
             schedules: Arc::new(Mutex::new(ScheduleRegistry::new())),
+            metrics: Arc::new(Metrics::new()),
             schedule_path: None,
         }
     }
@@ -152,8 +171,63 @@ impl Server {
 
     /// Handle one request and produce its response. Pure except for the
     /// shared store lock — no sockets involved, so tests can drive the
-    /// server without a network.
+    /// server without a network. Every handled request is counted in
+    /// the server's [`metrics`](Self::metrics).
     pub fn handle(&self, req: Request) -> Response {
+        let op = op_name(&req);
+        let resp = self.dispatch(req);
+        self.record(op, &resp);
+        resp
+    }
+
+    /// The shared metrics counters for this server.
+    pub fn metrics(&self) -> Arc<Metrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Names of the queues currently loaded (read-only snapshot).
+    pub fn queue_names(&self) -> Vec<String> {
+        let stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        let mut names: Vec<String> = stores.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Counts for one loaded queue, or `None` when the queue was never
+    /// seen. Read-only: it does not create the queue.
+    pub fn counts_for(&self, queue: &str) -> Option<(usize, usize, usize, usize)> {
+        let stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        stores.get(queue).map(|store| store.counts(now_secs()))
+    }
+
+    /// Count one handled request: a successful op bumps its counter,
+    /// any error response bumps `errors`.
+    fn record(&self, op: &str, resp: &Response) {
+        if matches!(resp, Response::Error { .. }) {
+            self.metrics.inc_errors();
+            return;
+        }
+        match (op, resp) {
+            ("enqueue", Response::Enqueued { .. }) => self.metrics.inc_enqueued(),
+            ("claim", Response::Claimed { task: Some(_), .. }) => self.metrics.inc_claimed(),
+            ("ack", Response::Acked { .. }) => self.metrics.inc_acked(),
+            ("fail", Response::Failed { state, .. }) => {
+                self.metrics.inc_failed();
+                if *state == crate::task::TaskState::Dead {
+                    self.metrics.inc_dead_lettered();
+                }
+            }
+            ("schedule", Response::Scheduled { .. }) => self.metrics.inc_schedules_registered(),
+            ("cancel_schedule", Response::ScheduleCancelled { .. }) => {
+                self.metrics.inc_schedules_cancelled()
+            }
+            _ => {}
+        }
+    }
+
+    /// The request handling itself, split out so [`handle`](Self::handle)
+    /// can count every request — including ones that return early.
+    fn dispatch(&self, req: Request) -> Response {
         let now = now_secs();
         let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         match req {
@@ -337,16 +411,22 @@ impl Server {
             let id = task.id.clone();
             match self.store(&mut stores, &schedule.queue) {
                 Ok(store) => match store.enqueue(task) {
-                    Ok(()) => {}
-                    Err(e) => eprintln!(
-                        "rq-server: schedule {} failed to enqueue {id}: {e}",
-                        schedule.id
-                    ),
+                    Ok(()) => self.metrics.inc_schedules_fired(),
+                    Err(e) => {
+                        self.metrics.inc_errors();
+                        eprintln!(
+                            "rq-server: schedule {} failed to enqueue {id}: {e}",
+                            schedule.id
+                        )
+                    }
                 },
-                Err(e) => eprintln!(
-                    "rq-server: schedule {} failed to open queue: {e}",
-                    schedule.id
-                ),
+                Err(e) => {
+                    self.metrics.inc_errors();
+                    eprintln!(
+                        "rq-server: schedule {} failed to open queue: {e}",
+                        schedule.id
+                    )
+                }
             }
         }
         drop(stores);
