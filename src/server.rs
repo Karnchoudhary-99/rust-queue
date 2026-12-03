@@ -48,11 +48,14 @@ fn valid_queue_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
+/// A factory that opens (or creates) the store for a queue name.
+type QueueFactory = dyn Fn(&str) -> Result<Box<dyn QueueStore>, StoreError> + Send + Sync;
+
 /// A task-queue server over TCP. Cheap to clone: clones share the same
 /// stores and factory.
 pub struct Server {
     stores: Arc<Mutex<HashMap<String, Box<dyn QueueStore>>>>,
-    open: Arc<dyn Fn(&str) -> Result<Box<dyn QueueStore>, StoreError> + Send + Sync>,
+    open: Arc<QueueFactory>,
 }
 
 impl Clone for Server {
@@ -159,10 +162,7 @@ impl Server {
             },
             Request::Ack { queue, id } => match self.store(&mut stores, &queue) {
                 Ok(store) => match store.ack(&id) {
-                    Ok(task) => Response::Acked {
-                        queue,
-                        id: task.id,
-                    },
+                    Ok(task) => Response::Acked { queue, id: task.id },
                     Err(e) => Response::Error {
                         message: e.to_string(),
                     },

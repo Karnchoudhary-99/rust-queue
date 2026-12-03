@@ -87,9 +87,7 @@ fn enqueue_claim_ack_round_trip() {
         visibility_timeout_secs: 30,
     });
     let claimed_id = match claimed {
-        Response::Claimed {
-            task: Some(c), ..
-        } => c.task.id,
+        Response::Claimed { task: Some(c), .. } => c.task.id,
         other => panic!("unexpected response: {other:?}"),
     };
     assert_eq!(claimed_id, "high");
@@ -103,7 +101,15 @@ fn enqueue_claim_ack_round_trip() {
     let status = client.request(&Request::Status {
         queue: "emails".into(),
     });
-    assert!(matches!(status, Response::Status { queued: 1, claimed: 0, dead: 0, .. }));
+    assert!(matches!(
+        status,
+        Response::Status {
+            queued: 1,
+            claimed: 0,
+            dead: 0,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -161,11 +167,23 @@ fn fail_retries_then_dead_letters() {
         id: "t1".into(),
         backoff_secs: 0,
     });
-    assert!(matches!(failed, Response::Failed { state: TaskState::Dead, .. }));
-    let status = client.request(&Request::Status {
-        queue: "q".into(),
-    });
-    assert!(matches!(status, Response::Status { queued: 0, claimed: 0, dead: 1, .. }));
+    assert!(matches!(
+        failed,
+        Response::Failed {
+            state: TaskState::Dead,
+            ..
+        }
+    ));
+    let status = client.request(&Request::Status { queue: "q".into() });
+    assert!(matches!(
+        status,
+        Response::Status {
+            queued: 0,
+            claimed: 0,
+            dead: 1,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -195,14 +213,10 @@ fn queues_are_isolated() {
         visibility_timeout_secs: 30,
     });
     match claimed {
-        Response::Claimed {
-            task: Some(c), ..
-        } => assert_eq!(c.task.id, "t1"),
+        Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "t1"),
         other => panic!("unexpected response: {other:?}"),
     }
-    let status_b = client.request(&Request::Status {
-        queue: "b".into(),
-    });
+    let status_b = client.request(&Request::Status { queue: "b".into() });
     assert!(matches!(status_b, Response::Status { queued: 1, .. }));
 }
 
@@ -224,7 +238,15 @@ fn status_of_unknown_queue_is_zero_not_error() {
     let resp = client.request(&Request::Status {
         queue: "never-seen".into(),
     });
-    assert!(matches!(resp, Response::Status { queued: 0, claimed: 0, dead: 0, .. }));
+    assert!(matches!(
+        resp,
+        Response::Status {
+            queued: 0,
+            claimed: 0,
+            dead: 0,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -337,9 +359,7 @@ fn durable_server_survives_kill_and_restart() {
             visibility_timeout_secs: 30,
         });
         match claimed {
-            Response::Claimed {
-                task: Some(c), ..
-            } => assert_eq!(c.task.id, "survivor"),
+            Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "survivor"),
             other => panic!("task did not survive restart: {other:?}"),
         }
     }

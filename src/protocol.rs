@@ -73,12 +73,18 @@ fn default_backoff() -> u64 {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Response {
     Pong,
-    Enqueued { queue: String, id: String },
+    Enqueued {
+        queue: String,
+        id: String,
+    },
     Claimed {
         queue: String,
         task: Option<ClaimedTask>,
     },
-    Acked { queue: String, id: String },
+    Acked {
+        queue: String,
+        id: String,
+    },
     Failed {
         queue: String,
         id: String,
@@ -90,7 +96,9 @@ pub enum Response {
         claimed: usize,
         dead: usize,
     },
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 /// Serialize a request as one NDJSON line (without the trailing newline).
