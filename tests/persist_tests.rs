@@ -1,6 +1,6 @@
 //! Persistence tests: journal replay, torn-line tolerance, snapshots.
-use rust_queue::persist::{replay, Journal, Record, Snapshot};
-use rust_queue::{Priority, Queue, Task, TaskState};
+use rust_queue::persist::{replay, Journal, PersistentQueue, Record, Snapshot};
+use rust_queue::{Priority, Queue, QueueError, Task, TaskState};
 use std::fs;
 use std::path::PathBuf;
 
@@ -127,5 +127,124 @@ fn snapshot_read_of_missing_file_is_none() {
     assert!(Snapshot::read_from(dir.join("nope.json"))
         .unwrap()
         .is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn durable_enqueue_claim_ack_survives_reopen() {
+    let dir = tmpdir("pq-reopen");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.enqueue(demo_task("t2")).unwrap();
+        let claimed = pq.claim(1_000_000, 30).unwrap().unwrap();
+        assert_eq!(claimed.task.id, "t1"); // same priority: FIFO by creation
+        pq.ack(&claimed.task.id).unwrap();
+    } // "crash": drop without checkpoint
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().len(), 1);
+    assert!(pq.queue().get("t1").is_none());
+    assert!(pq.queue().get("t2").is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_task_retries_with_backoff_then_dead_letters_across_reopens() {
+    let dir = tmpdir("pq-fail");
+    let mut t1 = demo_task("t1");
+    t1.max_attempts = 2;
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(t1).unwrap();
+        let claimed = pq.claim(1_000, 30).unwrap().unwrap();
+        let state = pq.fail(&claimed.task.id, 1_000, 60).unwrap();
+        assert_eq!(state, TaskState::Queued);
+    }
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert!(pq.claim(1_000, 30).unwrap().is_none()); // still backing off
+    let claimed = pq.claim(1_061, 30).unwrap().unwrap();
+    let state = pq.fail(&claimed.task.id, 1_061, 60).unwrap();
+    assert_eq!(state, TaskState::Dead);
+    drop(pq);
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().len(), 0);
+    assert_eq!(pq.queue().dead_len(), 1);
+    assert_eq!(pq.queue().dead_tasks()[0].id, "t1");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_enqueue_rejected_after_reopen() {
+    let dir = tmpdir("pq-dup");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+    }
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    let err = pq.enqueue(demo_task("t1")).unwrap_err();
+    assert!(matches!(
+        err,
+        rust_queue::persist::PersistError::Queue(QueueError::Duplicate(_, _))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn visibility_timeout_is_respected_across_reopen() {
+    let dir = tmpdir("pq-visibility");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        let claimed = pq.claim(1_000, 30).unwrap().unwrap();
+        assert_eq!(claimed.task.id, "t1");
+    } // crash while claimed, no ack
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert!(pq.claim(1_010, 30).unwrap().is_none()); // still invisible
+    let reclaimed = pq.claim(1_031, 30).unwrap().unwrap(); // deadline passed
+    assert_eq!(reclaimed.task.id, "t1");
+    assert_eq!(reclaimed.task.attempts, 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_loads_snapshot_only_and_journal_keeps_working() {
+    let dir = tmpdir("pq-checkpoint");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.enqueue(demo_task("t2")).unwrap();
+        pq.checkpoint().unwrap();
+        assert_eq!(fs::metadata(dir.join("journal.log")).unwrap().len(), 0);
+        assert!(dir.join("snapshot.json").exists());
+    }
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        assert_eq!(pq.queue().len(), 2);
+        pq.enqueue(demo_task("t3")).unwrap();
+        assert!(fs::metadata(dir.join("journal.log")).unwrap().len() > 0);
+    }
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().len(), 3);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn torn_journal_tail_is_reported_and_state_stays_intact() {
+    let dir = tmpdir("pq-torn");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+    }
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("journal.log"))
+        .unwrap();
+    f.write_all(b"{\"op\":\"enqueued\",\"task\":").unwrap();
+    drop(f);
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.skipped_journal_lines(), 1);
+    assert_eq!(pq.queue().len(), 1);
+    assert!(pq.queue().get("t1").is_some());
     let _ = fs::remove_dir_all(&dir);
 }
