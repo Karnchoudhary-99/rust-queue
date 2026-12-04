@@ -51,6 +51,11 @@ fn op_name(req: &Request) -> &'static str {
         Request::Schedule { .. } => "schedule",
         Request::CancelSchedule { .. } => "cancel_schedule",
         Request::ListSchedules => "list_schedules",
+        Request::ListDead { .. } => "list_dead",
+        Request::RequeueDead { .. } => "requeue_dead",
+        Request::DiscardDead { .. } => "discard_dead",
+        Request::PurgeDead { .. } => "purge_dead",
+        Request::PurgeQueue { .. } => "purge_queue",
     }
 }
 
@@ -387,6 +392,68 @@ impl Server {
                     schedules: schedules.list(),
                 }
             }
+            Request::ListDead { queue } => {
+                if !valid_queue_name(&queue) {
+                    return Response::Error {
+                        message: format!("invalid queue name: {queue}"),
+                    };
+                }
+                // Read-only like status: it must not create the queue.
+                match stores.get(&queue) {
+                    Some(store) => Response::DeadTasks {
+                        queue,
+                        tasks: store.dead_tasks(),
+                    },
+                    None => Response::DeadTasks {
+                        queue,
+                        tasks: vec![],
+                    },
+                }
+            }
+            Request::RequeueDead { queue, id } => match self.store(&mut stores, &queue) {
+                Ok(store) => match store.requeue_dead(&id) {
+                    Ok(task) => Response::DeadRequeued { queue, id: task.id },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                },
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            },
+            Request::DiscardDead { queue, id } => match self.store(&mut stores, &queue) {
+                Ok(store) => match store.discard_dead(&id) {
+                    Ok(task) => Response::DeadDiscarded { queue, id: task.id },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                },
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            },
+            Request::PurgeDead { queue } => match self.store(&mut stores, &queue) {
+                Ok(store) => match store.purge_dead() {
+                    Ok(count) => Response::DeadPurged { queue, count },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                },
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            },
+            Request::PurgeQueue { queue } => match self.store(&mut stores, &queue) {
+                Ok(store) => match store.purge() {
+                    Ok((live, dead)) => Response::QueuePurged { queue, live, dead },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                },
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            },
         }
     }
 
