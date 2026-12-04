@@ -382,3 +382,81 @@ fn expired_record_replays_and_survives_reopen() {
     assert_eq!(pq.skipped_journal_lines(), 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dependencies_survive_restart_via_journal() {
+    let dir = tmpdir("deps-restart");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("extract")).unwrap();
+        pq.enqueue(demo_task("transform").with_depends_on(["extract"]))
+            .unwrap();
+        assert_eq!(pq.queue().waiting_len(1_000_000), 1);
+    }
+    // Reopen with no checkpoint: the journal replays the chain, and
+    // the dependent is still gated on its dependency.
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.skipped_journal_lines(), 0);
+    assert_eq!(pq.queue().waiting_len(1_000_000), 1);
+    let claimed = pq.claim(1_000_000, 30).unwrap().unwrap();
+    assert_eq!(claimed.task.id, "extract");
+    assert!(pq.claim(1_000_000, 30).unwrap().is_none());
+    pq.ack("extract").unwrap();
+    let claimed = pq.claim(1_000_000, 30).unwrap().unwrap();
+    assert_eq!(claimed.task.id, "transform");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dependencies_survive_checkpoint_snapshot() {
+    let dir = tmpdir("deps-checkpoint");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue_many(vec![
+            demo_task("extract"),
+            demo_task("transform").with_depends_on(["extract"]),
+            demo_task("load").with_depends_on(["transform"]),
+        ])
+        .unwrap();
+        pq.checkpoint().unwrap();
+    }
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().waiting_len(1_000_000), 2);
+    for expected in ["extract", "transform", "load"] {
+        let claimed = pq.claim(1_000_000, 30).unwrap().unwrap();
+        assert_eq!(claimed.task.id, expected);
+        pq.ack(expected).unwrap();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejected_dependency_enqueue_leaves_journal_clean() {
+    let dir = tmpdir("deps-rejected");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("good")).unwrap();
+        // Unknown dependency: rejected before anything is journaled.
+        let err = pq
+            .enqueue(demo_task("bad").with_depends_on(["ghost"]))
+            .unwrap_err();
+        assert!(err.to_string().contains("ghost"));
+        // A cyclic batch is rejected the same way.
+        let err = pq
+            .enqueue_many(vec![
+                demo_task("a").with_depends_on(["b"]),
+                demo_task("b").with_depends_on(["a"]),
+            ])
+            .unwrap_err();
+        assert!(err.to_string().contains("cycle"));
+    }
+    // Reopening must not choke on a poisoned record: only the good
+    // task is there, and no journal line was skipped.
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.skipped_journal_lines(), 0);
+    assert_eq!(pq.queue().len(), 1);
+    assert!(pq.queue().get("good").is_some());
+    let claimed = pq.claim(1_000_000, 30).unwrap().unwrap();
+    assert_eq!(claimed.task.id, "good");
+    let _ = fs::remove_dir_all(&dir);
+}

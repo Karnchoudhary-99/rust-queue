@@ -25,6 +25,6 @@ pub use protocol::{Request, Response};
 pub use queue::{ClaimedTask, Queue, QueueError};
 pub use schedule::{Schedule, ScheduleError, ScheduleRegistry};
 pub use server::Server;
-pub use store::{QueueStore, StoreError};
+pub use store::{QueueCounts, QueueStore, StoreError};
 pub use task::{Priority, Task, TaskState};
 pub use worker::{HandlerError, Worker, WorkerConfig, WorkerError, WorkerStats};

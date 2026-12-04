@@ -489,3 +489,37 @@ fn client_batch_and_ttl_helpers() {
     assert_eq!(client.expire("jobs").expect("expire"), vec!["short-2"]);
     assert_eq!(client.status("jobs").expect("status").queued, 0);
 }
+
+#[test]
+fn client_status_reports_waiting_dependencies() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client.enqueue("q", task("extract")).expect("enqueue dep");
+    client
+        .enqueue("q", task("transform").with_depends_on(["extract"]))
+        .expect("enqueue dependent");
+    let status = client.status("q").expect("status");
+    assert_eq!(status.queued, 1);
+    assert_eq!(status.waiting, 1);
+    assert_eq!(status.dead, 0);
+    // A worker claiming over the same client sees only the dependency.
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    assert_eq!(claimed.task.id, "extract");
+    client.ack("q", "extract").expect("ack");
+    let status = client.status("q").expect("status");
+    assert_eq!(status.waiting, 0);
+    assert_eq!(status.queued, 1);
+}
+
+#[test]
+fn client_enqueue_with_unknown_dependency_is_a_server_error() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    let err = client
+        .enqueue("q", task("child").with_depends_on(["ghost"]))
+        .unwrap_err();
+    match err {
+        ClientError::Server(message) => assert!(message.contains("ghost")),
+        other => panic!("expected a server error, got: {other:?}"),
+    }
+}

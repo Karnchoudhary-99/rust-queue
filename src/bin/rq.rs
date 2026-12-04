@@ -13,6 +13,7 @@
 //! rq --data-dir ./data purge-dead    # drop all dead-lettered tasks
 //! rq --data-dir ./data purge         # drop every task in the queue
 //! rq --data-dir ./data expire       # drop tasks whose TTL has passed
+//! rq chain                           # in-memory demo: extract -> transform -> load
 //! ```
 use rust_queue::{PersistentQueue, Priority, Queue, QueueStore, Task};
 use std::env;
@@ -62,6 +63,12 @@ fn run() -> Result<(), String> {
         i += 1;
     }
     let now = 1_000_000;
+
+    // The chain demo runs on a fresh in-memory queue: three tasks where
+    // each step depends on the previous one.
+    if command.as_deref() == Some("chain") {
+        return chain_demo(now);
+    }
 
     match data_dir {
         None => {
@@ -193,6 +200,35 @@ fn run_admin(
         }
         other => Err(format!("unknown command: {other}")),
     }
+}
+
+fn chain_demo(now: u64) -> Result<(), String> {
+    let mut q = Queue::new("pipeline");
+    q.enqueue_many(vec![
+        Task::new("extract", "pipeline", serde_json::json!({"job": "extract"})),
+        Task::new(
+            "transform",
+            "pipeline",
+            serde_json::json!({"job": "transform"}),
+        )
+        .with_depends_on(["extract"]),
+        Task::new("load", "pipeline", serde_json::json!({"job": "load"}))
+            .with_depends_on(["transform"]),
+    ])
+    .map_err(|e| e.to_string())?;
+    println!(
+        "queued: 3 tasks, {} waiting on dependencies",
+        q.waiting_len(now)
+    );
+    while let Some(claimed) = q.claim(now, 30) {
+        println!(
+            "claimed {} (deadline {})",
+            claimed.task.id, claimed.claim_deadline
+        );
+        q.ack(&claimed.task.id).map_err(|e| e.to_string())?;
+        println!("acked; {} left, {} waiting", q.len(), q.waiting_len(now));
+    }
+    Ok(())
 }
 
 fn claim_in_memory(q: &mut Queue, now: u64) {

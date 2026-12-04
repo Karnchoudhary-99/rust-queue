@@ -64,6 +64,8 @@ pub struct QueueStatus {
     pub claimed: usize,
     /// Queued tasks whose `not_before` is still in the future.
     pub delayed: usize,
+    /// Queued tasks blocked on unfinished dependencies.
+    pub waiting: usize,
     pub dead: usize,
 }
 
@@ -465,12 +467,14 @@ impl Client {
                 queued,
                 claimed,
                 delayed,
+                waiting,
                 dead,
                 ..
             } => Ok(QueueStatus {
                 queued,
                 claimed,
                 delayed,
+                waiting,
                 dead,
             }),
             other => Err(ClientError::UnexpectedResponse {

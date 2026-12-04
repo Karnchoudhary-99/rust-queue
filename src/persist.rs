@@ -210,10 +210,11 @@ impl PersistentQueue {
     }
 
     /// Enqueue a task; the record is fsynced before the task is visible.
+    /// Dependencies are validated *before* journaling: a rejected
+    /// enqueue (unknown dependency, cycle, duplicate) must not leave
+    /// a journal record that a replay would choke on.
     pub fn enqueue(&mut self, task: Task) -> Result<(), PersistError> {
-        if self.queue.get(&task.id).is_some() {
-            return Err(QueueError::Duplicate(task.id, self.queue.name().into()).into());
-        }
+        self.queue.validate_tasks(std::slice::from_ref(&task))?;
         self.journal
             .append(&Record::Enqueued { task: task.clone() })?;
         Ok(self.queue.enqueue(task)?)
@@ -322,14 +323,7 @@ impl PersistentQueue {
     /// batch is validated up front, so a duplicate rejects the whole
     /// batch before anything is journaled.
     pub fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), PersistError> {
-        let mut seen = std::collections::HashSet::new();
-        for task in &tasks {
-            if self.queue.get(&task.id).is_some() || !seen.insert(task.id.clone()) {
-                return Err(
-                    QueueError::Duplicate(task.id.clone(), self.queue.name().into()).into(),
-                );
-            }
-        }
+        self.queue.validate_tasks(&tasks)?;
         for task in &tasks {
             self.journal
                 .append(&Record::Enqueued { task: task.clone() })?;

@@ -31,6 +31,15 @@ The roadmap is complete; the pace rule holds the public flip until
   `claim_many` over the wire, on the typed client, and `expire` on
   the `rq` CLI — journaled in durable mode via an `Expired` record.
   See [docs/task-ttl.md](docs/task-ttl.md).
+- [x] Task dependencies (2026-12-04): `depends_on` on tasks — a task
+  is claimable only once every dependency has finished (acked,
+  expired, or discarded); dead-lettered dependencies keep blocking
+  until requeued or discarded. Enqueue validates unknown
+  dependencies and cycles; chains can be enqueued atomically with
+  `enqueue_many`. Status reports dep-blocked tasks as `waiting`
+  (wire, typed client, admin `/metrics` gauge and `/queues`). No
+  new journal record — chains survive restarts and checkpoints.
+  See [docs/task-dependencies.md](docs/task-dependencies.md).
 
 ## Quick start
 
@@ -150,6 +159,24 @@ journaled in durable mode via an `Expired` record. See
 [docs/task-ttl.md](docs/task-ttl.md) for the semantics and honest
 limitations (sweeps run only for loaded queues; batch atomicity is
 about validation, not crash-atomicity across journal records).
+
+## Task dependencies
+
+A task can declare other tasks in the same queue that must finish
+before it is claimable — a small DAG for pipelines like
+`extract -> transform -> load`. No new wire op is needed: the
+dependency list rides on the task (`depends_on`), and `enqueue_many`
+can land a whole chain in one atomic call. Status reports
+dep-blocked tasks as `waiting`.
+
+```sh
+cargo run --bin rq -- chain  # demo: extract -> transform -> load
+```
+
+See [docs/task-dependencies.md](docs/task-dependencies.md) for the
+semantics and honest limitations (no conditional branching, no
+dependency timeout — combine with a TTL if a step must not wait
+forever).
 
 ## Benchmarks
 

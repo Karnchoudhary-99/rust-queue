@@ -94,7 +94,12 @@ impl MetricsSnapshot {
     /// `rust_queue_queued{queue="x"}`, `..._claimed`, `..._delayed`,
     /// `..._dead`. Queues are the `(name, queued, claimed, delayed,
     /// dead)` tuples from the server.
-    pub fn render_with_queues(&self, queues: &[(&str, usize, usize, usize, usize)]) -> String {
+    /// Render every counter plus one gauge sample per queue:
+    /// `(name, queued, claimed, delayed, waiting, dead)`.
+    pub fn render_with_queues(
+        &self,
+        queues: &[(&str, usize, usize, usize, usize, usize)],
+    ) -> String {
         let mut out = String::new();
         let counters = [
             (
@@ -144,11 +149,15 @@ impl MetricsSnapshot {
             ("rust_queue_queued", "Ready-to-claim tasks per queue."),
             ("rust_queue_claimed", "Claimed tasks per queue."),
             ("rust_queue_delayed", "Delayed tasks per queue."),
+            (
+                "rust_queue_waiting",
+                "Tasks blocked on unfinished dependencies per queue.",
+            ),
             ("rust_queue_dead", "Dead-lettered tasks per queue."),
         ] {
             out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
         }
-        for (queue, queued, claimed, delayed, dead) in queues {
+        for (queue, queued, claimed, delayed, waiting, dead) in queues {
             out.push_str(&format!(
                 "rust_queue_queued{{queue=\"{queue}\"}} {queued}\n"
             ));
@@ -157,6 +166,9 @@ impl MetricsSnapshot {
             ));
             out.push_str(&format!(
                 "rust_queue_delayed{{queue=\"{queue}\"}} {delayed}\n"
+            ));
+            out.push_str(&format!(
+                "rust_queue_waiting{{queue=\"{queue}\"}} {waiting}\n"
             ));
             out.push_str(&format!("rust_queue_dead{{queue=\"{queue}\"}} {dead}\n"));
         }
@@ -187,11 +199,14 @@ mod tests {
         let m = Metrics::new();
         m.inc_enqueued();
         m.inc_schedules_fired();
-        let text = m.snapshot().render_with_queues(&[("emails", 2, 1, 0, 3)]);
+        let text = m
+            .snapshot()
+            .render_with_queues(&[("emails", 2, 1, 0, 1, 3)]);
         assert!(text.contains("rust_queue_enqueued_total 1\n"));
         assert!(text.contains("rust_queue_schedules_fired_total 1\n"));
         assert!(text.contains("rust_queue_queued{queue=\"emails\"} 2\n"));
         assert!(text.contains("rust_queue_claimed{queue=\"emails\"} 1\n"));
+        assert!(text.contains("rust_queue_waiting{queue=\"emails\"} 1\n"));
         assert!(text.contains("rust_queue_dead{queue=\"emails\"} 3\n"));
         assert!(text.contains("# TYPE rust_queue_enqueued_total counter\n"));
         assert!(text.contains("# TYPE rust_queue_queued gauge\n"));

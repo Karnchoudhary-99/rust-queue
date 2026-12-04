@@ -33,14 +33,14 @@ pub fn route(method: &str, path: &str, server: &Server) -> (u16, &'static str, S
     match path {
         "/healthz" => (200, "application/json", r#"{"status":"ok"}"#.to_string()),
         "/metrics" => {
-            let queues: Vec<(String, (usize, usize, usize, usize))> = server
+            let queues: Vec<(String, crate::store::QueueCounts)> = server
                 .queue_names()
                 .iter()
                 .filter_map(|name| server.counts_for(name).map(|c| (name.clone(), c)))
                 .collect();
-            let refs: Vec<(&str, usize, usize, usize, usize)> = queues
+            let refs: Vec<(&str, usize, usize, usize, usize, usize)> = queues
                 .iter()
-                .map(|(name, (q, c, d, dead))| (name.as_str(), *q, *c, *d, *dead))
+                .map(|(name, (q, c, d, w, dead))| (name.as_str(), *q, *c, *d, *w, *dead))
                 .collect();
             (
                 200,
@@ -55,12 +55,13 @@ pub fn route(method: &str, path: &str, server: &Server) -> (u16, &'static str, S
                 .filter_map(|name| {
                     server
                         .counts_for(name)
-                        .map(|(queued, claimed, delayed, dead)| {
+                        .map(|(queued, claimed, delayed, waiting, dead)| {
                             serde_json::json!({
                                 "queue": name,
                                 "queued": queued,
                                 "claimed": claimed,
                                 "delayed": delayed,
+                                "waiting": waiting,
                                 "dead": dead,
                             })
                         })

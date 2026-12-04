@@ -1025,3 +1025,147 @@ fn scheduler_ticker_sweeps_expired_tasks_automatically() {
     });
     assert!(matches!(resp, Response::Status { queued: 0, .. }));
 }
+
+#[test]
+fn dependency_chain_over_tcp() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let dep = task("extract");
+    let child = task("transform").with_depends_on(["extract"]);
+    assert!(matches!(
+        client.request(&Request::Enqueue {
+            queue: "q".into(),
+            task: dep,
+            delay_secs: 0,
+            ttl_secs: 0,
+        }),
+        Response::Enqueued { id, .. } if id == "extract"
+    ));
+    assert!(matches!(
+        client.request(&Request::Enqueue {
+            queue: "q".into(),
+            task: child,
+            delay_secs: 0,
+            ttl_secs: 0,
+        }),
+        Response::Enqueued { id, .. } if id == "transform"
+    ));
+    // Status reports the dependent as waiting, not queued.
+    match client.request(&Request::Status { queue: "q".into() }) {
+        Response::Status {
+            queued,
+            waiting,
+            dead,
+            ..
+        } => {
+            assert_eq!(queued, 1);
+            assert_eq!(waiting, 1);
+            assert_eq!(dead, 0);
+        }
+        other => panic!("unexpected status: {other:?}"),
+    }
+    // Only the dependency is claimable.
+    match client.request(&Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    }) {
+        Response::Claimed {
+            task: Some(claimed),
+            ..
+        } => assert_eq!(claimed.task.id, "extract"),
+        other => panic!("unexpected claim: {other:?}"),
+    }
+    match client.request(&Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    }) {
+        Response::Claimed { task: None, .. } => {}
+        other => panic!("expected no claimable task, got: {other:?}"),
+    }
+    assert!(matches!(
+        client.request(&Request::Ack {
+            queue: "q".into(),
+            id: "extract".into(),
+        }),
+        Response::Acked { .. }
+    ));
+    // The ack unblocks the dependent.
+    match client.request(&Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    }) {
+        Response::Claimed {
+            task: Some(claimed),
+            ..
+        } => assert_eq!(claimed.task.id, "transform"),
+        other => panic!("unexpected claim: {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_dependency_enqueue_is_an_error_response() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let child = task("child").with_depends_on(["ghost"]);
+    match client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: child,
+        delay_secs: 0,
+        ttl_secs: 0,
+    }) {
+        Response::Error { message } => assert!(message.contains("ghost")),
+        other => panic!("expected an error response, got: {other:?}"),
+    }
+    // The error does not close the connection or create the queue.
+    assert!(matches!(client.request(&Request::Ping), Response::Pong));
+    match client.request(&Request::Status { queue: "q".into() }) {
+        Response::Status {
+            queued, waiting, ..
+        } => {
+            assert_eq!(queued, 0);
+            assert_eq!(waiting, 0);
+        }
+        other => panic!("unexpected status: {other:?}"),
+    }
+}
+
+#[test]
+fn enqueue_many_chain_over_tcp() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let chain = vec![
+        task("extract"),
+        task("transform").with_depends_on(["extract"]),
+        task("load").with_depends_on(["transform"]),
+    ];
+    match client.request(&Request::EnqueueMany {
+        queue: "q".into(),
+        tasks: chain,
+        delay_secs: 0,
+        ttl_secs: 0,
+    }) {
+        Response::EnqueuedMany { ids, .. } => {
+            assert_eq!(ids, vec!["extract", "transform", "load"]);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    for expected in ["extract", "transform", "load"] {
+        match client.request(&Request::Claim {
+            queue: "q".into(),
+            visibility_timeout_secs: 30,
+        }) {
+            Response::Claimed {
+                task: Some(claimed),
+                ..
+            } => assert_eq!(claimed.task.id, expected),
+            other => panic!("unexpected claim: {other:?}"),
+        }
+        assert!(matches!(
+            client.request(&Request::Ack {
+                queue: "q".into(),
+                id: expected.into(),
+            }),
+            Response::Acked { .. }
+        ));
+    }
+}

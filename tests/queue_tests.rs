@@ -277,3 +277,137 @@ fn claim_many_takes_up_to_count_in_priority_order() {
     assert!(q.claim_many(100, 30, 3).is_empty());
     assert!(q.claim_many(100, 30, 0).is_empty());
 }
+
+#[test]
+fn dependent_not_claimable_until_dependency_acked() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("extract")).unwrap();
+    q.enqueue(task("transform").with_depends_on(["extract"]))
+        .unwrap();
+    // The dependent waits even though it is the only other task.
+    let first = q.claim(100, 30).unwrap();
+    assert_eq!(first.task.id, "extract");
+    assert!(q.claim(100, 30).is_none());
+    q.ack("extract").unwrap();
+    let second = q.claim(100, 30).unwrap();
+    assert_eq!(second.task.id, "transform");
+}
+
+#[test]
+fn priority_does_not_jump_dependency() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("dep").with_priority(Priority::Low)).unwrap();
+    q.enqueue(
+        task("main")
+            .with_priority(Priority::Critical)
+            .with_depends_on(["dep"]),
+    )
+    .unwrap();
+    // Critical priority does not help: the dependency runs first.
+    assert_eq!(q.claim(100, 30).unwrap().task.id, "dep");
+}
+
+#[test]
+fn waiting_len_counts_only_dep_blocked_tasks() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("extract")).unwrap();
+    q.enqueue(task("transform").with_depends_on(["extract"]))
+        .unwrap();
+    q.enqueue(task("free")).unwrap();
+    assert_eq!(q.waiting_len(100), 1);
+    assert_eq!(q.len(), 3);
+    q.claim(100, 30).unwrap();
+    q.ack("extract").unwrap();
+    assert_eq!(q.waiting_len(100), 0);
+}
+
+#[test]
+fn unknown_dependency_rejected() {
+    let mut q = Queue::new("q");
+    let err = q
+        .enqueue(task("child").with_depends_on(["ghost"]))
+        .unwrap_err();
+    assert!(err.to_string().contains("ghost"));
+    assert!(q.is_empty());
+}
+
+#[test]
+fn dependency_cycle_rejected_in_batch() {
+    let mut q = Queue::new("q");
+    let cyclic = vec![
+        task("a").with_depends_on(["b"]),
+        task("b").with_depends_on(["a"]),
+    ];
+    let err = q.enqueue_many(cyclic).unwrap_err();
+    assert!(err.to_string().contains("a -> b -> a"));
+    assert!(q.is_empty());
+    // A task depending on itself is a cycle too.
+    let self_dep = vec![task("solo").with_depends_on(["solo"])];
+    assert!(q.enqueue_many(self_dep).is_err());
+    assert!(q.is_empty());
+}
+
+#[test]
+fn batch_chain_enqueues_and_claims_in_order() {
+    let mut q = Queue::new("q");
+    // Dependencies may point at other tasks in the same batch, so a
+    // whole chain lands in one atomic call.
+    let chain = vec![
+        task("extract"),
+        task("transform").with_depends_on(["extract"]),
+        task("load").with_depends_on(["transform"]),
+    ];
+    q.enqueue_many(chain).unwrap();
+    assert_eq!(q.waiting_len(100), 2);
+    for expected in ["extract", "transform", "load"] {
+        let claimed = q.claim(100, 30).unwrap();
+        assert_eq!(claimed.task.id, expected);
+        q.ack(expected).unwrap();
+    }
+    assert!(q.is_empty());
+}
+
+#[test]
+fn dead_dependency_blocks_until_discarded() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("dep").with_max_attempts(1)).unwrap();
+    q.enqueue(task("child").with_depends_on(["dep"])).unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    assert_eq!(claimed.task.id, "dep");
+    assert_eq!(q.fail("dep", 100, 0).unwrap(), TaskState::Dead);
+    // Dead-lettered, not gone: the dependent still waits.
+    assert!(q.claim(100, 30).is_none());
+    assert_eq!(q.waiting_len(100), 1);
+    q.discard_dead("dep").unwrap();
+    // Discarding the dead dependency unblocks the dependent.
+    assert_eq!(q.claim(100, 30).unwrap().task.id, "child");
+}
+
+#[test]
+fn dead_dependency_unblocks_when_requeued_and_acked() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("dep").with_max_attempts(1)).unwrap();
+    q.enqueue(task("child").with_depends_on(["dep"])).unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    assert_eq!(q.fail(&claimed.task.id, 100, 0).unwrap(), TaskState::Dead);
+    assert!(q.claim(100, 30).is_none());
+    q.requeue_dead("dep").unwrap();
+    assert_eq!(q.claim(100, 30).unwrap().task.id, "dep");
+    q.ack("dep").unwrap();
+    assert_eq!(q.claim(100, 30).unwrap().task.id, "child");
+}
+
+#[test]
+fn expired_dependency_unblocks_dependent() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("dep").with_expires_at(100)).unwrap();
+    q.enqueue(task("child").with_depends_on(["dep"])).unwrap();
+    assert_eq!(q.waiting_len(50), 1);
+    // The dependency itself is claimable before it expires.
+    assert_eq!(q.claim(50, 30).unwrap().task.id, "dep");
+    // Nobody acks it, so it expires; the sweep drops the stale claim
+    // and the dependent unblocks.
+    let expired = q.expire(200);
+    assert_eq!(expired, vec!["dep".to_string()]);
+    assert_eq!(q.claim(200, 30).unwrap().task.id, "child");
+}
