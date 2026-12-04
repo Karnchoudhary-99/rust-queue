@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -59,6 +60,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::DiscardDead { .. } => "discard_dead",
         Request::PurgeDead { .. } => "purge_dead",
         Request::PurgeQueue { .. } => "purge_queue",
+        Request::Shutdown => "shutdown",
     }
 }
 
@@ -85,6 +87,12 @@ pub struct Server {
     metrics: Arc<Metrics>,
     /// Where schedules are saved in durable mode (`None` = in-memory).
     schedule_path: Option<PathBuf>,
+    /// Set by a `shutdown` request: once true the server takes no
+    /// new work (see [`Server::is_draining`]).
+    draining: Arc<AtomicBool>,
+    /// Requests currently inside [`Server::handle`]. The accept loop
+    /// waits for this to reach 0 after draining starts.
+    in_flight: Arc<AtomicUsize>,
 }
 
 impl Clone for Server {
@@ -95,6 +103,8 @@ impl Clone for Server {
             schedules: Arc::clone(&self.schedules),
             metrics: Arc::clone(&self.metrics),
             schedule_path: self.schedule_path.clone(),
+            draining: Arc::clone(&self.draining),
+            in_flight: Arc::clone(&self.in_flight),
         }
     }
 }
@@ -111,6 +121,8 @@ impl Server {
             schedules: Arc::new(Mutex::new(ScheduleRegistry::new())),
             metrics: Arc::new(Metrics::new()),
             schedule_path: None,
+            draining: Arc::new(AtomicBool::new(false)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -180,12 +192,37 @@ impl Server {
     /// Handle one request and produce its response. Pure except for the
     /// shared store lock — no sockets involved, so tests can drive the
     /// server without a network. Every handled request is counted in
-    /// the server's [`metrics`](Self::metrics).
+    /// the server's [`metrics`](Self::metrics). The request counts as
+    /// in flight from entry until the response is produced, so the
+    /// drain logic in [`Server::serve`] can wait for quiescence.
     pub fn handle(&self, req: Request) -> Response {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
         let op = op_name(&req);
         let resp = self.dispatch(req);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
         self.record(op, &resp);
         resp
+    }
+
+    /// True once a `shutdown` was requested: the server takes no new
+    /// work. In-flight requests and ack/fail/status/ping keep working
+    /// so tasks already claimed can finish.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Requests currently inside [`Server::handle`].
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Start draining: set the draining flag and return how many
+    /// requests are in flight right now, excluding the shutdown
+    /// request itself (it returns immediately). Idempotent — a second
+    /// shutdown just re-reports the current count.
+    pub fn request_shutdown(&self) -> usize {
+        self.draining.store(true, Ordering::SeqCst);
+        self.in_flight().saturating_sub(1)
     }
 
     /// The shared metrics counters for this server.
@@ -252,9 +289,30 @@ impl Server {
     /// can count every request — including ones that return early.
     fn dispatch(&self, req: Request) -> Response {
         let now = now_secs();
+        // While draining, no new work is accepted: enqueues, claims
+        // and schedules are rejected, but ack/fail (so claimed tasks
+        // can finish), status/ping and dead-letter admin keep working.
+        if self.is_draining()
+            && matches!(
+                req,
+                Request::Enqueue { .. }
+                    | Request::EnqueueMany { .. }
+                    | Request::Claim { .. }
+                    | Request::ClaimMany { .. }
+                    | Request::Schedule { .. }
+            )
+        {
+            return Response::Error {
+                message: "server is draining: no new work accepted".to_string(),
+            };
+        }
         let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         match req {
             Request::Ping => Response::Pong,
+            Request::Shutdown => {
+                let in_flight = self.request_shutdown();
+                Response::ShuttingDown { in_flight }
+            }
             Request::Enqueue {
                 queue,
                 mut task,
@@ -411,6 +469,10 @@ impl Server {
                     };
                 }
                 // Status is read-only: it must not create the queue.
+                // `in_flight` excludes this status request itself (it
+                // returns immediately), so a drain-wait loop polling
+                // status can observe 0 and know the server is quiet.
+                let in_flight = self.in_flight().saturating_sub(1);
                 match stores.get(&queue) {
                     Some(store) => {
                         let (queued, claimed, delayed, waiting, dead) = store.counts(now);
@@ -421,6 +483,8 @@ impl Server {
                             delayed,
                             waiting,
                             dead,
+                            draining: self.is_draining(),
+                            in_flight,
                         }
                     }
                     None => Response::Status {
@@ -430,6 +494,8 @@ impl Server {
                         delayed: 0,
                         waiting: 0,
                         dead: 0,
+                        draining: self.is_draining(),
+                        in_flight,
                     },
                 }
             }
