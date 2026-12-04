@@ -713,10 +713,13 @@ fn admin_endpoints_live_on_real_server_process() {
 }
 
 /// Drive one task to the dead-letter list over the wire.
+/// High priority, so the claim picks it even when other tasks are
+/// queued (the server stamps `created_at`, which can straddle a
+/// second boundary and would otherwise make the pick racy).
 fn dead_letter(client: &mut Client, id: &str) {
     client.request(&Request::Enqueue {
         queue: "jobs".into(),
-        task: task(id).with_max_attempts(1),
+        task: task(id).with_max_attempts(1).with_priority(Priority::High),
         delay_secs: 0,
     });
     let claimed = client.request(&Request::Claim {

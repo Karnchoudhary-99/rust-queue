@@ -431,10 +431,15 @@ fn client_dead_letter_admin_round_trip() {
     // Purge the whole queue: live + dead counts reported back.
     client.enqueue("q", task("live")).expect("enqueue live");
     client
-        .enqueue("q", task("doomed").with_max_attempts(1))
+        .enqueue(
+            "q",
+            task("doomed")
+                .with_max_attempts(1)
+                .with_priority(Priority::High),
+        )
         .expect("enqueue doomed");
     let claimed = client.claim("q", 30).expect("claim").expect("a task");
-    assert_eq!(claimed.task.id, "doomed"); // id tie-break over "live"
+    assert_eq!(claimed.task.id, "doomed"); // high priority claims first
     assert_eq!(
         client.fail("q", &claimed.task.id, 0).expect("fail"),
         TaskState::Dead
