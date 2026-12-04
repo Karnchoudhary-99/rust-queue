@@ -1,5 +1,7 @@
 //! In-memory queue store: enqueue, claim with visibility timeout,
-//! acknowledge, fail with backoff, dead-lettering, requeue of expired claims.
+//! acknowledge, fail with backoff, dead-lettering, requeue of expired claims,
+//! and task dependencies (a task is claimable only once every task it
+//! depends on has finished).
 use crate::task::{Task, TaskState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -12,6 +14,10 @@ pub enum QueueError {
     NotClaimed(String),
     #[error("task {0} already exists in queue {1}")]
     Duplicate(String, String),
+    #[error("task {0} depends on unknown task {1}")]
+    UnknownDependency(String, String),
+    #[error("dependency cycle: {0}")]
+    DependencyCycle(String),
 }
 
 impl From<QueueError> for String {
@@ -65,11 +71,77 @@ impl Queue {
         self.dead.len()
     }
 
-    /// Enqueue a task. Duplicate ids are rejected.
-    pub fn enqueue(&mut self, task: Task) -> Result<(), QueueError> {
-        if self.tasks.contains_key(&task.id) {
-            return Err(QueueError::Duplicate(task.id, self.name.clone()));
+    /// Queued tasks that cannot be claimed yet because at least one
+    /// dependency is still unfinished (live or dead-lettered). Delayed
+    /// tasks (`not_before` in the future) are counted as delayed, not
+    /// waiting, even when they also have unmet dependencies.
+    pub fn waiting_len(&self, now: u64) -> usize {
+        self.tasks
+            .values()
+            .filter(|t| {
+                t.state == TaskState::Queued && t.not_before <= now && !self.deps_satisfied(t)
+            })
+            .count()
+    }
+
+    /// True when every dependency of `task` has finished: the
+    /// dependency is gone from the live tasks (acknowledged or
+    /// expired) and from the dead-letter list (discarded). A
+    /// dead-lettered dependency still blocks — requeue it to retry,
+    /// or discard it to unblock the dependent. A dependency on a
+    /// task that was never enqueued cannot exist: enqueue rejects
+    /// unknown dependencies (see [`Queue::validate_tasks`](Self::validate_tasks)).
+    pub fn deps_satisfied(&self, task: &Task) -> bool {
+        task.depends_on
+            .iter()
+            .all(|dep| !self.tasks.contains_key(dep) && !self.dead.iter().any(|t| &t.id == dep))
+    }
+
+    /// Validate tasks before they are enqueued (or journaled): no
+    /// duplicate ids (against the queue or within the batch), every
+    /// dependency exists (live in the queue or in the same batch),
+    /// and the dependency graph stays acyclic. This is the single
+    /// validation entry point: [`Queue::enqueue`](Self::enqueue) /
+    /// [`Queue::enqueue_many`](Self::enqueue_many) and
+    /// [`PersistentQueue`](crate::persist::PersistentQueue) — which
+    /// must validate *before* journaling, so a rejected enqueue never
+    /// leaves a record a replay would choke on — all go through it.
+    pub fn validate_tasks(&self, tasks: &[Task]) -> Result<(), QueueError> {
+        let mut seen = std::collections::HashSet::new();
+        for task in tasks {
+            if self.tasks.contains_key(&task.id) || !seen.insert(task.id.clone()) {
+                return Err(QueueError::Duplicate(task.id.clone(), self.name.clone()));
+            }
         }
+        for task in tasks {
+            for dep in &task.depends_on {
+                if !self.tasks.contains_key(dep) && !seen.contains(dep) {
+                    return Err(QueueError::UnknownDependency(task.id.clone(), dep.clone()));
+                }
+            }
+        }
+        // Dependency graph: existing tasks plus the batch, so a cycle
+        // spanning the batch boundary is caught too. The existing
+        // graph is acyclic by induction (every enqueue validated),
+        // so any cycle must pass through a new task.
+        let mut deps: HashMap<String, Vec<String>> = HashMap::new();
+        for task in self.tasks.values() {
+            deps.insert(task.id.clone(), task.depends_on.clone());
+        }
+        for task in tasks {
+            deps.insert(task.id.clone(), task.depends_on.clone());
+        }
+        for task in tasks {
+            let mut path: Vec<String> = Vec::new();
+            check_acyclic(&task.id, &deps, &mut path)?;
+        }
+        Ok(())
+    }
+
+    /// Enqueue a task. Duplicate ids, unknown dependencies, and
+    /// dependency cycles are rejected.
+    pub fn enqueue(&mut self, task: Task) -> Result<(), QueueError> {
+        self.validate_tasks(std::slice::from_ref(&task))?;
         self.tasks.insert(task.id.clone(), task);
         Ok(())
     }
@@ -78,14 +150,10 @@ impl Queue {
     /// lands or none does. Rejects the whole batch when any id
     /// already exists in the queue or appears twice in the batch, so
     /// a caller can retry the batch as a unit instead of guessing
-    /// which prefix got in.
+    /// which prefix got in. Dependencies may point at other tasks in
+    /// the same batch, so a whole chain can be enqueued in one call.
     pub fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), QueueError> {
-        let mut seen = std::collections::HashSet::new();
-        for task in &tasks {
-            if self.tasks.contains_key(&task.id) || !seen.insert(task.id.clone()) {
-                return Err(QueueError::Duplicate(task.id.clone(), self.name.clone()));
-            }
-        }
+        self.validate_tasks(&tasks)?;
         for task in tasks {
             self.tasks.insert(task.id.clone(), task);
         }
@@ -155,6 +223,11 @@ impl Queue {
         let mut best: Option<&Task> = None;
         for task in self.tasks.values() {
             if !task.is_ready(now) {
+                continue;
+            }
+            // A task whose dependencies have not finished yet waits,
+            // however high its priority is.
+            if !self.deps_satisfied(task) {
                 continue;
             }
             let better = match best {
@@ -392,6 +465,34 @@ impl Queue {
             }
         }
     }
+}
+
+/// Depth-first cycle check over a dependency graph (`id -> its
+/// dependencies`). `path` is the current DFS stack; revisiting a node
+/// already on it means the graph has a cycle, reported as
+/// `a -> b -> a`.
+fn check_acyclic(
+    id: &str,
+    deps: &HashMap<String, Vec<String>>,
+    path: &mut Vec<String>,
+) -> Result<(), QueueError> {
+    if path.iter().any(|p| p == id) {
+        let mut cycle: Vec<String> = path
+            .iter()
+            .skip_while(|p| p.as_str() != id)
+            .cloned()
+            .collect();
+        cycle.push(id.to_string());
+        return Err(QueueError::DependencyCycle(cycle.join(" -> ")));
+    }
+    path.push(id.to_string());
+    if let Some(next) = deps.get(id) {
+        for dep in next {
+            check_acyclic(dep, deps, path)?;
+        }
+    }
+    path.pop();
+    Ok(())
 }
 
 /// A task handed to a worker, with its claim deadline.
