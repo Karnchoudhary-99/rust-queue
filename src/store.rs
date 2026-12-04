@@ -51,6 +51,12 @@ pub trait QueueStore: Send {
 
     fn fail(&mut self, id: &str, now: u64, backoff_secs: u64) -> Result<TaskState, StoreError>;
 
+    /// Fail a claimed task using the task's own retry policy for the
+    /// backoff (see [`Queue::fail_with_policy`](crate::queue::Queue::fail_with_policy)).
+    /// An explicit [`QueueStore::fail`] with a backoff always wins
+    /// when the caller passes one.
+    fn fail_with_policy(&mut self, id: &str, now: u64) -> Result<TaskState, StoreError>;
+
     /// Dead-lettered tasks, oldest first, for admin inspection.
     fn dead_tasks(&self) -> Vec<Task>;
 
@@ -133,6 +139,10 @@ impl QueueStore for Queue {
         Ok(Queue::fail(self, id, now, backoff_secs)?)
     }
 
+    fn fail_with_policy(&mut self, id: &str, now: u64) -> Result<TaskState, StoreError> {
+        Ok(Queue::fail_with_policy(self, id, now)?)
+    }
+
     fn dead_tasks(&self) -> Vec<Task> {
         Queue::dead_tasks(self).to_vec()
     }
@@ -203,6 +213,10 @@ impl QueueStore for PersistentQueue {
 
     fn fail(&mut self, id: &str, now: u64, backoff_secs: u64) -> Result<TaskState, StoreError> {
         Ok(PersistentQueue::fail(self, id, now, backoff_secs)?)
+    }
+
+    fn fail_with_policy(&mut self, id: &str, now: u64) -> Result<TaskState, StoreError> {
+        Ok(PersistentQueue::fail_with_policy(self, id, now)?)
     }
 
     fn dead_tasks(&self) -> Vec<Task> {

@@ -283,6 +283,34 @@ impl PersistentQueue {
         Ok(self.queue.fail(id, now, backoff_secs)?)
     }
 
+    /// Fail a claimed task using the task's own retry policy for the
+    /// backoff, journaling the outcome first. The journaled
+    /// `not_before` is the computed delay, so a replay reproduces
+    /// the exact retry timing without re-evaluating the policy.
+    pub fn fail_with_policy(&mut self, id: &str, now: u64) -> Result<TaskState, PersistError> {
+        let task = self
+            .queue
+            .get(id)
+            .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        if task.state != TaskState::Claimed {
+            return Err(QueueError::NotClaimed(id.into()).into());
+        }
+        let backoff_secs = task
+            .retry_policy
+            .delay_for_attempt(task.attempts, crate::retry::seed_for(&task.id));
+        let (state, not_before) = if task.attempts >= task.max_attempts {
+            (TaskState::Dead, 0)
+        } else {
+            (TaskState::Queued, now + backoff_secs)
+        };
+        self.journal.append(&Record::Failed {
+            id: id.into(),
+            state,
+            not_before,
+        })?;
+        Ok(self.queue.fail(id, now, backoff_secs)?)
+    }
+
     /// Requeue a dead-lettered task with a fresh retry budget,
     /// journaling the reset copy first. A journal failure leaves the
     /// dead list untouched.
