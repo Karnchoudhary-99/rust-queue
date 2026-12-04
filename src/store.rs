@@ -9,6 +9,9 @@ use crate::persist::{PersistError, PersistentQueue};
 use crate::queue::{ClaimedTask, Queue, QueueError};
 use crate::task::{Task, TaskState};
 
+/// Per-queue depth snapshot: `(queued, claimed, delayed, waiting, dead)`.
+pub type QueueCounts = (usize, usize, usize, usize, usize);
+
 /// What can go wrong inside a store operation.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -64,25 +67,28 @@ pub trait QueueStore: Send {
     /// `(live_removed, dead_removed)`.
     fn purge(&mut self) -> Result<(usize, usize), StoreError>;
 
-    /// `(queued, claimed, delayed, dead)` counts, for status reporting.
-    /// `queued` is ready-to-claim tasks only; tasks whose `not_before`
-    /// is still in the future are reported as `delayed`.
-    fn counts(&self, now: u64) -> (usize, usize, usize, usize);
+    /// `(queued, claimed, delayed, waiting, dead)` counts, for status
+    /// reporting. `queued` is ready-to-claim tasks only; tasks whose
+    /// `not_before` is still in the future are reported as `delayed`,
+    /// and tasks blocked on unfinished dependencies as `waiting`.
+    fn counts(&self, now: u64) -> QueueCounts;
 }
 
-fn count_states(queue: &Queue, now: u64) -> (usize, usize, usize, usize) {
+fn count_states(queue: &Queue, now: u64) -> QueueCounts {
     let mut queued = 0;
     let mut claimed = 0;
     let mut delayed = 0;
+    let mut waiting = 0;
     for task in queue.tasks() {
         match task.state {
             TaskState::Queued if task.not_before > now => delayed += 1,
+            TaskState::Queued if !queue.deps_satisfied(task) => waiting += 1,
             TaskState::Queued => queued += 1,
             TaskState::Claimed => claimed += 1,
             _ => {}
         }
     }
-    (queued, claimed, delayed, queue.dead_len())
+    (queued, claimed, delayed, waiting, queue.dead_len())
 }
 
 impl QueueStore for Queue {
@@ -147,7 +153,7 @@ impl QueueStore for Queue {
         Ok(Queue::purge(self))
     }
 
-    fn counts(&self, now: u64) -> (usize, usize, usize, usize) {
+    fn counts(&self, now: u64) -> QueueCounts {
         count_states(self, now)
     }
 }
@@ -219,7 +225,7 @@ impl QueueStore for PersistentQueue {
         Ok(PersistentQueue::purge(self)?)
     }
 
-    fn counts(&self, now: u64) -> (usize, usize, usize, usize) {
+    fn counts(&self, now: u64) -> QueueCounts {
         count_states(self.queue(), now)
     }
 }

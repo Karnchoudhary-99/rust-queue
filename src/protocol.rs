@@ -190,6 +190,10 @@ pub enum Response {
         /// Defaults to 0 for responses from older servers.
         #[serde(default)]
         delayed: usize,
+        /// Queued tasks blocked on unfinished dependencies.
+        /// Defaults to 0 for responses from older servers.
+        #[serde(default)]
+        waiting: usize,
         dead: usize,
     },
     /// A schedule was registered; `next_run_at` is its first firing.
@@ -467,6 +471,7 @@ mod tests {
                 queued: 2,
                 claimed: 1,
                 delayed: 1,
+                waiting: 1,
                 dead: 0,
             },
             Response::Scheduled {

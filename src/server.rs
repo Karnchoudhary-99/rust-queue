@@ -203,7 +203,7 @@ impl Server {
 
     /// Counts for one loaded queue, or `None` when the queue was never
     /// seen. Read-only: it does not create the queue.
-    pub fn counts_for(&self, queue: &str) -> Option<(usize, usize, usize, usize)> {
+    pub fn counts_for(&self, queue: &str) -> Option<crate::store::QueueCounts> {
         let stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         stores.get(queue).map(|store| store.counts(now_secs()))
     }
@@ -391,12 +391,13 @@ impl Server {
                 // Status is read-only: it must not create the queue.
                 match stores.get(&queue) {
                     Some(store) => {
-                        let (queued, claimed, delayed, dead) = store.counts(now);
+                        let (queued, claimed, delayed, waiting, dead) = store.counts(now);
                         Response::Status {
                             queue,
                             queued,
                             claimed,
                             delayed,
+                            waiting,
                             dead,
                         }
                     }
@@ -405,6 +406,7 @@ impl Server {
                         queued: 0,
                         claimed: 0,
                         delayed: 0,
+                        waiting: 0,
                         dead: 0,
                     },
                 }
