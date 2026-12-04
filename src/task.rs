@@ -1,4 +1,5 @@
 //! Task model: payload, priority, retries, delays.
+use crate::retry::RetryPolicy;
 use serde::{Deserialize, Serialize};
 
 /// Delivery priority. Higher values are claimed first.
@@ -46,6 +47,15 @@ pub struct Task {
     /// snapshots (written before this field existed) decodable.
     #[serde(default)]
     pub expires_at: u64,
+    /// How long the task waits after each failure before it can be
+    /// claimed again (see [`RetryPolicy`](crate::retry::RetryPolicy)).
+    /// The delay is evaluated from `attempts` on every failure, so
+    /// an exponential policy grows across retries. Defaults to a
+    /// fixed 5-second backoff — the historical behaviour — and
+    /// `#[serde(default)]` keeps old journals and snapshots (written
+    /// before this field existed) decodable.
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
     /// Ids of tasks in the same queue that must finish before this
     /// task becomes claimable (see
     /// [`Queue::deps_satisfied`](crate::queue::Queue::deps_satisfied)).
@@ -77,6 +87,7 @@ impl Task {
             max_attempts: 3,
             claim_deadline: 0,
             expires_at: 0,
+            retry_policy: RetryPolicy::default(),
             depends_on: Vec::new(),
             created_at: 0,
         }
@@ -100,6 +111,15 @@ impl Task {
 
     pub fn with_priority(mut self, priority: Priority) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// Set how the task backs off after each failure (see
+    /// [`RetryPolicy`](crate::retry::RetryPolicy)). An explicit
+    /// backoff passed to a fail call always wins over the policy
+    /// for that one failure.
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 
@@ -189,6 +209,18 @@ mod tests {
     fn depends_on_builder_sorts_and_dedups() {
         let t = task().with_depends_on(["b", "a", "b", "", "a"]);
         assert_eq!(t.depends_on, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn old_json_without_retry_policy_defaults_to_fixed_five() {
+        // Journals/snapshots written before `retry_policy` existed
+        // must keep loading: the default is the historical fixed 5s.
+        let t: Task = serde_json::from_str(
+            r#"{"id":"t1","queue":"q","payload":null,"priority":"Normal","state":"Queued","not_before":0,"attempts":0,"max_attempts":3,"claim_deadline":0,"expires_at":0,"created_at":0}"#,
+        )
+        .unwrap();
+        assert_eq!(t.retry_policy, RetryPolicy::Fixed { delay_secs: 5 });
+        assert_eq!(t.retry_policy.delay_for_attempt(1, 0), 5);
     }
 
     #[test]
