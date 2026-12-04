@@ -173,6 +173,55 @@ impl Queue {
         &self.dead
     }
 
+    /// Move a dead-lettered task back to the queue for another round
+    /// of attempts. The retry budget resets (`attempts` back to 0,
+    /// `max_attempts` kept), so the task gets a full fresh set of
+    /// tries; it is claimable immediately. Fails when the id is not
+    /// dead-lettered, or when a live task has since reused the id
+    /// (the dead copy is left untouched in that case).
+    pub fn requeue_dead(&mut self, id: &str) -> Result<Task, QueueError> {
+        if self.tasks.contains_key(id) {
+            return Err(QueueError::Duplicate(id.into(), self.name.clone()));
+        }
+        let pos = self
+            .dead
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        let task = self.dead.remove(pos).reset_for_requeue();
+        self.tasks.insert(task.id.clone(), task.clone());
+        Ok(task)
+    }
+
+    /// Drop one dead-lettered task permanently. Fails when the id is
+    /// not dead-lettered.
+    pub fn discard_dead(&mut self, id: &str) -> Result<Task, QueueError> {
+        let pos = self
+            .dead
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        Ok(self.dead.remove(pos))
+    }
+
+    /// Drop every dead-lettered task. Returns how many were dropped;
+    /// live tasks are untouched.
+    pub fn purge_dead(&mut self) -> usize {
+        let n = self.dead.len();
+        self.dead.clear();
+        n
+    }
+
+    /// Drop every task in the queue — queued, claimed, delayed, and
+    /// dead-lettered. Returns `(live_removed, dead_removed)`.
+    pub fn purge(&mut self) -> (usize, usize) {
+        let live = self.tasks.len();
+        let dead = self.dead.len();
+        self.tasks.clear();
+        self.dead.clear();
+        (live, dead)
+    }
+
     /// All live tasks (queued, claimed, or delayed).
     pub fn tasks(&self) -> impl Iterator<Item = &Task> {
         self.tasks.values()
@@ -241,6 +290,37 @@ impl Queue {
                     task.not_before = *not_before;
                     task.claim_deadline = 0;
                 }
+                Ok(())
+            }
+            Record::DeadRequeued { task } => {
+                let pos = self
+                    .dead
+                    .iter()
+                    .position(|t| t.id == task.id)
+                    .ok_or_else(|| QueueError::NotFound(task.id.clone()))?;
+                if self.tasks.contains_key(&task.id) {
+                    return Err(QueueError::Duplicate(task.id.clone(), self.name.clone()));
+                }
+                self.dead.remove(pos);
+                self.tasks.insert(task.id.clone(), task.clone());
+                Ok(())
+            }
+            Record::DeadDiscarded { id } => {
+                let pos = self
+                    .dead
+                    .iter()
+                    .position(|t| t.id == *id)
+                    .ok_or_else(|| QueueError::NotFound(id.clone()))?;
+                self.dead.remove(pos);
+                Ok(())
+            }
+            Record::DeadPurged => {
+                self.dead.clear();
+                Ok(())
+            }
+            Record::Purged => {
+                self.tasks.clear();
+                self.dead.clear();
                 Ok(())
             }
         }

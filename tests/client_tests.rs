@@ -381,3 +381,70 @@ fn client_schedule_list_cancel_round_trip() {
         .unwrap_err();
     assert!(matches!(err, ClientError::Server(_)));
 }
+
+#[test]
+fn client_dead_letter_admin_round_trip() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+
+    // Unknown queue lists empty, like status reports zeros.
+    assert!(client
+        .list_dead("never-seen")
+        .expect("list dead")
+        .is_empty());
+
+    client
+        .enqueue("q", task("flaky").with_max_attempts(1))
+        .expect("enqueue");
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    assert_eq!(
+        client.fail("q", &claimed.task.id, 0).expect("fail"),
+        TaskState::Dead
+    );
+
+    let dead = client.list_dead("q").expect("list dead");
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].id, "flaky");
+    assert_eq!(dead[0].attempts, 1);
+
+    // Requeueing restores it with a fresh budget; the worker can
+    // claim it again and it dead-letters once more.
+    client.requeue_dead("q", "flaky").expect("requeue");
+    assert!(client.list_dead("q").expect("list dead").is_empty());
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    assert_eq!(claimed.task.attempts, 1);
+    assert_eq!(
+        client.fail("q", &claimed.task.id, 0).expect("fail"),
+        TaskState::Dead
+    );
+
+    // Unknown ids are server errors, not silent no-ops.
+    let err = client.requeue_dead("q", "nope").unwrap_err();
+    assert!(matches!(err, ClientError::Server(_)), "got {err:?}");
+    let err = client.discard_dead("q", "nope").unwrap_err();
+    assert!(matches!(err, ClientError::Server(_)), "got {err:?}");
+
+    // Discard, then purge-dead on an empty dead list drops zero.
+    client.discard_dead("q", "flaky").expect("discard");
+    assert_eq!(client.purge_dead("q").expect("purge dead"), 0);
+
+    // Purge the whole queue: live + dead counts reported back.
+    client.enqueue("q", task("live")).expect("enqueue live");
+    client
+        .enqueue(
+            "q",
+            task("doomed")
+                .with_max_attempts(1)
+                .with_priority(Priority::High),
+        )
+        .expect("enqueue doomed");
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    assert_eq!(claimed.task.id, "doomed"); // high priority claims first
+    assert_eq!(
+        client.fail("q", &claimed.task.id, 0).expect("fail"),
+        TaskState::Dead
+    );
+    assert_eq!(client.purge_queue("q").expect("purge"), (1, 1));
+    let status = client.status("q").expect("status");
+    assert_eq!((status.queued, status.claimed, status.dead), (0, 0, 0));
+}

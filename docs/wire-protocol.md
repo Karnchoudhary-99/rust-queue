@@ -27,6 +27,11 @@ durable mode a queue is a directory.
 | `schedule` | `queue`, `payload`, `priority` (default Normal), `max_attempts` (default 3), `interval_secs` | Register a recurring job: every `interval_secs` seconds the server enqueues a fresh task with `payload` into `queue`. `interval_secs` must be ≥ 1. See [scheduled-jobs.md](scheduled-jobs.md). |
 | `cancel_schedule` | `id` | Cancel a schedule; unknown ids are an error. |
 | `list_schedules` | — | List all schedules, sorted by id. |
+| `list_dead` | `queue` | List dead-lettered tasks, oldest first. Read-only: an unknown queue lists empty and is **not** created. See [dead-letter.md](dead-letter.md). |
+| `requeue_dead` | `queue`, `id` | Move a dead task back to the queue with a fresh retry budget (`attempts` reset to 0). Unknown ids, or an id a live task has reused, are errors. |
+| `discard_dead` | `queue`, `id` | Drop one dead-lettered task permanently. Unknown ids are an error. |
+| `purge_dead` | `queue` | Drop every dead-lettered task; reports how many were dropped. |
+| `purge_queue` | `queue` | Drop every task in the queue (live + dead); reports `(live, dead)` counts. |
 
 ## Responses
 
@@ -43,6 +48,11 @@ Every response is a JSON object with an `op` field matching the request:
 {"op": "scheduled", "id": "sched-1", "queue": "reports", "next_run_at": 1764787200}
 {"op": "schedule_cancelled", "id": "sched-1"}
 {"op": "schedules", "schedules": [{"id": "sched-1", "queue": "reports", "payload": {"job": "nightly"}, "priority": "Normal", "max_attempts": 3, "interval_secs": 3600, "next_run_at": 1764787200, "runs": 0}]}
+{"op": "dead_tasks", "queue": "emails", "tasks": [{"id": "t1", "state": "Dead", "attempts": 3, ...}]}
+{"op": "dead_requeued", "queue": "emails", "id": "t1"}
+{"op": "dead_discarded", "queue": "emails", "id": "t1"}
+{"op": "dead_purged", "queue": "emails", "count": 2}
+{"op": "queue_purged", "queue": "emails", "live": 3, "dead": 2}
 {"op": "error", "message": "task nope not found"}
 ```
 
@@ -85,8 +95,9 @@ queued task is still claimable afterwards.
 - **One request line is capped at 1 MiB.** A longer line gets an
   `error` response and the connection is closed, so the rest of the
   line cannot desync framing.
-- **Ack/fail/claim on an unknown queue name create that (empty)
-  queue.** Only `status` is read-only. In durable mode that means a
-  mistyped queue name leaves behind an empty directory.
+- **Ack/fail/claim/requeue/discard/purge on an unknown queue name
+  create that (empty) queue.** Only `status` and `list_dead` are
+  read-only. In durable mode that means a mistyped queue name leaves
+  behind an empty directory.
 - **Thread per connection.** Connection count is bounded only by the
   OS; there is no connection limit or idle timeout yet.

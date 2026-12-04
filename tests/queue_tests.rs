@@ -104,3 +104,87 @@ fn task_json_round_trip() {
     assert_eq!(back.id, "a");
     assert_eq!(back.priority, Priority::High);
 }
+
+fn dead_lettered(q: &mut Queue, id: &str, max_attempts: u32) {
+    let before = q.dead_len();
+    q.enqueue(task(id).with_max_attempts(max_attempts)).unwrap();
+    for attempt in 0..max_attempts {
+        let now = 100 + u64::from(attempt) * 10;
+        let claimed = q.claim(now, 30).unwrap();
+        let _ = q.fail(&claimed.task.id, now, 0);
+    }
+    assert_eq!(q.dead_len(), before + 1);
+}
+
+#[test]
+fn requeue_dead_restores_task_with_fresh_attempts() {
+    let mut q = Queue::new("q");
+    dead_lettered(&mut q, "a", 1);
+    let back = q.requeue_dead("a").unwrap();
+    assert_eq!(back.id, "a");
+    assert_eq!(back.state, TaskState::Queued);
+    assert_eq!(back.attempts, 0);
+    assert_eq!(back.max_attempts, 1);
+    assert_eq!(q.dead_len(), 0);
+    assert_eq!(q.len(), 1);
+    // Claimable again immediately, and failing once dead-letters it again.
+    let claimed = q.claim(200, 30).unwrap();
+    assert_eq!(claimed.task.id, "a");
+    assert_eq!(q.fail(&claimed.task.id, 200, 0).unwrap(), TaskState::Dead);
+}
+
+#[test]
+fn requeue_dead_unknown_id_errors() {
+    let mut q = Queue::new("q");
+    assert!(q.requeue_dead("nope").is_err());
+}
+
+#[test]
+fn requeue_dead_refuses_when_live_task_reused_the_id() {
+    let mut q = Queue::new("q");
+    dead_lettered(&mut q, "a", 1);
+    // A fresh task with the same id is allowed while "a" is dead.
+    q.enqueue(task("a")).unwrap();
+    assert!(q.requeue_dead("a").is_err());
+    // The dead copy is untouched and still listed.
+    assert_eq!(q.dead_len(), 1);
+    assert_eq!(q.dead_tasks()[0].id, "a");
+}
+
+#[test]
+fn discard_dead_removes_one_and_errors_on_unknown() {
+    let mut q = Queue::new("q");
+    dead_lettered(&mut q, "a", 1);
+    dead_lettered(&mut q, "b", 1);
+    assert_eq!(q.dead_len(), 2);
+    let dropped = q.discard_dead("a").unwrap();
+    assert_eq!(dropped.id, "a");
+    assert_eq!(q.dead_len(), 1);
+    assert_eq!(q.dead_tasks()[0].id, "b");
+    assert!(q.discard_dead("a").is_err());
+    assert!(q.discard_dead("nope").is_err());
+}
+
+#[test]
+fn purge_dead_keeps_live_tasks() {
+    let mut q = Queue::new("q");
+    dead_lettered(&mut q, "a", 1);
+    q.enqueue(task("live")).unwrap();
+    assert_eq!(q.purge_dead(), 1);
+    assert_eq!(q.dead_len(), 0);
+    assert_eq!(q.len(), 1);
+    assert_eq!(q.purge_dead(), 0);
+}
+
+#[test]
+fn purge_clears_live_claimed_and_dead() {
+    let mut q = Queue::new("q");
+    dead_lettered(&mut q, "dead", 1);
+    q.enqueue(task("queued")).unwrap();
+    q.enqueue(task("claimed")).unwrap();
+    q.claim(100, 30).unwrap();
+    assert_eq!(q.purge(), (2, 1));
+    assert!(q.is_empty());
+    assert_eq!(q.dead_len(), 0);
+    assert_eq!(q.purge(), (0, 0));
+}

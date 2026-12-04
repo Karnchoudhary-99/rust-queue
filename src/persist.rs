@@ -40,6 +40,17 @@ pub enum Record {
         state: TaskState,
         not_before: u64,
     },
+    /// A dead-lettered task was requeued. `task` is the reset copy
+    /// (state `Queued`, attempts 0 — see
+    /// [`Task::reset_for_requeue`](crate::task::Task::reset_for_requeue)).
+    /// Replay removes it from the dead list and inserts it live.
+    DeadRequeued { task: Task },
+    /// One dead-lettered task was discarded permanently.
+    DeadDiscarded { id: String },
+    /// The whole dead-letter list was purged.
+    DeadPurged,
+    /// The whole queue was purged (live + dead tasks dropped).
+    Purged,
 }
 
 /// What can go wrong while reading or writing durable state.
@@ -262,6 +273,47 @@ impl PersistentQueue {
             not_before,
         })?;
         Ok(self.queue.fail(id, now, backoff_secs)?)
+    }
+
+    /// Requeue a dead-lettered task with a fresh retry budget,
+    /// journaling the reset copy first. A journal failure leaves the
+    /// dead list untouched.
+    pub fn requeue_dead(&mut self, id: &str) -> Result<Task, PersistError> {
+        let dead = self
+            .queue
+            .dead_tasks()
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        if self.queue.get(id).is_some() {
+            return Err(QueueError::Duplicate(id.into(), self.queue.name().into()).into());
+        }
+        let reset = dead.reset_for_requeue();
+        self.journal.append(&Record::DeadRequeued { task: reset })?;
+        Ok(self.queue.requeue_dead(id)?)
+    }
+
+    /// Discard one dead-lettered task permanently, journaling first.
+    pub fn discard_dead(&mut self, id: &str) -> Result<Task, PersistError> {
+        if self.queue.dead_tasks().iter().all(|t| t.id != id) {
+            return Err(QueueError::NotFound(id.into()).into());
+        }
+        self.journal
+            .append(&Record::DeadDiscarded { id: id.into() })?;
+        Ok(self.queue.discard_dead(id)?)
+    }
+
+    /// Purge the whole dead-letter list, journaling first.
+    pub fn purge_dead(&mut self) -> Result<usize, PersistError> {
+        self.journal.append(&Record::DeadPurged)?;
+        Ok(self.queue.purge_dead())
+    }
+
+    /// Purge the whole queue (live + dead tasks), journaling first.
+    pub fn purge(&mut self) -> Result<(usize, usize), PersistError> {
+        self.journal.append(&Record::Purged)?;
+        Ok(self.queue.purge())
     }
 
     /// Write a snapshot of the full queue state and truncate the journal.

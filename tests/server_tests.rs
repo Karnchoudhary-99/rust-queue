@@ -711,3 +711,155 @@ fn admin_endpoints_live_on_real_server_process() {
     child.kill().expect("kill rq-server");
     child.wait().expect("wait");
 }
+
+/// Drive one task to the dead-letter list over the wire.
+/// High priority, so the claim picks it even when other tasks are
+/// queued (the server stamps `created_at`, which can straddle a
+/// second boundary and would otherwise make the pick racy).
+fn dead_letter(client: &mut Client, id: &str) {
+    client.request(&Request::Enqueue {
+        queue: "jobs".into(),
+        task: task(id).with_max_attempts(1).with_priority(Priority::High),
+        delay_secs: 0,
+    });
+    let claimed = client.request(&Request::Claim {
+        queue: "jobs".into(),
+        visibility_timeout_secs: 30,
+    });
+    let claimed_id = match claimed {
+        Response::Claimed { task: Some(c), .. } => c.task.id,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(claimed_id, id);
+    let failed = client.request(&Request::Fail {
+        queue: "jobs".into(),
+        id: claimed_id,
+        backoff_secs: 0,
+    });
+    assert!(matches!(
+        failed,
+        Response::Failed {
+            state: TaskState::Dead,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn dead_letter_admin_over_tcp() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+
+    // Unknown queue lists empty without being created.
+    let empty = client.request(&Request::ListDead {
+        queue: "never-seen".into(),
+    });
+    assert!(matches!(empty, Response::DeadTasks { tasks, .. } if tasks.is_empty()));
+
+    dead_letter(&mut client, "flaky");
+
+    // list_dead shows the dead task with its attempts spent.
+    let listed = client.request(&Request::ListDead {
+        queue: "jobs".into(),
+    });
+    let dead_ids = match listed {
+        Response::DeadTasks { tasks, .. } => tasks
+            .iter()
+            .map(|t| (t.id.clone(), t.attempts))
+            .collect::<Vec<_>>(),
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(dead_ids, vec![("flaky".to_string(), 1)]);
+
+    // Requeueing gives it a fresh budget: it claims again.
+    let requeued = client.request(&Request::RequeueDead {
+        queue: "jobs".into(),
+        id: "flaky".into(),
+    });
+    assert!(matches!(requeued, Response::DeadRequeued { id, .. } if id == "flaky"));
+    let claimed = client.request(&Request::Claim {
+        queue: "jobs".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
+    let failed = client.request(&Request::Fail {
+        queue: "jobs".into(),
+        id: "flaky".into(),
+        backoff_secs: 0,
+    });
+    assert!(matches!(
+        failed,
+        Response::Failed {
+            state: TaskState::Dead,
+            ..
+        }
+    ));
+
+    // Requeueing an unknown id is an error, not a silent no-op.
+    let bad = client.request(&Request::RequeueDead {
+        queue: "jobs".into(),
+        id: "nope".into(),
+    });
+    assert!(matches!(bad, Response::Error { .. }));
+
+    // Discard drops it; a second discard errors.
+    let discarded = client.request(&Request::DiscardDead {
+        queue: "jobs".into(),
+        id: "flaky".into(),
+    });
+    assert!(matches!(discarded, Response::DeadDiscarded { id, .. } if id == "flaky"));
+    let again = client.request(&Request::DiscardDead {
+        queue: "jobs".into(),
+        id: "flaky".into(),
+    });
+    assert!(matches!(again, Response::Error { .. }));
+
+    // Purge dead-letter list, then purge the whole queue.
+    dead_letter(&mut client, "doomed");
+    let purged = client.request(&Request::PurgeDead {
+        queue: "jobs".into(),
+    });
+    assert!(matches!(purged, Response::DeadPurged { count: 1, .. }));
+    let purged_again = client.request(&Request::PurgeDead {
+        queue: "jobs".into(),
+    });
+    assert!(matches!(
+        purged_again,
+        Response::DeadPurged { count: 0, .. }
+    ));
+
+    client.request(&Request::Enqueue {
+        queue: "jobs".into(),
+        task: task("live-1"),
+        delay_secs: 0,
+    });
+    client.request(&Request::Enqueue {
+        queue: "jobs".into(),
+        task: task("live-2"),
+        delay_secs: 0,
+    });
+    dead_letter(&mut client, "doomed-2");
+    let whole = client.request(&Request::PurgeQueue {
+        queue: "jobs".into(),
+    });
+    assert!(matches!(
+        whole,
+        Response::QueuePurged {
+            live: 2,
+            dead: 1,
+            ..
+        }
+    ));
+    let status = client.request(&Request::Status {
+        queue: "jobs".into(),
+    });
+    assert!(matches!(
+        status,
+        Response::Status {
+            queued: 0,
+            claimed: 0,
+            dead: 0,
+            ..
+        }
+    ));
+}
