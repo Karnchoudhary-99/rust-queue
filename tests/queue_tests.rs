@@ -1,4 +1,4 @@
-use rust_queue::{Priority, Queue, Task, TaskState};
+use rust_queue::{EnqueueOutcome, Priority, Queue, Task, TaskState};
 
 fn task(id: &str) -> Task {
     Task::new(id, "q", serde_json::json!({"n": 1}))
@@ -489,4 +489,117 @@ fn expired_dependency_unblocks_dependent() {
     let expired = q.expire(200);
     assert_eq!(expired, vec!["dep".to_string()]);
     assert_eq!(q.claim(200, 30).unwrap().task.id, "child");
+}
+
+#[test]
+fn idempotent_enqueue_returns_existing_id() {
+    let mut q = Queue::new("q");
+    let first = task("t1").with_idempotency_key("order-42");
+    assert_eq!(q.enqueue_idempotent(first).unwrap(), EnqueueOutcome::Enqueued);
+    // Same key, different id and payload: no second task is stored,
+    // the producer gets the original id back.
+    let retry = Task::new("t2", "q", serde_json::json!({"n": 2}))
+        .with_idempotency_key("order-42");
+    assert_eq!(
+        q.enqueue_idempotent(retry).unwrap(),
+        EnqueueOutcome::Duplicate("t1".to_string())
+    );
+    assert_eq!(q.len(), 1);
+    assert!(q.get("t2").is_none());
+    assert_eq!(q.get("t1").unwrap().payload, serde_json::json!({"n": 1}));
+}
+
+#[test]
+fn idempotency_key_released_after_ack() {
+    let mut q = Queue::new("q");
+    q.enqueue_idempotent(task("t1").with_idempotency_key("order-42"))
+        .unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    q.ack(&claimed.task.id).unwrap();
+    // The original is gone for good, so the key is free again.
+    assert_eq!(
+        q.enqueue_idempotent(task("t2").with_idempotency_key("order-42"))
+            .unwrap(),
+        EnqueueOutcome::Enqueued
+    );
+    assert_eq!(q.len(), 1);
+}
+
+#[test]
+fn dead_lettered_task_still_holds_key_until_discarded() {
+    let mut q = Queue::new("q");
+    q.enqueue_idempotent(task("t1").with_max_attempts(1).with_idempotency_key("order-42"))
+        .unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    assert_eq!(q.fail(&claimed.task.id, 100, 0).unwrap(), TaskState::Dead);
+    // Dead-lettered is not gone: a retry must not resurrect a second
+    // copy while the operator decides requeue vs discard.
+    assert_eq!(
+        q.enqueue_idempotent(task("t2").with_idempotency_key("order-42"))
+            .unwrap(),
+        EnqueueOutcome::Duplicate("t1".to_string())
+    );
+    q.discard_dead("t1").unwrap();
+    assert_eq!(
+        q.enqueue_idempotent(task("t2").with_idempotency_key("order-42"))
+            .unwrap(),
+        EnqueueOutcome::Enqueued
+    );
+}
+
+#[test]
+fn expiry_releases_idempotency_key() {
+    let mut q = Queue::new("q");
+    q.enqueue_idempotent(
+        task("t1")
+            .with_expires_at(100)
+            .with_idempotency_key("order-42"),
+    )
+    .unwrap();
+    assert_eq!(q.expire(200), vec!["t1".to_string()]);
+    assert_eq!(
+        q.enqueue_idempotent(task("t2").with_idempotency_key("order-42"))
+            .unwrap(),
+        EnqueueOutcome::Enqueued
+    );
+}
+
+#[test]
+fn keyless_tasks_never_dedupe() {
+    let mut q = Queue::new("q");
+    assert_eq!(
+        q.enqueue_idempotent(task("t1")).unwrap(),
+        EnqueueOutcome::Enqueued
+    );
+    assert_eq!(
+        q.enqueue_idempotent(task("t2")).unwrap(),
+        EnqueueOutcome::Enqueued
+    );
+    assert_eq!(q.len(), 2);
+}
+
+#[test]
+fn duplicate_id_under_different_key_still_rejected() {
+    let mut q = Queue::new("q");
+    q.enqueue_idempotent(task("t1").with_idempotency_key("k1"))
+        .unwrap();
+    // Same id, different key: this is an id collision, not a
+    // producer retry — it must still be an error.
+    assert!(q
+        .enqueue_idempotent(task("t1").with_idempotency_key("k2"))
+        .is_err());
+    assert_eq!(q.len(), 1);
+}
+
+#[test]
+fn purge_releases_idempotency_keys() {
+    let mut q = Queue::new("q");
+    q.enqueue_idempotent(task("t1").with_idempotency_key("order-42"))
+        .unwrap();
+    q.purge();
+    assert_eq!(
+        q.enqueue_idempotent(task("t2").with_idempotency_key("order-42"))
+            .unwrap(),
+        EnqueueOutcome::Enqueued
+    );
 }
