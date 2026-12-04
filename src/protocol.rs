@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! -> {"op":"enqueue","queue":"emails","task":{"id":"t1","queue":"emails","payload":{"to":"a@b.c"},"priority":"Normal","state":"Queued","not_before":0,"attempts":0,"max_attempts":3,"claim_deadline":0,"created_at":0}}
-//! <- {"op":"enqueued","queue":"emails","id":"t1"}
+//! <- {"op":"enqueued","queue":"emails","id":"t1","duplicate":false}
 //! -> {"op":"claim","queue":"emails","visibility_timeout_secs":30}
 //! <- {"op":"claimed","queue":"emails","task":{"task":{...},"claim_deadline":...}}
 //! -> {"op":"ack","queue":"emails","id":"t1"}
@@ -157,6 +157,12 @@ pub enum Response {
     Enqueued {
         queue: String,
         id: String,
+        /// True when the task already existed under the same
+        /// idempotency key — nothing new was stored, and `id` is the
+        /// original task's id. Defaults to false for responses from
+        /// older servers (which never deduplicated).
+        #[serde(default)]
+        duplicate: bool,
     },
     /// Every task in an `enqueue_many` batch landed, in batch order.
     EnqueuedMany {
@@ -455,6 +461,7 @@ mod tests {
             Response::Enqueued {
                 queue: "q".into(),
                 id: "t1".into(),
+                duplicate: false,
             },
             Response::EnqueuedMany {
                 queue: "q".into(),
@@ -538,6 +545,17 @@ mod tests {
             assert!(!line.contains('\n'));
             let back = decode_response(&line).expect("round-trip");
             assert_eq!(encode_response(&back), line);
+        }
+    }
+
+    #[test]
+    fn enqueued_duplicate_defaults_to_false() {
+        // Responses from servers that predate idempotency carry no
+        // `duplicate` field; they must still decode, as a fresh enqueue.
+        let resp = decode_response(r#"{"op":"enqueued","queue":"q","id":"t1"}"#).unwrap();
+        match resp {
+            Response::Enqueued { duplicate, .. } => assert!(!duplicate),
+            other => panic!("unexpected variant: {other:?}"),
         }
     }
 
