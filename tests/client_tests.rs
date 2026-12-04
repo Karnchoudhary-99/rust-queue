@@ -575,3 +575,29 @@ fn client_enqueue_with_unknown_dependency_is_a_server_error() {
         other => panic!("expected a server error, got: {other:?}"),
     }
 }
+
+#[test]
+fn client_idempotent_enqueue_dedupes_over_tcp() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    let (id, dup) = client
+        .enqueue_idempotent("emails", task("t1").with_idempotency_key("order-42"))
+        .expect("enqueue");
+    assert_eq!((id.as_str(), dup), ("t1", false));
+    // Producer retry: fresh id, same key — the original id comes back
+    // and no second task is stored.
+    let (id, dup) = client
+        .enqueue_idempotent("emails", task("t2").with_idempotency_key("order-42"))
+        .expect("retry");
+    assert_eq!((id.as_str(), dup), ("t1", true));
+    let status = client.status("emails").expect("status");
+    assert_eq!(status.queued, 1);
+    // After ack the key frees up: the same key enqueues fresh.
+    let claimed = client.claim("emails", 30).expect("claim").expect("a task");
+    assert_eq!(claimed.task.id, "t1");
+    client.ack("emails", "t1").expect("ack");
+    let (id, dup) = client
+        .enqueue_idempotent("emails", task("t3").with_idempotency_key("order-42"))
+        .expect("re-enqueue");
+    assert_eq!((id.as_str(), dup), ("t3", false));
+}
