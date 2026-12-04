@@ -199,6 +199,33 @@ impl Client {
         }
     }
 
+    /// Enqueue `task` in `queue` with idempotency: the task must
+    /// carry an idempotency key (see
+    /// [`Task::with_idempotency_key`](crate::task::Task::with_idempotency_key)).
+    /// When a task with the same key already exists, the server stores
+    /// nothing new and returns the original task's id. Returns
+    /// `(id, was_duplicate)` — `was_duplicate` is true when the
+    /// enqueue was a producer retry, not a fresh task.
+    pub fn enqueue_idempotent(
+        &mut self,
+        queue: &str,
+        task: Task,
+    ) -> Result<(String, bool), ClientError> {
+        let req = Request::Enqueue {
+            queue: queue.to_string(),
+            task,
+            delay_secs: 0,
+            ttl_secs: 0,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Enqueued { id, duplicate, .. } => Ok((id, duplicate)),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "enqueued",
+                got: Box::new(other),
+            }),
+        }
+    }
+
     /// Enqueue several tasks at once, atomically (all or none).
     /// Returns the ids the server stored, in batch order.
     pub fn enqueue_many(
