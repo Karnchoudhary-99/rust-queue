@@ -34,6 +34,22 @@ pub trait QueueStore: Send {
 
     fn fail(&mut self, id: &str, now: u64, backoff_secs: u64) -> Result<TaskState, StoreError>;
 
+    /// Dead-lettered tasks, oldest first, for admin inspection.
+    fn dead_tasks(&self) -> Vec<Task>;
+
+    /// Requeue a dead-lettered task with a fresh retry budget.
+    fn requeue_dead(&mut self, id: &str) -> Result<Task, StoreError>;
+
+    /// Discard one dead-lettered task permanently.
+    fn discard_dead(&mut self, id: &str) -> Result<Task, StoreError>;
+
+    /// Drop every dead-lettered task. Returns how many were dropped.
+    fn purge_dead(&mut self) -> Result<usize, StoreError>;
+
+    /// Drop every task in the queue (live + dead). Returns
+    /// `(live_removed, dead_removed)`.
+    fn purge(&mut self) -> Result<(usize, usize), StoreError>;
+
     /// `(queued, claimed, delayed, dead)` counts, for status reporting.
     /// `queued` is ready-to-claim tasks only; tasks whose `not_before`
     /// is still in the future are reported as `delayed`.
@@ -80,6 +96,26 @@ impl QueueStore for Queue {
         Ok(Queue::fail(self, id, now, backoff_secs)?)
     }
 
+    fn dead_tasks(&self) -> Vec<Task> {
+        Queue::dead_tasks(self).to_vec()
+    }
+
+    fn requeue_dead(&mut self, id: &str) -> Result<Task, StoreError> {
+        Ok(Queue::requeue_dead(self, id)?)
+    }
+
+    fn discard_dead(&mut self, id: &str) -> Result<Task, StoreError> {
+        Ok(Queue::discard_dead(self, id)?)
+    }
+
+    fn purge_dead(&mut self) -> Result<usize, StoreError> {
+        Ok(Queue::purge_dead(self))
+    }
+
+    fn purge(&mut self) -> Result<(usize, usize), StoreError> {
+        Ok(Queue::purge(self))
+    }
+
     fn counts(&self, now: u64) -> (usize, usize, usize, usize) {
         count_states(self, now)
     }
@@ -108,6 +144,26 @@ impl QueueStore for PersistentQueue {
 
     fn fail(&mut self, id: &str, now: u64, backoff_secs: u64) -> Result<TaskState, StoreError> {
         Ok(PersistentQueue::fail(self, id, now, backoff_secs)?)
+    }
+
+    fn dead_tasks(&self) -> Vec<Task> {
+        self.queue().dead_tasks().to_vec()
+    }
+
+    fn requeue_dead(&mut self, id: &str) -> Result<Task, StoreError> {
+        Ok(PersistentQueue::requeue_dead(self, id)?)
+    }
+
+    fn discard_dead(&mut self, id: &str) -> Result<Task, StoreError> {
+        Ok(PersistentQueue::discard_dead(self, id)?)
+    }
+
+    fn purge_dead(&mut self) -> Result<usize, StoreError> {
+        Ok(PersistentQueue::purge_dead(self)?)
+    }
+
+    fn purge(&mut self) -> Result<(usize, usize), StoreError> {
+        Ok(PersistentQueue::purge(self)?)
     }
 
     fn counts(&self, now: u64) -> (usize, usize, usize, usize) {
