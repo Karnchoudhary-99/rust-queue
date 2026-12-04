@@ -16,6 +16,10 @@
 //! rq chain                           # in-memory demo: extract -> transform -> load
 //! rq retry exponential:5:2:300       # in-memory demo: fail one task repeatedly,
 //!                                    # printing the growing retry delay
+//! rq idem order-42                   # in-memory demo: enqueue the same logical
+//!                                    # work twice under one idempotency key —
+//!                                    # the retry returns the original id
+//!                                    # and stores nothing new
 //! ```
 use rust_queue::{PersistentQueue, Priority, Queue, QueueStore, RetryPolicy, Task};
 use std::env;
@@ -80,6 +84,18 @@ fn run() -> Result<(), String> {
             .as_deref()
             .ok_or("retry needs a policy spec, e.g. rq retry exponential:5:2:300")?;
         return retry_demo(now, RetryPolicy::parse(spec).map_err(|e| e.to_string())?);
+    }
+
+    // The idempotency demo runs on a fresh in-memory queue: the same
+    // logical work is enqueued twice under one key (a producer retry
+    // after a dropped response), then once more after the original is
+    // acked, showing when the key frees up again.
+    if command.as_deref() == Some("idem") {
+        let key = command_arg
+            .as_deref()
+            .unwrap_or("order-42")
+            .to_string();
+        return idem_demo(now, &key);
     }
 
     match data_dir {
@@ -251,6 +267,37 @@ fn retry_demo(mut now: u64, policy: RetryPolicy) -> Result<(), String> {
             }
             _ => break,
         }
+    }
+    Ok(())
+}
+
+fn idem_demo(now: u64, key: &str) -> Result<(), String> {
+    use rust_queue::EnqueueOutcome;
+    let mut q = Queue::new("idem-demo");
+    let first = Task::new("charge-1", "idem-demo", serde_json::json!({"order": key}))
+        .with_idempotency_key(key);
+    match q.enqueue_idempotent(first).map_err(|e| e.to_string())? {
+        EnqueueOutcome::Enqueued => println!("enqueued charge-1 (key {key})"),
+        EnqueueOutcome::Duplicate(id) => println!("duplicate of {id}"),
+    }
+    // The producer never saw the first response, so it retries with a
+    // fresh task id but the same key: no second charge is stored.
+    let retry = Task::new("charge-2", "idem-demo", serde_json::json!({"order": key}))
+        .with_idempotency_key(key);
+    match q.enqueue_idempotent(retry).map_err(|e| e.to_string())? {
+        EnqueueOutcome::Enqueued => println!("enqueued charge-2 (key {key})"),
+        EnqueueOutcome::Duplicate(id) => {
+            println!("duplicate of {id} (nothing stored, {} queued)", q.len())
+        }
+    }
+    let claimed = q.claim(now, 30).expect("task claimable");
+    q.ack(&claimed.task.id).map_err(|e| e.to_string())?;
+    println!("acked {}; key released", claimed.task.id);
+    let again = Task::new("charge-3", "idem-demo", serde_json::json!({"order": key}))
+        .with_idempotency_key(key);
+    match q.enqueue_idempotent(again).map_err(|e| e.to_string())? {
+        EnqueueOutcome::Enqueued => println!("enqueued charge-3 (key {key} reused after ack)"),
+        EnqueueOutcome::Duplicate(id) => println!("duplicate of {id}"),
     }
     Ok(())
 }
