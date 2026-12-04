@@ -21,7 +21,7 @@
 use crate::metrics::Metrics;
 use crate::persist::PersistentQueue;
 use crate::protocol::{decode_request, encode_response, Request, Response, MAX_LINE_BYTES};
-use crate::queue::Queue;
+use crate::queue::{EnqueueOutcome, Queue};
 use crate::schedule::ScheduleRegistry;
 use crate::store::{QueueStore, StoreError};
 use std::collections::HashMap;
@@ -216,7 +216,12 @@ impl Server {
             return;
         }
         match (op, resp) {
-            ("enqueue", Response::Enqueued { .. }) => self.metrics.inc_enqueued(),
+            ("enqueue", Response::Enqueued { duplicate, .. }) => {
+                self.metrics.inc_enqueued();
+                if *duplicate {
+                    self.metrics.inc_duplicates();
+                }
+            }
             ("enqueue_many", Response::EnqueuedMany { ids, .. }) => {
                 for _ in ids {
                     self.metrics.inc_enqueued();
@@ -273,8 +278,17 @@ impl Server {
                             task.expires_at = now + ttl_secs;
                         }
                         let id = task.id.clone();
-                        match store.enqueue(task) {
-                            Ok(()) => Response::Enqueued { queue, id },
+                        match store.enqueue_idempotent(task) {
+                            Ok(EnqueueOutcome::Enqueued) => Response::Enqueued {
+                                queue,
+                                id,
+                                duplicate: false,
+                            },
+                            Ok(EnqueueOutcome::Duplicate(existing)) => Response::Enqueued {
+                                queue,
+                                id: existing,
+                                duplicate: true,
+                            },
                             Err(e) => Response::Error {
                                 message: e.to_string(),
                             },

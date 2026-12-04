@@ -19,7 +19,7 @@ durable mode a queue is a directory.
 | `op` | Fields | Meaning |
 | --- | --- | --- |
 | `ping` | — | Liveness check. |
-| `enqueue` | `queue`, `task`, `delay_secs` (default 0), `ttl_secs` (default 0) | Enqueue `task` in `queue`. The server overwrites the task's `queue` field with the request's queue, and stamps `created_at` with the current time when the client left it at 0. Duplicate ids are rejected. A non-zero `delay_secs` sets `not_before = now + delay_secs`, so the task is unclaimable until then (see [scheduled-jobs.md](scheduled-jobs.md)). A non-zero `ttl_secs` sets `expires_at = now + ttl_secs`, after which the task is dropped by the expiry sweep (see [task-ttl.md](task-ttl.md)). |
+| `enqueue` | `queue`, `task`, `delay_secs` (default 0), `ttl_secs` (default 0) | Enqueue `task` in `queue`. The server overwrites the task's `queue` field with the request's queue, and stamps `created_at` with the current time when the client left it at 0. Duplicate ids are rejected. A non-zero `delay_secs` sets `not_before = now + delay_secs`, so the task is unclaimable until then (see [scheduled-jobs.md](scheduled-jobs.md)). A non-zero `ttl_secs` sets `expires_at = now + ttl_secs`, after which the task is dropped by the expiry sweep (see [task-ttl.md](task-ttl.md)). When the task carries an `idempotency_key` that already exists in the queue, nothing new is stored and the answer is the original task's id with `duplicate: true` (see [idempotency.md](idempotency.md)). |
 | `enqueue_many` | `queue`, `tasks`, `delay_secs` (default 0), `ttl_secs` (default 0) | Enqueue several tasks atomically (all or none — a duplicate id anywhere rejects the whole batch). `delay_secs` / `ttl_secs` apply to every task. Answers `enqueued_many` with the ids in batch order. See [task-ttl.md](task-ttl.md). |
 | `claim` | `queue`, `visibility_timeout_secs` (default 30) | Claim the highest-priority ready task; `task: null` when nothing is claimable. The claim expires after the visibility timeout, returning the task to the queue. |
 | `claim_many` | `queue`, `visibility_timeout_secs` (default 30), `count` | Claim up to `count` ready tasks, highest priority first. Answers `claimed_many`; the list is shorter than `count` when fewer tasks are ready. See [task-ttl.md](task-ttl.md). |
@@ -42,7 +42,7 @@ Every response is a JSON object with an `op` field matching the request:
 
 ```json
 {"op": "pong"}
-{"op": "enqueued", "queue": "emails", "id": "t1"}
+{"op": "enqueued", "queue": "emails", "id": "t1", "duplicate": false}
 {"op": "claimed", "queue": "emails", "task": {"task": {...}, "claim_deadline": 1733333333}}
 {"op": "claimed", "queue": "emails", "task": null}
 {"op": "acked", "queue": "emails", "id": "t1"}
@@ -72,7 +72,7 @@ $ printf '%s\n' \
   '{"op":"claim","queue":"emails"}' \
   '{"op":"ack","queue":"emails","id":"t1"}' \
   | nc 127.0.0.1 7878
-{"op":"enqueued","queue":"emails","id":"t1"}
+{"op":"enqueued","queue":"emails","id":"t1","duplicate":false}
 {"op":"claimed","queue":"emails","task":{"task":{"id":"t1",...},"claim_deadline":...}}
 {"op":"acked","queue":"emails","id":"t1"}
 ```

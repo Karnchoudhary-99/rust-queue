@@ -46,6 +46,7 @@ Counters (all `rust_queue_*_total`):
 | `schedules_registered` | Schedules registered. |
 | `schedules_cancelled` | Schedules cancelled. |
 | `schedules_fired` | Scheduled tasks fired. |
+| `duplicates` | Duplicate enqueues skipped by idempotency key (nothing stored). |
 | `errors` | Requests answered with an `error` response. |
 
 Gauges, one set per loaded queue: `rust_queue_queued`,

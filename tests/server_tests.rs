@@ -1023,11 +1023,16 @@ fn expired_task_is_never_claimable_and_expire_drops_it() {
 fn ttl_secs_on_enqueue_expires_task_in_real_time() {
     let addr = start_server(Server::in_memory());
     let mut client = Client::connect(&addr);
+    // A 2s TTL for the immediate claim: with a 1s TTL the enqueue and
+    // the claim can straddle a second boundary (enqueue at second S,
+    // expires_at = S+1, claim a millisecond later at S+1), and the
+    // task is already expired — the same second-boundary flake PR #12
+    // fixed for delayed tasks.
     client.request(&Request::Enqueue {
         queue: "jobs".into(),
         task: task("short-lived"),
         delay_secs: 0,
-        ttl_secs: 1,
+        ttl_secs: 2,
     });
     // Claimable right away: the TTL has not passed yet.
     let resp = client.request(&Request::Claim {
