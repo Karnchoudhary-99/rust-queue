@@ -30,7 +30,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Current Unix time in seconds (0 if the clock is unavailable).
 fn now_secs() -> u64 {
@@ -688,36 +688,99 @@ impl Server {
     /// Spawn the scheduler ticker: a background thread that fires due
     /// schedules once a second for the lifetime of the process. Call
     /// once per server (the thread is detached; stopping the process
-    /// stops it).
+    /// stops it). The ticker stops on its own once the server starts
+    /// draining, so no schedule fires new work during a shutdown.
     pub fn start_scheduler(&self) {
         let server = self.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
+            if server.is_draining() {
+                return;
+            }
             server.fire_due_schedules();
             server.sweep_expired();
         });
     }
 
-    /// Serve on an already-bound listener forever (until the listener
-    /// is closed). Each connection gets its own thread.
+    /// Serve on an already-bound listener until the listener is
+    /// closed — or, once a `shutdown` was requested, until no request
+    /// is in flight (the drain timeout, 30 s, then forces the exit
+    /// even with requests still in flight). Each connection gets its
+    /// own thread; a thread blocked reading from an idle client does
+    /// not hold the drain up — exiting the process drops it.
     pub fn serve(&self, listener: TcpListener) -> std::io::Result<()> {
-        for stream in listener.incoming() {
-            match stream {
-                Ok(stream) => {
+        self.serve_with_drain_timeout(listener, Duration::from_secs(30))
+    }
+
+    /// Like [`Server::serve`], with an explicit drain timeout: after
+    /// draining starts, the server exits once in flight hits 0, or
+    /// once `drain_timeout` has elapsed, whichever comes first.
+    pub fn serve_with_drain_timeout(
+        &self,
+        listener: TcpListener,
+        drain_timeout: Duration,
+    ) -> std::io::Result<()> {
+        listener.set_nonblocking(true)?;
+        let mut drain_started: Option<Instant> = None;
+        // Quiescence is checked twice on consecutive polls (~50 ms
+        // apart): a connection thread that just read a request line
+        // increments `in_flight` microseconds later, so a single 0
+        // reading could race with a request that is about to be
+        // handled.
+        let mut quiet_observations = 0;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
                     let server = self.clone();
                     std::thread::spawn(move || server.serve_conn(stream));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if self.is_draining() {
+                        if drain_started.is_none() {
+                            drain_started = Some(Instant::now());
+                            eprintln!("rq-server: draining, waiting for in-flight requests");
+                        }
+                        if self.in_flight() == 0 {
+                            quiet_observations += 1;
+                            if quiet_observations >= 2 {
+                                eprintln!("rq-server: drained, exiting");
+                                return Ok(());
+                            }
+                        } else {
+                            quiet_observations = 0;
+                        }
+                        if drain_started
+                            .map(|t| t.elapsed() > drain_timeout)
+                            .unwrap_or(false)
+                        {
+                            eprintln!(
+                                "rq-server: drain timeout ({} request(s) still in flight), exiting anyway",
+                                self.in_flight()
+                            );
+                            return Ok(());
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => eprintln!("rq-server: accept error: {e}"),
             }
         }
-        Ok(())
     }
 
-    /// Bind `addr` and serve forever.
+    /// Bind `addr` and serve (30 s drain timeout).
     pub fn serve_addr(&self, addr: &str) -> std::io::Result<()> {
+        self.serve_addr_with_drain_timeout(addr, Duration::from_secs(30))
+    }
+
+    /// Bind `addr` and serve with an explicit drain timeout.
+    pub fn serve_addr_with_drain_timeout(
+        &self,
+        addr: &str,
+        drain_timeout: Duration,
+    ) -> std::io::Result<()> {
         let listener = TcpListener::bind(addr)?;
         eprintln!("rq-server: listening on {}", listener.local_addr()?);
-        self.serve(listener)
+        self.serve_with_drain_timeout(listener, drain_timeout)
     }
 
     /// One client connection: read request lines, write response lines.
