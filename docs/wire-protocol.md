@@ -19,8 +19,11 @@ durable mode a queue is a directory.
 | `op` | Fields | Meaning |
 | --- | --- | --- |
 | `ping` | — | Liveness check. |
-| `enqueue` | `queue`, `task`, `delay_secs` (default 0) | Enqueue `task` in `queue`. The server overwrites the task's `queue` field with the request's queue, and stamps `created_at` with the current time when the client left it at 0. Duplicate ids are rejected. A non-zero `delay_secs` sets `not_before = now + delay_secs`, so the task is unclaimable until then (see [scheduled-jobs.md](scheduled-jobs.md)). |
+| `enqueue` | `queue`, `task`, `delay_secs` (default 0), `ttl_secs` (default 0) | Enqueue `task` in `queue`. The server overwrites the task's `queue` field with the request's queue, and stamps `created_at` with the current time when the client left it at 0. Duplicate ids are rejected. A non-zero `delay_secs` sets `not_before = now + delay_secs`, so the task is unclaimable until then (see [scheduled-jobs.md](scheduled-jobs.md)). A non-zero `ttl_secs` sets `expires_at = now + ttl_secs`, after which the task is dropped by the expiry sweep (see [task-ttl.md](task-ttl.md)). |
+| `enqueue_many` | `queue`, `tasks`, `delay_secs` (default 0), `ttl_secs` (default 0) | Enqueue several tasks atomically (all or none — a duplicate id anywhere rejects the whole batch). `delay_secs` / `ttl_secs` apply to every task. Answers `enqueued_many` with the ids in batch order. See [task-ttl.md](task-ttl.md). |
 | `claim` | `queue`, `visibility_timeout_secs` (default 30) | Claim the highest-priority ready task; `task: null` when nothing is claimable. The claim expires after the visibility timeout, returning the task to the queue. |
+| `claim_many` | `queue`, `visibility_timeout_secs` (default 30), `count` | Claim up to `count` ready tasks, highest priority first. Answers `claimed_many`; the list is shorter than `count` when fewer tasks are ready. See [task-ttl.md](task-ttl.md). |
+| `expire` | `queue` | Drop every task in the queue whose TTL has passed; answers `expired` with the ids removed. The server also sweeps once a second on its own. See [task-ttl.md](task-ttl.md). |
 | `ack` | `queue`, `id` | Acknowledge a claimed task: it is done and removed. |
 | `fail` | `queue`, `id`, `backoff_secs` (default 5) | Fail a claimed task: retry with backoff, or dead-letter it once `max_attempts` is reached. |
 | `status` | `queue` | Queue depth and dead-letter counts, including `delayed` (queued tasks whose `not_before` is still in the future). Read-only: it does **not** create the queue, and an unknown queue reports all zeros. |
