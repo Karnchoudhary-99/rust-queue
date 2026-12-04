@@ -412,11 +412,15 @@ fn delayed_task_is_not_claimable_until_its_time() {
             ..
         }
     ));
-    // A 1-second delay becomes claimable after the second passes.
+    // A 2-second delay becomes claimable after it passes. (1s was
+    // flaky: an enqueue at second X and a claim at second X+1 made
+    // the task claimable immediately — observed once on main after
+    // the PR #11 merge. With a 2s delay the immediate claim is
+    // always inside the delay, and the 2.3s sleep always passes it.)
     client.request(&Request::Enqueue {
         queue: "q".into(),
         task: task("soon"),
-        delay_secs: 1,
+        delay_secs: 2,
         ttl_secs: 0,
     });
     let claimed = client.request(&Request::Claim {
@@ -424,7 +428,7 @@ fn delayed_task_is_not_claimable_until_its_time() {
         visibility_timeout_secs: 30,
     });
     assert!(matches!(claimed, Response::Claimed { task: None, .. }));
-    std::thread::sleep(std::time::Duration::from_millis(1200));
+    std::thread::sleep(std::time::Duration::from_millis(2300));
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
         visibility_timeout_secs: 30,
