@@ -91,10 +91,7 @@ fn run() -> Result<(), String> {
     // after a dropped response), then once more after the original is
     // acked, showing when the key frees up again.
     if command.as_deref() == Some("idem") {
-        let key = command_arg
-            .as_deref()
-            .unwrap_or("order-42")
-            .to_string();
+        let key = command_arg.as_deref().unwrap_or("order-42").to_string();
         return idem_demo(now, &key);
     }
 

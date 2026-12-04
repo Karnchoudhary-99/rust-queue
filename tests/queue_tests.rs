@@ -495,11 +495,13 @@ fn expired_dependency_unblocks_dependent() {
 fn idempotent_enqueue_returns_existing_id() {
     let mut q = Queue::new("q");
     let first = task("t1").with_idempotency_key("order-42");
-    assert_eq!(q.enqueue_idempotent(first).unwrap(), EnqueueOutcome::Enqueued);
+    assert_eq!(
+        q.enqueue_idempotent(first).unwrap(),
+        EnqueueOutcome::Enqueued
+    );
     // Same key, different id and payload: no second task is stored,
     // the producer gets the original id back.
-    let retry = Task::new("t2", "q", serde_json::json!({"n": 2}))
-        .with_idempotency_key("order-42");
+    let retry = Task::new("t2", "q", serde_json::json!({"n": 2})).with_idempotency_key("order-42");
     assert_eq!(
         q.enqueue_idempotent(retry).unwrap(),
         EnqueueOutcome::Duplicate("t1".to_string())
@@ -528,8 +530,12 @@ fn idempotency_key_released_after_ack() {
 #[test]
 fn dead_lettered_task_still_holds_key_until_discarded() {
     let mut q = Queue::new("q");
-    q.enqueue_idempotent(task("t1").with_max_attempts(1).with_idempotency_key("order-42"))
-        .unwrap();
+    q.enqueue_idempotent(
+        task("t1")
+            .with_max_attempts(1)
+            .with_idempotency_key("order-42"),
+    )
+    .unwrap();
     let claimed = q.claim(100, 30).unwrap();
     assert_eq!(q.fail(&claimed.task.id, 100, 0).unwrap(), TaskState::Dead);
     // Dead-lettered is not gone: a retry must not resurrect a second

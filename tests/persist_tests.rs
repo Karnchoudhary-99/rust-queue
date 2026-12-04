@@ -503,10 +503,7 @@ fn duplicate_idempotent_enqueue_writes_no_journal_record() {
     let dir = tmpdir("idem-no-journal-write");
     let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
     let t1 = demo_task("t1").with_idempotency_key("order-42");
-    assert_eq!(
-        pq.enqueue_idempotent(t1).unwrap(),
-        EnqueueOutcome::Enqueued
-    );
+    assert_eq!(pq.enqueue_idempotent(t1).unwrap(), EnqueueOutcome::Enqueued);
     let t2 =
         Task::new("t2", "demo", serde_json::json!({"job": "t2"})).with_idempotency_key("order-42");
     assert_eq!(
