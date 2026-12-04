@@ -235,7 +235,9 @@ impl Client {
 
     /// Register a recurring job: every `interval_secs` seconds the
     /// server enqueues a fresh task with `payload` into `queue`.
-    /// Returns the schedule id (e.g. `sched-1`).
+    /// Fired tasks use the default fixed 5-second retry policy; use
+    /// [`Client::schedule_with_policy`] to choose one. Returns the
+    /// schedule id (e.g. `sched-1`).
     pub fn schedule(
         &mut self,
         queue: &str,
@@ -244,11 +246,26 @@ impl Client {
         max_attempts: u32,
         interval_secs: u64,
     ) -> Result<String, ClientError> {
+        self.schedule_with_policy(queue, payload, priority, max_attempts, None, interval_secs)
+    }
+
+    /// Register a recurring job whose fired tasks carry
+    /// `retry_policy` (`None` = default fixed 5-second backoff).
+    pub fn schedule_with_policy(
+        &mut self,
+        queue: &str,
+        payload: serde_json::Value,
+        priority: crate::task::Priority,
+        max_attempts: u32,
+        retry_policy: Option<crate::retry::RetryPolicy>,
+        interval_secs: u64,
+    ) -> Result<String, ClientError> {
         let req = Request::Schedule {
             queue: queue.to_string(),
             payload,
             priority,
             max_attempts,
+            retry_policy,
             interval_secs,
         };
         match Self::ok_or_server(self.request(&req)?)? {
@@ -359,9 +376,12 @@ impl Client {
     }
 
     /// Fail a claimed task: it retries with `backoff_secs` delay, or
-    /// is dead-lettered once `max_attempts` is reached. Returns the
-    /// task's state after the failure ([`TaskState::Queued`] for a
-    /// retry, [`TaskState::Dead`] for a dead-letter).
+    /// is dead-lettered once `max_attempts` is reached. An explicit
+    /// backoff overrides the task's retry policy for this one
+    /// failure; use [`Client::fail_with_policy`] to let the policy
+    /// decide. Returns the task's state after the failure
+    /// ([`TaskState::Queued`] for a retry, [`TaskState::Dead`] for a
+    /// dead-letter).
     pub fn fail(
         &mut self,
         queue: &str,
@@ -371,7 +391,27 @@ impl Client {
         let req = Request::Fail {
             queue: queue.to_string(),
             id: id.to_string(),
-            backoff_secs,
+            backoff_secs: Some(backoff_secs),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Failed { state, .. } => Ok(state),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "failed",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Fail a claimed task using the task's own retry policy for the
+    /// delay (the delay grows with `attempts` for linear and
+    /// exponential policies). Returns the task's state after the
+    /// failure ([`TaskState::Queued`] for a retry,
+    /// [`TaskState::Dead`] for a dead-letter).
+    pub fn fail_with_policy(&mut self, queue: &str, id: &str) -> Result<TaskState, ClientError> {
+        let req = Request::Fail {
+            queue: queue.to_string(),
+            id: id.to_string(),
+            backoff_secs: None,
         };
         match Self::ok_or_server(self.request(&req)?)? {
             Response::Failed { state, .. } => Ok(state),
