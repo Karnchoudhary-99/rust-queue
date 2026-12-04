@@ -164,7 +164,7 @@ fn fail_with_policy_jittered_delay_stays_in_bounds() {
         TaskState::Queued
     );
     let not_before = q.get("a").unwrap().not_before;
-    assert!(not_before >= 150 && not_before < 200, "got {not_before}");
+    assert!((150..200).contains(&not_before), "got {not_before}");
 }
 
 #[test]
