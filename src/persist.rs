@@ -11,7 +11,7 @@
 //!   (temp file + rename) by [`PersistentQueue::checkpoint`], after which
 //!   the journal is truncated.
 
-use crate::queue::{ClaimedTask, Queue, QueueError};
+use crate::queue::{ClaimedTask, EnqueueOutcome, Queue, QueueError};
 use crate::task::{Task, TaskState};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -218,6 +218,25 @@ impl PersistentQueue {
         self.journal
             .append(&Record::Enqueued { task: task.clone() })?;
         Ok(self.queue.enqueue(task)?)
+    }
+
+    /// Idempotent enqueue (see
+    /// [`Queue::enqueue_idempotent`](crate::queue::Queue::enqueue_idempotent)).
+    /// A duplicate writes nothing to the journal: the original
+    /// `Enqueued` record is already durable, and replaying it
+    /// reproduces the same key lookup, so a restart can never turn a
+    /// duplicate into a second task.
+    pub fn enqueue_idempotent(&mut self, task: Task) -> Result<EnqueueOutcome, PersistError> {
+        if let Some(key) = task.idempotency_key.clone() {
+            if let Some(existing) = self.queue.find_by_idempotency_key(&key) {
+                return Ok(EnqueueOutcome::Duplicate(existing.id.clone()));
+            }
+        }
+        self.queue.validate_tasks(std::slice::from_ref(&task))?;
+        self.journal
+            .append(&Record::Enqueued { task: task.clone() })?;
+        self.queue.enqueue(task)?;
+        Ok(EnqueueOutcome::Enqueued)
     }
 
     /// Claim the highest-priority ready task, journaling the claim first.
