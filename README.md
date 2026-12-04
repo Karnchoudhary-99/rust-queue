@@ -25,6 +25,12 @@ The roadmap is complete; the pace rule holds the public flip until
   purge-dead / purge-queue over the wire, on the typed client, and on
   the `rq` CLI — journaled in durable mode, with a fresh retry budget
   on requeue. See [docs/dead-letter.md](docs/dead-letter.md).
+- [x] Task TTL + batch operations (2026-12-04): `expires_at` on tasks,
+  `ttl_secs` on enqueue, a 1-second automatic expiry sweep (plus an
+  on-demand `expire` op), atomic `enqueue_many` and priority-ordered
+  `claim_many` over the wire, on the typed client, and `expire` on
+  the `rq` CLI — journaled in durable mode via an `Expired` record.
+  See [docs/task-ttl.md](docs/task-ttl.md).
 
 ## Quick start
 
@@ -124,6 +130,26 @@ The same ops exist on the wire (`list_dead`, `requeue_dead`,
 restarts. See [docs/dead-letter.md](docs/dead-letter.md) for the
 semantics and honest limitations (purges are irreversible, no failure
 reason is stored).
+
+## Task TTL + batch operations
+
+Tasks can expire: enqueue with a TTL and the task is dropped once the
+deadline passes — never claimable after that, swept automatically
+once a second, or on demand with `rq expire`. Batches cut round-trips:
+`enqueue_many` lands a whole batch atomically, `claim_many` takes up
+to N tasks in priority order.
+
+```sh
+rq --data-dir ./data expire  # drop tasks whose TTL has passed
+```
+
+The same ops exist on the wire (`enqueue_many`, `claim_many`,
+`expire`, `ttl_secs` on `enqueue`) and on the typed `Client`
+(`enqueue_ttl`, `enqueue_many`, `claim_many`, `expire`). Sweeps are
+journaled in durable mode via an `Expired` record. See
+[docs/task-ttl.md](docs/task-ttl.md) for the semantics and honest
+limitations (sweeps run only for loaded queues; batch atomicity is
+about validation, not crash-atomicity across journal records).
 
 ## Benchmarks
 

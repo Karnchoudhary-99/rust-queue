@@ -44,7 +44,10 @@ fn op_name(req: &Request) -> &'static str {
     match req {
         Request::Ping => "ping",
         Request::Enqueue { .. } => "enqueue",
+        Request::EnqueueMany { .. } => "enqueue_many",
         Request::Claim { .. } => "claim",
+        Request::ClaimMany { .. } => "claim_many",
+        Request::Expire { .. } => "expire",
         Request::Ack { .. } => "ack",
         Request::Fail { .. } => "fail",
         Request::Status { .. } => "status",
@@ -214,7 +217,17 @@ impl Server {
         }
         match (op, resp) {
             ("enqueue", Response::Enqueued { .. }) => self.metrics.inc_enqueued(),
+            ("enqueue_many", Response::EnqueuedMany { ids, .. }) => {
+                for _ in ids {
+                    self.metrics.inc_enqueued();
+                }
+            }
             ("claim", Response::Claimed { task: Some(_), .. }) => self.metrics.inc_claimed(),
+            ("claim_many", Response::ClaimedMany { tasks, .. }) => {
+                for _ in tasks {
+                    self.metrics.inc_claimed();
+                }
+            }
             ("ack", Response::Acked { .. }) => self.metrics.inc_acked(),
             ("fail", Response::Failed { state, .. }) => {
                 self.metrics.inc_failed();
@@ -241,6 +254,7 @@ impl Server {
                 queue,
                 mut task,
                 delay_secs,
+                ttl_secs,
             } => {
                 match self.store(&mut stores, &queue) {
                     Ok(store) => {
@@ -255,6 +269,9 @@ impl Server {
                         if delay_secs > 0 {
                             task.not_before = now + delay_secs;
                         }
+                        if ttl_secs > 0 {
+                            task.expires_at = now + ttl_secs;
+                        }
                         let id = task.id.clone();
                         match store.enqueue(task) {
                             Ok(()) => Response::Enqueued { queue, id },
@@ -268,12 +285,69 @@ impl Server {
                     },
                 }
             }
+            Request::EnqueueMany {
+                queue,
+                mut tasks,
+                delay_secs,
+                ttl_secs,
+            } => match self.store(&mut stores, &queue) {
+                Ok(store) => {
+                    for task in &mut tasks {
+                        task.queue = queue.clone();
+                        if task.created_at == 0 {
+                            task.created_at = now;
+                        }
+                        if delay_secs > 0 {
+                            task.not_before = now + delay_secs;
+                        }
+                        if ttl_secs > 0 {
+                            task.expires_at = now + ttl_secs;
+                        }
+                    }
+                    let ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+                    match store.enqueue_many(tasks) {
+                        Ok(()) => Response::EnqueuedMany { queue, ids },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            },
             Request::Claim {
                 queue,
                 visibility_timeout_secs,
             } => match self.store(&mut stores, &queue) {
                 Ok(store) => match store.claim(now, visibility_timeout_secs) {
                     Ok(task) => Response::Claimed { queue, task },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                },
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            },
+            Request::ClaimMany {
+                queue,
+                visibility_timeout_secs,
+                count,
+            } => match self.store(&mut stores, &queue) {
+                Ok(store) => match store.claim_many(now, visibility_timeout_secs, count) {
+                    Ok(tasks) => Response::ClaimedMany { queue, tasks },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                },
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            },
+            Request::Expire { queue } => match self.store(&mut stores, &queue) {
+                Ok(store) => match store.expire(now) {
+                    Ok(ids) => Response::Expired { queue, ids },
                     Err(e) => Response::Error {
                         message: e.to_string(),
                     },
@@ -502,6 +576,23 @@ impl Server {
         self.save_schedules();
     }
 
+    /// Drop expired tasks from every loaded queue. Called by the
+    /// scheduler ticker once a second, so a TTL is enforced even when
+    /// nobody sends an `expire` request. Queues not loaded yet hold
+    /// no in-memory state, so there is nothing to sweep there; their
+    /// expired tasks are dropped the first time they are loaded and
+    /// swept (or claimed — `is_ready` refuses expired tasks anyway).
+    /// Sweep errors are logged, not fatal: the next tick retries.
+    pub fn sweep_expired(&self) {
+        let now = now_secs();
+        let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        for store in stores.values_mut() {
+            if let Err(e) = store.expire(now) {
+                eprintln!("rq-server: expiry sweep failed for {}: {e}", store.name());
+            }
+        }
+    }
+
     /// Spawn the scheduler ticker: a background thread that fires due
     /// schedules once a second for the lifetime of the process. Call
     /// once per server (the thread is detached; stopping the process
@@ -511,6 +602,7 @@ impl Server {
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             server.fire_due_schedules();
+            server.sweep_expired();
         });
     }
 

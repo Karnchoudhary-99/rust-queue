@@ -24,11 +24,25 @@ pub trait QueueStore: Send {
 
     fn enqueue(&mut self, task: Task) -> Result<(), StoreError>;
 
+    /// Enqueue several tasks atomically (all or none).
+    fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), StoreError>;
+
     fn claim(
         &mut self,
         now: u64,
         visibility_timeout_secs: u64,
     ) -> Result<Option<ClaimedTask>, StoreError>;
+
+    /// Claim up to `count` ready tasks, highest priority first.
+    fn claim_many(
+        &mut self,
+        now: u64,
+        visibility_timeout_secs: u64,
+        count: usize,
+    ) -> Result<Vec<ClaimedTask>, StoreError>;
+
+    /// Drop every task whose TTL has passed. Returns the ids removed.
+    fn expire(&mut self, now: u64) -> Result<Vec<String>, StoreError>;
 
     fn ack(&mut self, id: &str) -> Result<Task, StoreError>;
 
@@ -80,12 +94,29 @@ impl QueueStore for Queue {
         Ok(Queue::enqueue(self, task)?)
     }
 
+    fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), StoreError> {
+        Ok(Queue::enqueue_many(self, tasks)?)
+    }
+
     fn claim(
         &mut self,
         now: u64,
         visibility_timeout_secs: u64,
     ) -> Result<Option<ClaimedTask>, StoreError> {
         Ok(Queue::claim(self, now, visibility_timeout_secs))
+    }
+
+    fn claim_many(
+        &mut self,
+        now: u64,
+        visibility_timeout_secs: u64,
+        count: usize,
+    ) -> Result<Vec<ClaimedTask>, StoreError> {
+        Ok(Queue::claim_many(self, now, visibility_timeout_secs, count))
+    }
+
+    fn expire(&mut self, now: u64) -> Result<Vec<String>, StoreError> {
+        Ok(Queue::expire(self, now))
     }
 
     fn ack(&mut self, id: &str) -> Result<Task, StoreError> {
@@ -130,12 +161,34 @@ impl QueueStore for PersistentQueue {
         Ok(PersistentQueue::enqueue(self, task)?)
     }
 
+    fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), StoreError> {
+        Ok(PersistentQueue::enqueue_many(self, tasks)?)
+    }
+
     fn claim(
         &mut self,
         now: u64,
         visibility_timeout_secs: u64,
     ) -> Result<Option<ClaimedTask>, StoreError> {
         Ok(PersistentQueue::claim(self, now, visibility_timeout_secs)?)
+    }
+
+    fn claim_many(
+        &mut self,
+        now: u64,
+        visibility_timeout_secs: u64,
+        count: usize,
+    ) -> Result<Vec<ClaimedTask>, StoreError> {
+        Ok(PersistentQueue::claim_many(
+            self,
+            now,
+            visibility_timeout_secs,
+            count,
+        )?)
+    }
+
+    fn expire(&mut self, now: u64) -> Result<Vec<String>, StoreError> {
+        Ok(PersistentQueue::expire(self, now)?)
     }
 
     fn ack(&mut self, id: &str) -> Result<Task, StoreError> {

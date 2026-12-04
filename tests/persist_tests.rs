@@ -337,3 +337,48 @@ fn checkpoint_after_dead_letter_admin_loads_snapshot_only() {
     assert_eq!(pq.queue().dead_len(), 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn expired_record_replays_and_survives_reopen() {
+    let dir = tmpdir("pq-expire");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("stale").with_expires_at(100)).unwrap();
+        pq.enqueue(demo_task("fresh").with_expires_at(500)).unwrap();
+        pq.enqueue(demo_task("immortal")).unwrap();
+        // Batch enqueue is journaled per task, and the sweep writes
+        // one Expired record for the whole batch of removals.
+        pq.enqueue_many(vec![demo_task("b1"), demo_task("b2")])
+            .unwrap();
+        let dropped = pq.expire(100).unwrap();
+        assert_eq!(dropped, vec!["stale"]);
+        assert_eq!(pq.queue().len(), 4);
+        // An empty sweep writes nothing: the journal only grows on
+        // real removals.
+        let before = fs::metadata(dir.join("journal.log")).unwrap().len();
+        assert!(pq.expire(100).unwrap().is_empty());
+        assert_eq!(fs::metadata(dir.join("journal.log")).unwrap().len(), before);
+    }
+    // Reopen: the journal replays Enqueued x5 + Expired, so "stale"
+    // stays gone and the rest survives.
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().len(), 4);
+    assert!(pq.queue().get("stale").is_none());
+    assert!(pq.queue().get("fresh").is_some());
+    assert!(pq.queue().get("b1").is_some());
+    // A stale id in an Expired record never breaks replay: hand-roll
+    // a journal with an Expired id that was already acked.
+    let path = dir.join("journal.log");
+    let mut journal = Journal::open(&path).unwrap();
+    journal
+        .append(&Record::Expired {
+            ids: vec!["gone-already".into()],
+        })
+        .unwrap();
+    drop(journal);
+    drop(pq);
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().len(), 4);
+    assert_eq!(pq.skipped_journal_lines(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}

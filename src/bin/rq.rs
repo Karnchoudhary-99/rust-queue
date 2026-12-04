@@ -12,6 +12,7 @@
 //! rq --data-dir ./data discard <id>  # drop one dead task permanently
 //! rq --data-dir ./data purge-dead    # drop all dead-lettered tasks
 //! rq --data-dir ./data purge         # drop every task in the queue
+//! rq --data-dir ./data expire       # drop tasks whose TTL has passed
 //! ```
 use rust_queue::{PersistentQueue, Priority, Queue, QueueStore, Task};
 use std::env;
@@ -75,7 +76,7 @@ fn run() -> Result<(), String> {
                     claim_in_memory(&mut q, now);
                     Ok(())
                 }
-                Some(cmd) => run_admin(&mut q, cmd, command_arg.as_deref()),
+                Some(cmd) => run_admin(&mut q, cmd, command_arg.as_deref(), now),
             }
         }
         Some(dir) => {
@@ -124,7 +125,7 @@ fn run() -> Result<(), String> {
                     println!("checkpoint written; journal truncated");
                     Ok(())
                 }
-                Some(cmd) => run_admin(&mut pq, cmd, command_arg.as_deref()),
+                Some(cmd) => run_admin(&mut pq, cmd, command_arg.as_deref(), now),
                 None => Ok(()),
             }
         }
@@ -135,7 +136,12 @@ fn run() -> Result<(), String> {
 /// modes: both backends implement [`QueueStore`], so one match covers
 /// both. Unknown commands are an error; unknown task ids are an error
 /// from the store.
-fn run_admin(store: &mut dyn QueueStore, command: &str, arg: Option<&str>) -> Result<(), String> {
+fn run_admin(
+    store: &mut dyn QueueStore,
+    command: &str,
+    arg: Option<&str>,
+    now: u64,
+) -> Result<(), String> {
     match command {
         "dead" => {
             let dead = store.dead_tasks();
@@ -174,6 +180,15 @@ fn run_admin(store: &mut dyn QueueStore, command: &str, arg: Option<&str>) -> Re
         "purge" => {
             let (live, dead) = store.purge().map_err(|e| e.to_string())?;
             println!("purged {live} live and {dead} dead task(s)");
+            Ok(())
+        }
+        "expire" => {
+            let ids = store.expire(now).map_err(|e| e.to_string())?;
+            if ids.is_empty() {
+                println!("no expired tasks");
+            } else {
+                println!("expired {} task(s): {}", ids.len(), ids.join(", "));
+            }
             Ok(())
         }
         other => Err(format!("unknown command: {other}")),

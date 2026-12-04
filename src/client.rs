@@ -162,11 +162,70 @@ impl Client {
             queue: queue.to_string(),
             task,
             delay_secs,
+            ttl_secs: 0,
         };
         match Self::ok_or_server(self.request(&req)?)? {
             Response::Enqueued { id, .. } => Ok(id),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "enqueued",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Enqueue `task` in `queue` with a time-to-live: the task
+    /// expires `ttl_secs` seconds from now and is dropped by the
+    /// server's expiry sweep. Returns the task id the server stored.
+    pub fn enqueue_ttl(
+        &mut self,
+        queue: &str,
+        task: Task,
+        ttl_secs: u64,
+    ) -> Result<String, ClientError> {
+        let req = Request::Enqueue {
+            queue: queue.to_string(),
+            task,
+            delay_secs: 0,
+            ttl_secs,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Enqueued { id, .. } => Ok(id),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "enqueued",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Enqueue several tasks at once, atomically (all or none).
+    /// Returns the ids the server stored, in batch order.
+    pub fn enqueue_many(
+        &mut self,
+        queue: &str,
+        tasks: Vec<Task>,
+    ) -> Result<Vec<String>, ClientError> {
+        self.enqueue_many_delayed(queue, tasks, 0, 0)
+    }
+
+    /// Enqueue several tasks at once, with a shared delay and TTL
+    /// applied to every task in the batch.
+    pub fn enqueue_many_delayed(
+        &mut self,
+        queue: &str,
+        tasks: Vec<Task>,
+        delay_secs: u64,
+        ttl_secs: u64,
+    ) -> Result<Vec<String>, ClientError> {
+        let req = Request::EnqueueMany {
+            queue: queue.to_string(),
+            tasks,
+            delay_secs,
+            ttl_secs,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::EnqueuedMany { ids, .. } => Ok(ids),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "enqueued_many",
                 got: Box::new(other),
             }),
         }
@@ -238,6 +297,45 @@ impl Client {
             Response::Claimed { task, .. } => Ok(task),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "claimed",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Claim up to `count` ready tasks, highest priority first.
+    /// The list is shorter than `count` when fewer tasks are ready.
+    pub fn claim_many(
+        &mut self,
+        queue: &str,
+        visibility_timeout_secs: u64,
+        count: usize,
+    ) -> Result<Vec<ClaimedTask>, ClientError> {
+        let req = Request::ClaimMany {
+            queue: queue.to_string(),
+            visibility_timeout_secs,
+            count,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::ClaimedMany { tasks, .. } => Ok(tasks),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "claimed_many",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Drop every task in `queue` whose TTL has passed, on demand.
+    /// Returns the ids removed. (The server also sweeps once a
+    /// second on its own, so this is mainly for tests and for
+    /// forcing a sweep.)
+    pub fn expire(&mut self, queue: &str) -> Result<Vec<String>, ClientError> {
+        let req = Request::Expire {
+            queue: queue.to_string(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Expired { ids, .. } => Ok(ids),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "expired",
                 got: Box::new(other),
             }),
         }

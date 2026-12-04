@@ -75,12 +75,14 @@ fn enqueue_claim_ack_round_trip() {
         queue: "emails".into(),
         task: task("low").with_priority(Priority::Low),
         delay_secs: 0,
+        ttl_secs: 0,
     });
     assert!(matches!(enq, Response::Enqueued { id, .. } if id == "low"));
     client.request(&Request::Enqueue {
         queue: "emails".into(),
         task: task("high").with_priority(Priority::High),
         delay_secs: 0,
+        ttl_secs: 0,
     });
 
     // High priority is claimed first even though it was enqueued second.
@@ -144,11 +146,13 @@ fn duplicate_enqueue_is_error() {
         queue: "q".into(),
         task: task("t1"),
         delay_secs: 0,
+        ttl_secs: 0,
     });
     let resp = client.request(&Request::Enqueue {
         queue: "q".into(),
         task: task("t1"),
         delay_secs: 0,
+        ttl_secs: 0,
     });
     assert!(matches!(resp, Response::Error { .. }));
 }
@@ -161,6 +165,7 @@ fn fail_retries_then_dead_letters() {
         queue: "q".into(),
         task: task("t1").with_max_attempts(1),
         delay_secs: 0,
+        ttl_secs: 0,
     });
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
@@ -209,11 +214,13 @@ fn queues_are_isolated() {
         queue: "a".into(),
         task: task("t1"),
         delay_secs: 0,
+        ttl_secs: 0,
     });
     client.request(&Request::Enqueue {
         queue: "b".into(),
         task: task("t2"),
         delay_secs: 0,
+        ttl_secs: 0,
     });
     let claimed = client.request(&Request::Claim {
         queue: "a".into(),
@@ -235,6 +242,7 @@ fn invalid_queue_name_is_rejected() {
         queue: "../escape".into(),
         task: task("t1"),
         delay_secs: 0,
+        ttl_secs: 0,
     });
     assert!(matches!(resp, Response::Error { .. }));
 }
@@ -268,6 +276,7 @@ fn concurrent_clients_enqueue_safely() {
                 queue: "shared".into(),
                 task: task(&format!("t{i}")),
                 delay_secs: 0,
+                ttl_secs: 0,
             });
         }));
     }
@@ -348,6 +357,7 @@ fn durable_server_survives_kill_and_restart() {
             queue: "jobs".into(),
             task: task("survivor"),
             delay_secs: 0,
+            ttl_secs: 0,
         });
         let status = client.request(&Request::Status {
             queue: "jobs".into(),
@@ -386,6 +396,7 @@ fn delayed_task_is_not_claimable_until_its_time() {
         queue: "q".into(),
         task: task("later"),
         delay_secs: 3600,
+        ttl_secs: 0,
     });
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
@@ -406,6 +417,7 @@ fn delayed_task_is_not_claimable_until_its_time() {
         queue: "q".into(),
         task: task("soon"),
         delay_secs: 1,
+        ttl_secs: 0,
     });
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
@@ -555,6 +567,7 @@ fn server_metrics_count_handled_requests() {
             queue: "q".into(),
             task: task(id).with_max_attempts(max_attempts),
             delay_secs: 0,
+            ttl_secs: 0,
         })
     };
     assert!(matches!(enqueue("t1", 1), Response::Enqueued { .. }));
@@ -691,6 +704,7 @@ fn admin_endpoints_live_on_real_server_process() {
             queue: "jobs".into(),
             task: task("j1"),
             delay_secs: 0,
+            ttl_secs: 0,
         });
     }
     let health = http_get(&admin_addr, "/healthz");
@@ -721,6 +735,7 @@ fn dead_letter(client: &mut Client, id: &str) {
         queue: "jobs".into(),
         task: task(id).with_max_attempts(1).with_priority(Priority::High),
         delay_secs: 0,
+        ttl_secs: 0,
     });
     let claimed = client.request(&Request::Claim {
         queue: "jobs".into(),
@@ -832,11 +847,13 @@ fn dead_letter_admin_over_tcp() {
         queue: "jobs".into(),
         task: task("live-1"),
         delay_secs: 0,
+        ttl_secs: 0,
     });
     client.request(&Request::Enqueue {
         queue: "jobs".into(),
         task: task("live-2"),
         delay_secs: 0,
+        ttl_secs: 0,
     });
     dead_letter(&mut client, "doomed-2");
     let whole = client.request(&Request::PurgeQueue {
@@ -862,4 +879,149 @@ fn dead_letter_admin_over_tcp() {
             ..
         }
     ));
+}
+
+#[test]
+fn enqueue_many_and_claim_many_round_trip() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let resp = client.request(&Request::EnqueueMany {
+        queue: "jobs".into(),
+        tasks: vec![
+            task("low").with_priority(Priority::Low),
+            task("high").with_priority(Priority::High),
+            task("mid").with_priority(Priority::Normal),
+        ],
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    assert!(
+        matches!(resp, Response::EnqueuedMany { ids, .. } if ids == vec!["low", "high", "mid"])
+    );
+    let resp = client.request(&Request::ClaimMany {
+        queue: "jobs".into(),
+        visibility_timeout_secs: 30,
+        count: 2,
+    });
+    match resp {
+        Response::ClaimedMany { tasks, .. } => {
+            assert_eq!(tasks.len(), 2);
+            assert_eq!(tasks[0].task.id, "high");
+            assert_eq!(tasks[1].task.id, "mid");
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    let resp = client.request(&Request::Status {
+        queue: "jobs".into(),
+    });
+    assert!(matches!(resp, Response::Status { queued: 1, .. }));
+}
+
+#[test]
+fn enqueue_many_rejects_duplicate_batch_atomically() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "jobs".into(),
+        task: task("a"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    let resp = client.request(&Request::EnqueueMany {
+        queue: "jobs".into(),
+        tasks: vec![task("b"), task("a"), task("c")],
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    assert!(matches!(resp, Response::Error { .. }));
+    let resp = client.request(&Request::Status {
+        queue: "jobs".into(),
+    });
+    assert!(matches!(resp, Response::Status { queued: 1, .. }));
+}
+
+#[test]
+fn expired_task_is_never_claimable_and_expire_drops_it() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    // expires_at=1 is long past: the task is born expired.
+    client.request(&Request::Enqueue {
+        queue: "jobs".into(),
+        task: task("stale").with_expires_at(1),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    client.request(&Request::Enqueue {
+        queue: "jobs".into(),
+        task: task("fresh"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    let resp = client.request(&Request::Claim {
+        queue: "jobs".into(),
+        visibility_timeout_secs: 30,
+    });
+    match resp {
+        Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "fresh"),
+        other => panic!("unexpected response: {other:?}"),
+    }
+    let resp = client.request(&Request::Expire {
+        queue: "jobs".into(),
+    });
+    assert!(matches!(resp, Response::Expired { ids, .. } if ids == vec!["stale"]));
+    let resp = client.request(&Request::Status {
+        queue: "jobs".into(),
+    });
+    assert!(matches!(resp, Response::Status { queued: 0, .. }));
+}
+
+#[test]
+fn ttl_secs_on_enqueue_expires_task_in_real_time() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "jobs".into(),
+        task: task("short-lived"),
+        delay_secs: 0,
+        ttl_secs: 1,
+    });
+    // Claimable right away: the TTL has not passed yet.
+    let resp = client.request(&Request::Claim {
+        queue: "jobs".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(resp, Response::Claimed { task: Some(_), .. }));
+    // A fresh task with a 1s TTL is gone after the TTL passes.
+    client.request(&Request::Enqueue {
+        queue: "jobs".into(),
+        task: task("short-lived-2"),
+        delay_secs: 0,
+        ttl_secs: 1,
+    });
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let resp = client.request(&Request::Claim {
+        queue: "jobs".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(resp, Response::Claimed { task: None, .. }));
+}
+
+#[test]
+fn scheduler_ticker_sweeps_expired_tasks_automatically() {
+    let server = Server::in_memory();
+    server.start_scheduler();
+    let addr = start_server(server);
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "jobs".into(),
+        task: task("stale").with_expires_at(1),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    // The 1s ticker sweeps without any expire request.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let resp = client.request(&Request::Status {
+        queue: "jobs".into(),
+    });
+    assert!(matches!(resp, Response::Status { queued: 0, .. }));
 }

@@ -74,6 +74,65 @@ impl Queue {
         Ok(())
     }
 
+    /// Enqueue several tasks at once, atomically: either every task
+    /// lands or none does. Rejects the whole batch when any id
+    /// already exists in the queue or appears twice in the batch, so
+    /// a caller can retry the batch as a unit instead of guessing
+    /// which prefix got in.
+    pub fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), QueueError> {
+        let mut seen = std::collections::HashSet::new();
+        for task in &tasks {
+            if self.tasks.contains_key(&task.id) || !seen.insert(task.id.clone()) {
+                return Err(QueueError::Duplicate(task.id.clone(), self.name.clone()));
+            }
+        }
+        for task in tasks {
+            self.tasks.insert(task.id.clone(), task);
+        }
+        Ok(())
+    }
+
+    /// Claim up to `count` ready tasks, highest priority first (same
+    /// order as repeated [`Queue::claim`](Self::claim) calls). A
+    /// `count` of 0 claims nothing. Expired claims are requeued first,
+    /// like `claim`.
+    pub fn claim_many(
+        &mut self,
+        now: u64,
+        visibility_timeout_secs: u64,
+        count: usize,
+    ) -> Vec<ClaimedTask> {
+        let mut out = Vec::new();
+        for _ in 0..count {
+            match self.claim(now, visibility_timeout_secs) {
+                Some(claimed) => out.push(claimed),
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// Drop every task whose TTL has passed — queued, delayed, or
+    /// claimed (a claimed task that outlives its deadline is stale
+    /// work; the worker's ack would find it gone). Returns the ids
+    /// removed, in no particular order. Dead-lettered tasks are
+    /// untouched: they already failed and are managed separately.
+    /// Callers that persist the queue should journal the returned
+    /// ids (see [`Record::Expired`](crate::persist::Record::Expired))
+    /// so a restart replays the same removal.
+    pub fn expire(&mut self, now: u64) -> Vec<String> {
+        let expired: Vec<String> = self
+            .tasks
+            .values()
+            .filter(|t| t.is_expired(now))
+            .map(|t| t.id.clone())
+            .collect();
+        for id in &expired {
+            self.tasks.remove(id);
+        }
+        expired
+    }
+
     /// Claim the highest-priority ready task (FIFO within a priority).
     /// The claim expires `visibility_timeout_secs` seconds after `now`.
     pub fn claim(&mut self, now: u64, visibility_timeout_secs: u64) -> Option<ClaimedTask> {
@@ -316,6 +375,14 @@ impl Queue {
             }
             Record::DeadPurged => {
                 self.dead.clear();
+                Ok(())
+            }
+            Record::Expired { ids } => {
+                // Ids already gone (acked between sweep and replay)
+                // are skipped, never an error.
+                for id in ids {
+                    self.tasks.remove(id);
+                }
                 Ok(())
             }
             Record::Purged => {
