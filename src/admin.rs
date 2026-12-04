@@ -280,6 +280,7 @@ mod tests {
         let mut out = String::new();
         stream.read_to_string(&mut out).expect("read");
         assert!(out.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(out.contains("{\"status\":\"ok\"}"));
+        assert!(out.contains(r#""status":"ok""#));
+        assert!(out.contains(r#""draining":false"#));
     }
 }
