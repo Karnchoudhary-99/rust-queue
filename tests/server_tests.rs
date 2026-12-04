@@ -5,6 +5,7 @@ use rust_queue::{Priority, Request, Response, Server, Task, TaskState};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
+use std::time::Duration;
 
 /// A minimal NDJSON client for the tests.
 struct Client {
@@ -1218,4 +1219,101 @@ fn enqueue_many_chain_over_tcp() {
             Response::Acked { .. }
         ));
     }
+}
+
+/// Graceful shutdown: new work is rejected once draining, but the
+/// in-flight task can still be acked and status reports the drain.
+#[test]
+fn shutdown_rejects_new_work_but_allows_ack_and_status() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("t1"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    let claimed = client.request(&Request::Claim {
+        queue: "emails".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(
+        claimed,
+        Response::Claimed { task: Some(_), .. }
+    ));
+
+    let shutting_down = client.request(&Request::Shutdown);
+    assert!(matches!(
+        shutting_down,
+        Response::ShuttingDown { in_flight: 0 }
+    ));
+
+    let rejected = client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("t2"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    assert!(matches!(rejected, Response::Error { message } if message.contains("draining")));
+    let rejected = client.request(&Request::Claim {
+        queue: "emails".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(rejected, Response::Error { message } if message.contains("draining")));
+    let rejected = client.request(&Request::Schedule {
+        queue: "emails".into(),
+        payload: serde_json::json!({"job": "x"}),
+        priority: Priority::Normal,
+        max_attempts: 3,
+        retry_policy: None,
+        interval_secs: 60,
+    });
+    assert!(matches!(rejected, Response::Error { message } if message.contains("draining")));
+
+    // Status still works and reports the drain (in_flight excludes
+    // the status request itself); the in-flight task is still ackable.
+    let status = client.request(&Request::Status {
+        queue: "emails".into(),
+    });
+    assert!(matches!(
+        status,
+        Response::Status {
+            claimed: 1,
+            draining: true,
+            in_flight: 0,
+            ..
+        }
+    ));
+    let acked = client.request(&Request::Ack {
+        queue: "emails".into(),
+        id: "t1".into(),
+    });
+    assert!(matches!(acked, Response::Acked { .. }));
+    // A second shutdown is idempotent, not an error.
+    assert!(matches!(
+        client.request(&Request::Shutdown),
+        Response::ShuttingDown { .. }
+    ));
+}
+
+/// The serve loop returns once the server has drained: no more
+/// accepting, no hanging on the listener.
+#[test]
+fn serve_exits_when_drained() {
+    let server = Server::in_memory();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || server.serve(listener).expect("serve"));
+    let mut client = Client::connect(&addr);
+    assert!(matches!(client.request(&Request::Ping), Response::Pong));
+    client.request(&Request::Shutdown);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "serve did not exit after drain"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    handle.join().expect("serve thread");
 }

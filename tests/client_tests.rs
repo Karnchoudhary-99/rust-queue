@@ -601,3 +601,90 @@ fn client_idempotent_enqueue_dedupes_over_tcp() {
         .expect("re-enqueue");
     assert_eq!((id.as_str(), dup), ("t3", false));
 }
+
+#[test]
+fn client_shutdown_reports_in_flight_and_blocks_new_work() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client.enqueue("jobs", task("j1")).expect("enqueue");
+    let in_flight = client.shutdown().expect("shutdown");
+    assert_eq!(in_flight, 0);
+    let status = client.status("jobs").expect("status");
+    assert!(status.draining);
+    assert_eq!(status.in_flight, 0);
+    let err = client
+        .enqueue("jobs", task("j2"))
+        .expect_err("enqueue after shutdown must fail");
+    assert!(matches!(err, ClientError::Server(msg) if msg.contains("draining")));
+}
+
+#[test]
+fn worker_drains_after_current_task_when_handle_requested() {
+    let addr = start_server(Server::in_memory());
+    let mut seeder = connect(&addr);
+    for id in ["d1", "d2", "d3"] {
+        seeder.enqueue("jobs", task(id)).expect("enqueue");
+    }
+    drop(seeder);
+
+    let config = WorkerConfig {
+        queue: "jobs".to_string(),
+        poll_interval: Duration::from_millis(10),
+        ..WorkerConfig::default()
+    };
+    let mut worker = Worker::new(worker_client(&addr), config);
+    let handle = worker.shutdown_handle();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_in_handler = Arc::clone(&seen);
+    let stats = worker
+        .run(|t: &Task| {
+            seen_in_handler.lock().unwrap().push(t.id.clone());
+            // Ask for a drain mid-run: the current task still
+            // finishes (acked) but no new task is claimed.
+            handle.request();
+            Ok(())
+        })
+        .expect("worker run");
+    assert_eq!((stats.processed, stats.acked), (1, 1));
+    assert!(stats.drained);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // The other two tasks are still queued, untouched.
+    let mut checker = connect(&addr);
+    assert_eq!(checker.status("jobs").expect("status").queued, 2);
+}
+
+#[test]
+fn worker_drains_when_stop_file_appears() {
+    let addr = start_server(Server::in_memory());
+    let mut seeder = connect(&addr);
+    for id in ["s1", "s2"] {
+        seeder.enqueue("jobs", task(id)).expect("enqueue");
+    }
+    drop(seeder);
+
+    let stop_file = std::env::temp_dir().join(format!(
+        "rq-stop-{}.tmp",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let stop_file_in_handler = stop_file.clone();
+    let config = WorkerConfig {
+        queue: "jobs".to_string(),
+        poll_interval: Duration::from_millis(10),
+        stop_file: Some(stop_file.clone()),
+        ..WorkerConfig::default()
+    };
+    let mut worker = Worker::new(worker_client(&addr), config);
+    let stats = worker
+        .run(|_: &Task| {
+            std::fs::write(&stop_file_in_handler, b"stop").expect("write stop file");
+            Ok(())
+        })
+        .expect("worker run");
+    assert_eq!((stats.processed, stats.acked), (1, 1));
+    assert!(stats.drained);
+    let _ = std::fs::remove_file(&stop_file);
+}
