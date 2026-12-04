@@ -226,8 +226,14 @@ fn expire_leaves_dead_lettered_tasks_alone() {
 #[test]
 fn claim_skips_expired_task_for_fresh_one() {
     let mut q = Queue::new("q");
-    q.enqueue(task("stale").with_priority(Priority::Critical).with_expires_at(100)).unwrap();
-    q.enqueue(task("fresh").with_priority(Priority::Low)).unwrap();
+    q.enqueue(
+        task("stale")
+            .with_priority(Priority::Critical)
+            .with_expires_at(100),
+    )
+    .unwrap();
+    q.enqueue(task("fresh").with_priority(Priority::Low))
+        .unwrap();
     let claimed = q.claim(200, 30).unwrap();
     assert_eq!(claimed.task.id, "fresh");
 }
@@ -255,8 +261,10 @@ fn enqueue_many_lands_all_or_none() {
 fn claim_many_takes_up_to_count_in_priority_order() {
     let mut q = Queue::new("q");
     q.enqueue(task("low").with_priority(Priority::Low)).unwrap();
-    q.enqueue(task("high").with_priority(Priority::High)).unwrap();
-    q.enqueue(task("mid").with_priority(Priority::Normal)).unwrap();
+    q.enqueue(task("high").with_priority(Priority::High))
+        .unwrap();
+    q.enqueue(task("mid").with_priority(Priority::Normal))
+        .unwrap();
     let claimed = q.claim_many(100, 30, 2);
     assert_eq!(claimed.len(), 2);
     assert_eq!(claimed[0].task.id, "high");

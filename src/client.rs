@@ -162,6 +162,7 @@ impl Client {
             queue: queue.to_string(),
             task,
             delay_secs,
+            ttl_secs: 0,
         };
         match Self::ok_or_server(self.request(&req)?)? {
             Response::Enqueued { id, .. } => Ok(id),

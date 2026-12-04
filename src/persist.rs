@@ -325,7 +325,9 @@ impl PersistentQueue {
         let mut seen = std::collections::HashSet::new();
         for task in &tasks {
             if self.queue.get(&task.id).is_some() || !seen.insert(task.id.clone()) {
-                return Err(QueueError::Duplicate(task.id.clone(), self.queue.name().into()).into());
+                return Err(
+                    QueueError::Duplicate(task.id.clone(), self.queue.name().into()).into(),
+                );
             }
         }
         for task in &tasks {

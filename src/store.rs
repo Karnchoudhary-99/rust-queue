@@ -179,7 +179,12 @@ impl QueueStore for PersistentQueue {
         visibility_timeout_secs: u64,
         count: usize,
     ) -> Result<Vec<ClaimedTask>, StoreError> {
-        Ok(PersistentQueue::claim_many(self, now, visibility_timeout_secs, count)?)
+        Ok(PersistentQueue::claim_many(
+            self,
+            now,
+            visibility_timeout_secs,
+            count,
+        )?)
     }
 
     fn expire(&mut self, now: u64) -> Result<Vec<String>, StoreError> {

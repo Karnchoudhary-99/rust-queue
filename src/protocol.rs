@@ -41,11 +41,28 @@ pub enum Request {
     /// client left it at 0. When `delay_secs` is non-zero the task is
     /// not claimable until `now + delay_secs` (the server sets
     /// `not_before`); it overrides any `not_before` on the task.
+    /// When `ttl_secs` is non-zero the task expires at
+    /// `now + ttl_secs` (the server sets `expires_at`); it overrides
+    /// any `expires_at` on the task.
     Enqueue {
         queue: String,
         task: Task,
         #[serde(default)]
         delay_secs: u64,
+        #[serde(default)]
+        ttl_secs: u64,
+    },
+    /// Enqueue several tasks at once, atomically (all or none — a
+    /// duplicate id anywhere rejects the whole batch). Answered by
+    /// [`Response::EnqueuedMany`]. `delay_secs` / `ttl_secs` apply
+    /// to every task in the batch.
+    EnqueueMany {
+        queue: String,
+        tasks: Vec<Task>,
+        #[serde(default)]
+        delay_secs: u64,
+        #[serde(default)]
+        ttl_secs: u64,
     },
     /// Claim the highest-priority ready task. `None` when the queue is
     /// empty or every task is claimed/delayed.
@@ -54,6 +71,20 @@ pub enum Request {
         #[serde(default = "default_visibility_timeout")]
         visibility_timeout_secs: u64,
     },
+    /// Claim up to `count` ready tasks, highest priority first.
+    /// Answered by [`Response::ClaimedMany`]; the list is shorter
+    /// than `count` when fewer tasks are ready.
+    ClaimMany {
+        queue: String,
+        #[serde(default = "default_visibility_timeout")]
+        visibility_timeout_secs: u64,
+        count: usize,
+    },
+    /// Drop every task in `queue` whose TTL has passed. Answered by
+    /// [`Response::Expired`]. The server also sweeps expired tasks
+    /// automatically once a second, so this op is mainly for tests
+    /// and for forcing a sweep on demand.
+    Expire { queue: String },
     /// Acknowledge a claimed task (it is done and removed).
     Ack { queue: String, id: String },
     /// Fail a claimed task: retry with backoff, or dead-letter it once
@@ -123,9 +154,24 @@ pub enum Response {
         queue: String,
         id: String,
     },
+    /// Every task in an `enqueue_many` batch landed, in batch order.
+    EnqueuedMany {
+        queue: String,
+        ids: Vec<String>,
+    },
     Claimed {
         queue: String,
         task: Option<ClaimedTask>,
+    },
+    /// Tasks claimed by `claim_many`, highest priority first.
+    ClaimedMany {
+        queue: String,
+        tasks: Vec<ClaimedTask>,
+    },
+    /// Ids dropped by an `expire` sweep.
+    Expired {
+        queue: String,
+        ids: Vec<String>,
     },
     Acked {
         queue: String,
@@ -231,10 +277,25 @@ mod tests {
                 queue: "emails".into(),
                 task: sample_task(),
                 delay_secs: 60,
+                ttl_secs: 30,
+            },
+            Request::EnqueueMany {
+                queue: "emails".into(),
+                tasks: vec![sample_task()],
+                delay_secs: 0,
+                ttl_secs: 0,
             },
             Request::Claim {
                 queue: "emails".into(),
                 visibility_timeout_secs: 60,
+            },
+            Request::ClaimMany {
+                queue: "emails".into(),
+                visibility_timeout_secs: 60,
+                count: 5,
+            },
+            Request::Expire {
+                queue: "emails".into(),
             },
             Request::Ack {
                 queue: "emails".into(),
@@ -292,7 +353,30 @@ mod tests {
         )
         .unwrap();
         match req {
-            Request::Enqueue { delay_secs, .. } => assert_eq!(delay_secs, 0),
+            Request::Enqueue {
+                delay_secs,
+                ttl_secs,
+                ..
+            } => {
+                assert_eq!(delay_secs, 0);
+                assert_eq!(ttl_secs, 0);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn claim_many_defaults_visibility_timeout() {
+        let req = decode_request(r#"{"op":"claim_many","queue":"q","count":3}"#).unwrap();
+        match req {
+            Request::ClaimMany {
+                visibility_timeout_secs,
+                count,
+                ..
+            } => {
+                assert_eq!(visibility_timeout_secs, 30);
+                assert_eq!(count, 3);
+            }
             other => panic!("unexpected variant: {other:?}"),
         }
     }
@@ -343,12 +427,27 @@ mod tests {
                 queue: "q".into(),
                 id: "t1".into(),
             },
+            Response::EnqueuedMany {
+                queue: "q".into(),
+                ids: vec!["t1".into()],
+            },
             Response::Claimed {
                 queue: "q".into(),
                 task: Some(ClaimedTask {
                     task: sample_task(),
                     claim_deadline: 1234,
                 }),
+            },
+            Response::ClaimedMany {
+                queue: "q".into(),
+                tasks: vec![ClaimedTask {
+                    task: sample_task(),
+                    claim_deadline: 1234,
+                }],
+            },
+            Response::Expired {
+                queue: "q".into(),
+                ids: vec!["t1".into()],
             },
             Response::Claimed {
                 queue: "q".into(),

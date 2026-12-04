@@ -166,11 +166,13 @@ mod tests {
             queue: "emails".into(),
             task: Task::new("t1", "emails", serde_json::json!({"to": "a@b.c"})),
             delay_secs: 0,
+            ttl_secs: 0,
         });
         server.handle(Request::Enqueue {
             queue: "emails".into(),
             task: Task::new("t2", "emails", serde_json::json!({"to": "d@e.f"})),
             delay_secs: 0,
+            ttl_secs: 0,
         });
         server.handle(Request::Claim {
             queue: "emails".into(),
