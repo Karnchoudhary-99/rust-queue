@@ -1237,10 +1237,7 @@ fn shutdown_rejects_new_work_but_allows_ack_and_status() {
         queue: "emails".into(),
         visibility_timeout_secs: 30,
     });
-    assert!(matches!(
-        claimed,
-        Response::Claimed { task: Some(_), .. }
-    ));
+    assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
 
     let shutting_down = client.request(&Request::Shutdown);
     assert!(matches!(
