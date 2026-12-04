@@ -17,9 +17,13 @@ the server:
    finish and operators can still inspect the queues.
 3. Stops the scheduler ticker, so no schedule fires new work during
    the drain.
-4. Exits once no request is in flight, or once the drain timeout
-   elapses (default 30 s, `--drain-timeout-secs N`), whichever comes
-   first.
+4. Exits once no request is in flight **and** no task is claimed, or
+   once the drain timeout elapses (default 30 s,
+   `--drain-timeout-secs N`), whichever comes first. Waiting for
+   claimed tasks matters: a worker holding a task gets a chance to
+   ack or fail it before the process exits. If a worker died
+   mid-task, the timeout forces the exit anyway and the task
+   reappears after its visibility timeout.
 
 The answer is `{"op":"shutting_down","in_flight":N}`: how many
 requests were being handled when shutdown was requested (excluding

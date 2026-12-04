@@ -62,8 +62,9 @@ The roadmap is complete; the pace rule holds the public flip until
   op (or `POST /shutdown` on the admin port) stops new work
   (`enqueue`/`claim`/`schedule` rejected) while ack/fail/status keep
   working, stops the scheduler ticker, and exits once no request is
-  in flight (or the `--drain-timeout-secs` timeout elapses, default
-  30 s). Workers drain too: `Worker::shutdown_handle()` in-process,
+  in flight and no task is claimed (or the `--drain-timeout-secs`
+  timeout elapses, default 30 s) — so a worker holding a task gets
+  a chance to finish it. Workers drain too: `Worker::shutdown_handle()` in-process,
   or `--stop-file` for a supervisor to `touch` — the current task
   always finishes first (`stats.drained` is set). Status reports
   `draining` + `in_flight`; `/healthz` reports `draining` for load

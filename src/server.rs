@@ -216,6 +216,17 @@ impl Server {
         self.in_flight.load(Ordering::SeqCst)
     }
 
+    /// Tasks currently claimed across all loaded queues — work handed
+    /// out but not yet acked or failed. The drain waits for these
+    /// too (bounded by the drain timeout), so a worker holding a
+    /// task gets a chance to finish it before the process exits.
+    /// Unloaded queues hold no claimed tasks by definition.
+    pub fn claimed_total(&self) -> usize {
+        let now = now_secs();
+        let stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        stores.values().map(|store| store.counts(now).1).sum()
+    }
+
     /// Start draining: set the draining flag and return how many
     /// requests are in flight right now, excluding the shutdown
     /// request itself (it returns immediately). Idempotent — a second
@@ -704,17 +715,19 @@ impl Server {
 
     /// Serve on an already-bound listener until the listener is
     /// closed — or, once a `shutdown` was requested, until no request
-    /// is in flight (the drain timeout, 30 s, then forces the exit
-    /// even with requests still in flight). Each connection gets its
-    /// own thread; a thread blocked reading from an idle client does
-    /// not hold the drain up — exiting the process drops it.
+    /// is in flight and no task is claimed (the drain timeout, 30 s,
+    /// then forces the exit even with requests or claimed tasks still
+    /// outstanding). Each connection gets its own thread; a thread
+    /// blocked reading from an idle client does not hold the drain
+    /// up — exiting the process drops it.
     pub fn serve(&self, listener: TcpListener) -> std::io::Result<()> {
         self.serve_with_drain_timeout(listener, Duration::from_secs(30))
     }
 
     /// Like [`Server::serve`], with an explicit drain timeout: after
-    /// draining starts, the server exits once in flight hits 0, or
-    /// once `drain_timeout` has elapsed, whichever comes first.
+    /// draining starts, the server exits once in flight and claimed
+    /// both hit 0, or once `drain_timeout` has elapsed, whichever
+    /// comes first.
     pub fn serve_with_drain_timeout(
         &self,
         listener: TcpListener,
@@ -740,7 +753,7 @@ impl Server {
                             drain_started = Some(Instant::now());
                             eprintln!("rq-server: draining, waiting for in-flight requests");
                         }
-                        if self.in_flight() == 0 {
+                        if self.in_flight() == 0 && self.claimed_total() == 0 {
                             quiet_observations += 1;
                             if quiet_observations >= 2 {
                                 eprintln!("rq-server: drained, exiting");
@@ -754,8 +767,9 @@ impl Server {
                             .unwrap_or(false)
                         {
                             eprintln!(
-                                "rq-server: drain timeout ({} request(s) still in flight), exiting anyway",
-                                self.in_flight()
+                                "rq-server: drain timeout ({} request(s) in flight, {} task(s) claimed), exiting anyway",
+                                self.in_flight(),
+                                self.claimed_total()
                             );
                             return Ok(());
                         }
