@@ -5,6 +5,7 @@ use rust_queue::{Priority, Request, Response, Server, Task, TaskState};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
+use std::time::Duration;
 
 /// A minimal NDJSON client for the tests.
 struct Client {
@@ -753,7 +754,8 @@ fn admin_endpoints_live_on_real_server_process() {
     }
     let health = http_get(&admin_addr, "/healthz");
     assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "{health}");
-    assert!(health.contains(r#"{"status":"ok"}"#));
+    assert!(health.contains(r#""status":"ok""#));
+    assert!(health.contains(r#""draining":false"#));
     let metrics = http_get(&admin_addr, "/metrics");
     assert!(metrics.starts_with("HTTP/1.1 200 OK\r\n"), "{metrics}");
     assert!(metrics.contains("rust_queue_enqueued_total 1\n"));
@@ -1217,4 +1219,178 @@ fn enqueue_many_chain_over_tcp() {
             Response::Acked { .. }
         ));
     }
+}
+
+/// Graceful shutdown: new work is rejected once draining, but the
+/// in-flight task can still be acked and status reports the drain.
+#[test]
+fn shutdown_rejects_new_work_but_allows_ack_and_status() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("t1"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    let claimed = client.request(&Request::Claim {
+        queue: "emails".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
+
+    let shutting_down = client.request(&Request::Shutdown);
+    assert!(matches!(
+        shutting_down,
+        Response::ShuttingDown { in_flight: 0 }
+    ));
+
+    let rejected = client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("t2"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    assert!(matches!(rejected, Response::Error { message } if message.contains("draining")));
+    let rejected = client.request(&Request::Claim {
+        queue: "emails".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(rejected, Response::Error { message } if message.contains("draining")));
+    let rejected = client.request(&Request::Schedule {
+        queue: "emails".into(),
+        payload: serde_json::json!({"job": "x"}),
+        priority: Priority::Normal,
+        max_attempts: 3,
+        retry_policy: None,
+        interval_secs: 60,
+    });
+    assert!(matches!(rejected, Response::Error { message } if message.contains("draining")));
+
+    // Status still works and reports the drain (in_flight excludes
+    // the status request itself); the in-flight task is still ackable.
+    let status = client.request(&Request::Status {
+        queue: "emails".into(),
+    });
+    assert!(matches!(
+        status,
+        Response::Status {
+            claimed: 1,
+            draining: true,
+            in_flight: 0,
+            ..
+        }
+    ));
+    let acked = client.request(&Request::Ack {
+        queue: "emails".into(),
+        id: "t1".into(),
+    });
+    assert!(matches!(acked, Response::Acked { .. }));
+    // A second shutdown is idempotent, not an error.
+    assert!(matches!(
+        client.request(&Request::Shutdown),
+        Response::ShuttingDown { .. }
+    ));
+}
+
+/// The serve loop returns once the server has drained: no more
+/// accepting, no hanging on the listener.
+#[test]
+fn serve_exits_when_drained() {
+    let server = Server::in_memory();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || server.serve(listener).expect("serve"));
+    let mut client = Client::connect(&addr);
+    assert!(matches!(client.request(&Request::Ping), Response::Pong));
+    client.request(&Request::Shutdown);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "serve did not exit after drain"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    handle.join().expect("serve thread");
+}
+
+/// The drain waits for claimed tasks to be acked, not just for
+/// requests to finish — otherwise a claimed task's ack would have
+/// nowhere to go.
+#[test]
+fn serve_waits_for_claimed_tasks_before_exiting() {
+    let server = Server::in_memory();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || server.serve(listener).expect("serve"));
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("t1"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    let claimed = client.request(&Request::Claim {
+        queue: "emails".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
+    client.request(&Request::Shutdown);
+    // The server must NOT exit while t1 is still claimed.
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        !handle.is_finished(),
+        "serve exited with a task still claimed"
+    );
+    client.request(&Request::Ack {
+        queue: "emails".into(),
+        id: "t1".into(),
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "serve did not exit after the ack"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    handle.join().expect("serve thread");
+}
+
+/// The drain timeout forces the exit even with a task still claimed
+/// (e.g. its worker died mid-task) — the task reappears after its
+/// visibility timeout on the next server start.
+#[test]
+fn serve_exits_on_drain_timeout_with_claimed_task() {
+    let server = Server::in_memory();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || {
+        server
+            .serve_with_drain_timeout(listener, Duration::from_secs(1))
+            .expect("serve")
+    });
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("t1"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    let claimed = client.request(&Request::Claim {
+        queue: "emails".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
+    client.request(&Request::Shutdown);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "serve did not exit on the drain timeout"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    handle.join().expect("serve thread");
 }

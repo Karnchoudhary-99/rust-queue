@@ -139,6 +139,13 @@ pub enum Request {
     /// Drop every task in the queue (queued, claimed, delayed, and
     /// dead-lettered). Answered by [`Response::QueuePurged`].
     PurgeQueue { queue: String },
+    /// Start a graceful shutdown: the server stops accepting new
+    /// work (enqueue/claim/schedule are rejected from now on) but
+    /// keeps answering ack/fail/status/ping so in-flight tasks can
+    /// finish, then exits once no request is in flight (or the
+    /// drain timeout elapses). Answered by
+    /// [`Response::ShuttingDown`]. See `docs/graceful-shutdown.md`.
+    Shutdown,
 }
 
 fn default_max_attempts() -> u32 {
@@ -205,6 +212,22 @@ pub enum Response {
         #[serde(default)]
         waiting: usize,
         dead: usize,
+        /// True once a `shutdown` was requested: the server takes no
+        /// new work. Defaults to false for older servers.
+        #[serde(default)]
+        draining: bool,
+        /// Requests currently being handled. Defaults to 0 for older
+        /// servers.
+        #[serde(default)]
+        in_flight: usize,
+    },
+    /// The server accepted a `shutdown` request and is draining:
+    /// `in_flight` is how many requests were being handled at that
+    /// moment. New connections are still accepted until the drain
+    /// finishes, but new-work ops are rejected (see
+    /// [`Request::Shutdown`]).
+    ShuttingDown {
+        in_flight: usize,
     },
     /// A schedule was registered; `next_run_at` is its first firing.
     Scheduled {
@@ -361,6 +384,7 @@ mod tests {
             Request::PurgeQueue {
                 queue: "emails".into(),
             },
+            Request::Shutdown,
         ];
         for req in requests {
             let line = encode_request(&req);
@@ -505,7 +529,10 @@ mod tests {
                 delayed: 1,
                 waiting: 1,
                 dead: 0,
+                draining: true,
+                in_flight: 3,
             },
+            Response::ShuttingDown { in_flight: 2 },
             Response::Scheduled {
                 id: "sched-1".into(),
                 queue: "q".into(),
@@ -555,6 +582,38 @@ mod tests {
         let resp = decode_response(r#"{"op":"enqueued","queue":"q","id":"t1"}"#).unwrap();
         match resp {
             Response::Enqueued { duplicate, .. } => assert!(!duplicate),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn status_defaults_match_old_servers() {
+        // Responses from servers that predate draining carry no
+        // `draining` / `in_flight` fields; they must still decode.
+        let resp = decode_response(
+            r#"{"op":"status","queue":"q","queued":1,"claimed":0,"delayed":0,"waiting":0,"dead":0}"#,
+        )
+        .unwrap();
+        match resp {
+            Response::Status {
+                draining,
+                in_flight,
+                ..
+            } => {
+                assert!(!draining);
+                assert_eq!(in_flight, 0);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shutdown_decodes() {
+        let req = decode_request(r#"{"op":"shutdown"}"#).unwrap();
+        assert!(matches!(req, Request::Shutdown));
+        let resp = decode_response(r#"{"op":"shutting_down","in_flight":2}"#).unwrap();
+        match resp {
+            Response::ShuttingDown { in_flight } => assert_eq!(in_flight, 2),
             other => panic!("unexpected variant: {other:?}"),
         }
     }

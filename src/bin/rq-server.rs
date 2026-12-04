@@ -5,17 +5,22 @@
 //! rq-server --addr 127.0.0.1:9000         # in-memory, custom address
 //! rq-server --data-dir ./data             # durable: queues survive restarts
 //! rq-server --admin-addr 127.0.0.1:7879   # also serve /healthz, /metrics, /queues
+//! rq-server --drain-timeout-secs 60       # wait up to 60 s for in-flight work on shutdown
 //! ```
 //!
 //! Clients speak newline-delimited JSON (see `docs/wire-protocol.md`).
-//! Ctrl-C stops the server; in durable mode every mutation was already
+//! A `shutdown` request (wire op, or `POST /shutdown` on the admin
+//! port) starts a graceful drain: no new work is accepted, in-flight
+//! requests finish, then the server exits. Ctrl-C still stops the
+//! server abruptly; in durable mode every mutation was already
 //! `fsync`ed, so no queued task is lost.
 use rust_queue::{serve_admin_addr, Server};
 use std::env;
 use std::process::ExitCode;
+use std::time::Duration;
 
 fn usage() -> String {
-    "usage: rq-server [--addr <host:port>] [--data-dir <path>] [--admin-addr <host:port>]"
+    "usage: rq-server [--addr <host:port>] [--data-dir <path>] [--admin-addr <host:port>] [--drain-timeout-secs <n>]"
         .to_string()
 }
 
@@ -24,6 +29,7 @@ fn run() -> Result<(), String> {
     let mut addr = "127.0.0.1:7878".to_string();
     let mut data_dir: Option<String> = None;
     let mut admin_addr: Option<String> = None;
+    let mut drain_timeout_secs: u64 = 30;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -38,6 +44,13 @@ fn run() -> Result<(), String> {
             "--admin-addr" => {
                 i += 1;
                 admin_addr = Some(args.get(i).ok_or("--admin-addr needs a host:port")?.clone());
+            }
+            "--drain-timeout-secs" => {
+                i += 1;
+                let v = args.get(i).ok_or("--drain-timeout-secs needs seconds")?;
+                drain_timeout_secs = v
+                    .parse()
+                    .map_err(|_| "--drain-timeout-secs needs seconds")?;
             }
             "--help" | "-h" => {
                 println!("{}", usage());
@@ -67,7 +80,9 @@ fn run() -> Result<(), String> {
             }
         });
     }
-    server.serve_addr(&addr).map_err(|e| e.to_string())
+    server
+        .serve_addr_with_drain_timeout(&addr, Duration::from_secs(drain_timeout_secs))
+        .map_err(|e| e.to_string())
 }
 
 fn main() -> ExitCode {

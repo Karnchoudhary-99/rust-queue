@@ -8,12 +8,21 @@
 //! claim -> handler(task) -> Ok: ack | Err: fail (retry with backoff)
 //! ```
 //!
-//! Shutdown is deliberately boring: there is no signal handling and
-//! no in-process stop flag. Kill the process (SIGINT/SIGTERM) and any
-//! task claimed but not yet acked simply reappears in the queue when
-//! its visibility timeout expires — that is what the timeout is for.
-//! Bound a run with [`WorkerConfig::max_tasks`] when you need a
-//! deterministic stop (demos, tests, one-shot jobs).
+//! Shutdown is graceful, not abrupt. A worker can be asked to drain:
+//!
+//! - in-process: [`Worker::shutdown_handle`] hands out a
+//!   [`WorkerShutdown`] flag — request it from another thread and the
+//!   worker finishes the task it is currently handling, acks/fails it,
+//!   then stops claiming new ones ([`WorkerStats::drained`] is set);
+//! - from a supervisor: [`WorkerConfig::stop_file`] names a file —
+//!   `touch` it and the worker drains the same way (useful where the
+//!   supervisor cannot call into the process, e.g. a shell loop).
+//!
+//! Either way nothing is lost: a task claimed but not yet acked when
+//! the worker exits reappears in the queue when its visibility
+//! timeout expires — that is what the timeout is for. Bound a run
+//! with [`WorkerConfig::max_tasks`] when you need a deterministic
+//! stop (demos, tests, one-shot jobs).
 //!
 //! Transport errors (server down, connection dropped) do not kill the
 //! worker at once: the loop sleeps for `poll_interval` and retries,
@@ -22,6 +31,9 @@
 //! with a fresh connection after that.
 use crate::client::{Client, ClientError};
 use crate::task::{Task, TaskState};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -102,6 +114,12 @@ pub struct WorkerConfig {
     pub max_tasks: Option<usize>,
     /// Give up after this many transport errors in a row.
     pub max_consecutive_errors: usize,
+    /// Drain when this file appears (`None` = no file watch). The
+    /// worker checks once per loop iteration, so a task already in
+    /// progress always finishes first. The file is never created or
+    /// deleted by the worker — a supervisor `touch`es it to ask for a
+    /// graceful stop and removes it before the next start.
+    pub stop_file: Option<PathBuf>,
 }
 
 impl WorkerConfig {
@@ -122,7 +140,29 @@ impl Default for WorkerConfig {
             backoff_secs: None,
             max_tasks: None,
             max_consecutive_errors: 5,
+            stop_file: None,
         }
+    }
+}
+
+/// A drain request for a running [`Worker`]: cheap to clone, safe to
+/// share across threads. Requesting it does not interrupt the task
+/// currently being handled — the worker finishes it (ack/fail) and
+/// then stops claiming new ones.
+#[derive(Debug, Clone, Default)]
+pub struct WorkerShutdown {
+    requested: Arc<AtomicBool>,
+}
+
+impl WorkerShutdown {
+    /// Ask the worker to drain after its current task.
+    pub fn request(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+    }
+
+    /// True once [`WorkerShutdown::request`] was called.
+    pub fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
     }
 }
 
@@ -136,6 +176,9 @@ pub struct WorkerStats {
     pub dead: usize,
     /// Transport errors seen (including ones the worker recovered from).
     pub errors: usize,
+    /// True when the loop stopped because a drain was requested
+    /// (shutdown handle or stop file), rather than `max_tasks`.
+    pub drained: bool,
 }
 
 /// Errors that stop a [`Worker::run`] loop.
@@ -151,6 +194,7 @@ pub struct Worker {
     client: Client,
     config: WorkerConfig,
     stats: WorkerStats,
+    shutdown: WorkerShutdown,
 }
 
 impl Worker {
@@ -159,6 +203,7 @@ impl Worker {
             client,
             config,
             stats: WorkerStats::default(),
+            shutdown: WorkerShutdown::default(),
         }
     }
 
@@ -167,8 +212,31 @@ impl Worker {
         self.stats
     }
 
-    /// Run the claim/handle/ack loop until `max_tasks` is reached, or
-    /// until the client fails `max_consecutive_errors` times in a row.
+    /// A handle that asks this worker to drain: request it from any
+    /// thread and the worker finishes its current task, then stops
+    /// claiming. The handle stays valid for the worker's lifetime.
+    pub fn shutdown_handle(&self) -> WorkerShutdown {
+        self.shutdown.clone()
+    }
+
+    /// True when a drain was requested via the shutdown handle or
+    /// when the configured stop file exists.
+    fn drain_requested(&self) -> bool {
+        self.shutdown.is_requested()
+            || self
+                .config
+                .stop_file
+                .as_ref()
+                .map(|p| p.exists())
+                .unwrap_or(false)
+    }
+
+    /// Run the claim/handle/ack loop until `max_tasks` is reached, a
+    /// drain is requested, or the client fails
+    /// `max_consecutive_errors` times in a row. A drain never cuts a
+    /// task short: the check happens between tasks, so the handler
+    /// always runs to completion and the task is acked/failed before
+    /// the loop exits.
     /// Handler failures never stop the loop: the task is failed with
     /// the task's retry policy (or the configured fixed backoff when
     /// one is set) and the worker moves on.
@@ -178,6 +246,10 @@ impl Worker {
     {
         let mut consecutive_errors = 0usize;
         loop {
+            if self.drain_requested() {
+                self.stats.drained = true;
+                break;
+            }
             if let Some(max) = self.config.max_tasks {
                 if self.stats.processed >= max {
                     break;

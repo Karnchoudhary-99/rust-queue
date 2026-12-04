@@ -29,4 +29,4 @@ pub use schedule::{Schedule, ScheduleError, ScheduleRegistry};
 pub use server::Server;
 pub use store::{QueueCounts, QueueStore, StoreError};
 pub use task::{Priority, Task, TaskState};
-pub use worker::{HandlerError, Worker, WorkerConfig, WorkerError, WorkerStats};
+pub use worker::{HandlerError, Worker, WorkerConfig, WorkerError, WorkerShutdown, WorkerStats};

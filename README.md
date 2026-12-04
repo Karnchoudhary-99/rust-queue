@@ -58,6 +58,18 @@ The roadmap is complete; the pace rule holds the public flip until
   `rust_queue_duplicates_total`. Try
   `cargo run --bin rq -- idem order-42`.
   See [docs/idempotency.md](docs/idempotency.md).
+- [x] Graceful shutdown / draining (2026-12-04): the `shutdown` wire
+  op (or `POST /shutdown` on the admin port) stops new work
+  (`enqueue`/`claim`/`schedule` rejected) while ack/fail/status keep
+  working, stops the scheduler ticker, and exits once no request is
+  in flight and no task is claimed (or the `--drain-timeout-secs`
+  timeout elapses, default 30 s) — so a worker holding a task gets
+  a chance to finish it. Workers drain too: `Worker::shutdown_handle()` in-process,
+  or `--stop-file` for a supervisor to `touch` — the current task
+  always finishes first (`stats.drained` is set). Status reports
+  `draining` + `in_flight`; `/healthz` reports `draining` for load
+  balancers.
+  See [docs/graceful-shutdown.md](docs/graceful-shutdown.md).
 
 ## Quick start
 

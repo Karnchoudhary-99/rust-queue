@@ -15,11 +15,23 @@ counters, so what it reports is live.
 ### `GET /healthz`
 
 ```json
-{"status": "ok"}
+{"status": "ok", "draining": false}
 ```
 
 For load-balancer health checks. It answers as long as the process
-is up; it does not check queue health.
+is up; it does not check queue health. `draining` turns `true` once
+a shutdown was requested, so a balancer can stop sending traffic
+before the process exits. See
+[graceful-shutdown.md](graceful-shutdown.md).
+
+### `POST /shutdown`
+
+```json
+{"status": "shutting_down", "in_flight": 0}
+```
+
+Starts a graceful shutdown (same as the `shutdown` wire op). See
+[graceful-shutdown.md](graceful-shutdown.md).
 
 ### `GET /metrics`
 
