@@ -65,10 +65,13 @@ println!("acked={} failed={} dead={}", stats.acked, stats.failed, stats.dead);
 - Handler failures never stop the loop. Transport errors sleep and
   retry; after `max_consecutive_errors` in a row the run returns
   `WorkerError::Client`.
-- Shutdown: kill the process. A claimed-but-unacked task reappears
-  when its visibility timeout expires — that is what the timeout is
-  for. There is deliberately no in-process stop flag or signal
-  handling.
+- Shutdown: drain gracefully — `Worker::shutdown_handle()` from
+  another thread, or `WorkerConfig.stop_file` (`--stop-file` on the
+  CLI) for a supervisor to `touch`. The current task always
+  finishes (acked/failed) before the loop exits; `stats.drained`
+  is set. Killing the process still works too: a claimed-but-unacked
+  task reappears when its visibility timeout expires. See
+  [graceful-shutdown.md](graceful-shutdown.md).
 
 ## `rq-worker`: the CLI consumer
 

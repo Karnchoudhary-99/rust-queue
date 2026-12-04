@@ -26,7 +26,7 @@ durable mode a queue is a directory.
 | `expire` | `queue` | Drop every task in the queue whose TTL has passed; answers `expired` with the ids removed. The server also sweeps once a second on its own. See [task-ttl.md](task-ttl.md). |
 | `ack` | `queue`, `id` | Acknowledge a claimed task: it is done and removed. |
 | `fail` | `queue`, `id`, `backoff_secs` (optional; omitted = use the task's retry policy) | Fail a claimed task: retry with backoff, or dead-letter it once `max_attempts` is reached. An explicit `backoff_secs` overrides the task's retry policy for this one failure only. See [retry-policies.md](retry-policies.md). |
-| `status` | `queue` | Queue depth and dead-letter counts, including `delayed` (queued tasks whose `not_before` is still in the future) and `waiting` (queued tasks blocked on unfinished dependencies). Read-only: it does **not** create the queue, and an unknown queue reports all zeros. See [task-dependencies.md](task-dependencies.md). |
+| `status` | `queue` | Queue depth and dead-letter counts, including `delayed` (queued tasks whose `not_before` is still in the future) and `waiting` (queued tasks blocked on unfinished dependencies). Also reports `draining` (true once a shutdown was requested) and `in_flight` (requests being handled, excluding the status request itself). Read-only: it does **not** create the queue, and an unknown queue reports all zeros. See [task-dependencies.md](task-dependencies.md) and [graceful-shutdown.md](graceful-shutdown.md). |
 | `schedule` | `queue`, `payload`, `priority` (default Normal), `max_attempts` (default 3), `retry_policy` (optional; default fixed 5s), `interval_secs` | Register a recurring job: every `interval_secs` seconds the server enqueues a fresh task with `payload` into `queue`. `interval_secs` must be ≥ 1. Fired tasks carry `retry_policy` when given. See [scheduled-jobs.md](scheduled-jobs.md) and [retry-policies.md](retry-policies.md). |
 | `cancel_schedule` | `id` | Cancel a schedule; unknown ids are an error. |
 | `list_schedules` | — | List all schedules, sorted by id. |
@@ -35,6 +35,7 @@ durable mode a queue is a directory.
 | `discard_dead` | `queue`, `id` | Drop one dead-lettered task permanently. Unknown ids are an error. |
 | `purge_dead` | `queue` | Drop every dead-lettered task; reports how many were dropped. |
 | `purge_queue` | `queue` | Drop every task in the queue (live + dead); reports `(live, dead)` counts. |
+| `shutdown` | — | Start a graceful shutdown: no new work is accepted (`enqueue`/`claim`/`schedule` are rejected), in-flight requests finish, then the server exits. Answers `shutting_down` with the in-flight count. See [graceful-shutdown.md](graceful-shutdown.md). |
 
 ## Responses
 
@@ -47,7 +48,8 @@ Every response is a JSON object with an `op` field matching the request:
 {"op": "claimed", "queue": "emails", "task": null}
 {"op": "acked", "queue": "emails", "id": "t1"}
 {"op": "failed", "queue": "emails", "id": "t1", "state": "Queued"}
-{"op": "status", "queue": "emails", "queued": 2, "claimed": 1, "delayed": 0, "waiting": 0, "dead": 0}
+{"op": "status", "queue": "emails", "queued": 2, "claimed": 1, "delayed": 0, "waiting": 0, "dead": 0, "draining": false, "in_flight": 0}
+{"op": "shutting_down", "in_flight": 0}
 {"op": "scheduled", "id": "sched-1", "queue": "reports", "next_run_at": 1764787200}
 {"op": "schedule_cancelled", "id": "sched-1"}
 {"op": "schedules", "schedules": [{"id": "sched-1", "queue": "reports", "payload": {"job": "nightly"}, "priority": "Normal", "max_attempts": 3, "interval_secs": 3600, "next_run_at": 1764787200, "runs": 0}]}
@@ -98,6 +100,9 @@ queued task is still claimable afterwards.
 - **One request line is capped at 1 MiB.** A longer line gets an
   `error` response and the connection is closed, so the rest of the
   line cannot desync framing.
+- **No signal handling.** `Ctrl-C` / SIGTERM kills the server
+  abruptly; graceful shutdown is via the `shutdown` op or
+  `POST /shutdown` (see [graceful-shutdown.md](graceful-shutdown.md)).
 - **Ack/fail/claim/requeue/discard/purge on an unknown queue name
   create that (empty) queue.** Only `status` and `list_dead` are
   read-only. In durable mode that means a mistyped queue name leaves
