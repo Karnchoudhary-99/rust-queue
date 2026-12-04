@@ -448,3 +448,44 @@ fn client_dead_letter_admin_round_trip() {
     let status = client.status("q").expect("status");
     assert_eq!((status.queued, status.claimed, status.dead), (0, 0, 0));
 }
+
+#[test]
+fn client_batch_and_ttl_helpers() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    let ids = client
+        .enqueue_many(
+            "jobs",
+            vec![
+                task("b1").with_priority(Priority::Low),
+                task("b2").with_priority(Priority::High),
+            ],
+        )
+        .expect("enqueue_many");
+    assert_eq!(ids, vec!["b1", "b2"]);
+    // A batch containing a duplicate is rejected atomically.
+    assert!(client
+        .enqueue_many("jobs", vec![task("b3"), task("b1")])
+        .is_err());
+    assert_eq!(client.status("jobs").expect("status").queued, 2);
+
+    let claimed = client.claim_many("jobs", 30, 5).expect("claim_many");
+    assert_eq!(claimed.len(), 2);
+    assert_eq!(claimed[0].task.id, "b2"); // high priority first
+    assert_eq!(claimed[1].task.id, "b1");
+
+    // TTL: a task enqueued with a 1s TTL is claimable now, gone later.
+    client
+        .enqueue_ttl("jobs", task("short"), 1)
+        .expect("enqueue_ttl");
+    let claimed = client.claim("jobs", 30).expect("claim").expect("short");
+    assert_eq!(claimed.task.id, "short");
+    client.ack("jobs", "short").expect("ack short");
+    client
+        .enqueue_ttl("jobs", task("short-2"), 1)
+        .expect("enqueue_ttl");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(client.claim("jobs", 30).expect("claim").is_none());
+    assert_eq!(client.expire("jobs").expect("expire"), vec!["short-2"]);
+    assert_eq!(client.status("jobs").expect("status").queued, 0);
+}
