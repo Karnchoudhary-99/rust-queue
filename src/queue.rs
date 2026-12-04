@@ -377,6 +377,14 @@ impl Queue {
                 self.dead.clear();
                 Ok(())
             }
+            Record::Expired { ids } => {
+                // Ids already gone (acked between sweep and replay)
+                // are skipped, never an error.
+                for id in ids {
+                    self.tasks.remove(id);
+                }
+                Ok(())
+            }
             Record::Purged => {
                 self.tasks.clear();
                 self.dead.clear();

@@ -49,6 +49,13 @@ pub enum Record {
     DeadDiscarded { id: String },
     /// The whole dead-letter list was purged.
     DeadPurged,
+    /// Tasks whose TTL passed were dropped by an expiry sweep.
+    /// `ids` is what [`Queue::expire`](crate::queue::Queue::expire)
+    /// returned. Replay removes each id from the live tasks (a
+    /// claimed task past its deadline is dropped too); ids already
+    /// gone — acked between sweep and replay — are skipped, so a
+    /// replay never fails on a stale expiry.
+    Expired { ids: Vec<String> },
     /// The whole queue was purged (live + dead tasks dropped).
     Purged,
 }
@@ -308,6 +315,71 @@ impl PersistentQueue {
     pub fn purge_dead(&mut self) -> Result<usize, PersistError> {
         self.journal.append(&Record::DeadPurged)?;
         Ok(self.queue.purge_dead())
+    }
+
+    /// Enqueue several tasks at once, journaling each one before it
+    /// is visible (same per-record fsync as a single enqueue). The
+    /// batch is validated up front, so a duplicate rejects the whole
+    /// batch before anything is journaled.
+    pub fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), PersistError> {
+        let mut seen = std::collections::HashSet::new();
+        for task in &tasks {
+            if self.queue.get(&task.id).is_some() || !seen.insert(task.id.clone()) {
+                return Err(QueueError::Duplicate(task.id.clone(), self.queue.name().into()).into());
+            }
+        }
+        for task in &tasks {
+            self.journal
+                .append(&Record::Enqueued { task: task.clone() })?;
+        }
+        Ok(self.queue.enqueue_many(tasks)?)
+    }
+
+    /// Claim up to `count` ready tasks, journaling each claim first.
+    /// A journal failure part-way through leaves the earlier claims
+    /// applied (each claim is its own durable record) and returns the
+    /// error — the caller sees a partial batch, not a silent loss.
+    pub fn claim_many(
+        &mut self,
+        now: u64,
+        visibility_timeout_secs: u64,
+        count: usize,
+    ) -> Result<Vec<ClaimedTask>, PersistError> {
+        let mut out = Vec::new();
+        for _ in 0..count {
+            self.queue.requeue_expired(now);
+            let Some(next) = self.queue.next_claimable(now) else {
+                break;
+            };
+            let record = Record::Claimed {
+                id: next.id.clone(),
+                attempts: next.attempts + 1,
+                claim_deadline: now + visibility_timeout_secs,
+            };
+            self.journal.append(&record)?;
+            out.push(
+                self.queue
+                    .claim(now, visibility_timeout_secs)
+                    .expect("peeked task is still claimable"),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Drop every task whose TTL has passed, journaling the ids first.
+    /// An empty sweep writes nothing to the journal.
+    pub fn expire(&mut self, now: u64) -> Result<Vec<String>, PersistError> {
+        let ids: Vec<String> = self
+            .queue
+            .tasks()
+            .filter(|t| t.is_expired(now))
+            .map(|t| t.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        self.journal.append(&Record::Expired { ids: ids.clone() })?;
+        Ok(self.queue.expire(now))
     }
 
     /// Purge the whole queue (live + dead tasks), journaling first.
