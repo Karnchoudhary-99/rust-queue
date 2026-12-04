@@ -17,6 +17,7 @@ pub struct Metrics {
     schedules_registered: AtomicU64,
     schedules_cancelled: AtomicU64,
     schedules_fired: AtomicU64,
+    duplicates: AtomicU64,
     errors: AtomicU64,
 }
 
@@ -49,6 +50,11 @@ impl Metrics {
     pub fn inc_schedules_fired(&self) {
         self.schedules_fired.fetch_add(1, Ordering::Relaxed);
     }
+    /// A producer retry that matched an existing idempotency key —
+    /// the enqueue stored nothing new.
+    pub fn inc_duplicates(&self) {
+        self.duplicates.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_errors(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -64,6 +70,7 @@ impl Metrics {
             schedules_registered: self.schedules_registered.load(Ordering::Relaxed),
             schedules_cancelled: self.schedules_cancelled.load(Ordering::Relaxed),
             schedules_fired: self.schedules_fired.load(Ordering::Relaxed),
+            duplicates: self.duplicates.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
@@ -86,6 +93,8 @@ pub struct MetricsSnapshot {
     pub schedules_registered: u64,
     pub schedules_cancelled: u64,
     pub schedules_fired: u64,
+    /// Duplicate enqueues skipped by idempotency key.
+    pub duplicates: u64,
     pub errors: u64,
 }
 
@@ -133,6 +142,11 @@ impl MetricsSnapshot {
                 "rust_queue_schedules_fired_total",
                 self.schedules_fired,
                 "Scheduled tasks fired.",
+            ),
+            (
+                "rust_queue_duplicates_total",
+                self.duplicates,
+                "Duplicate enqueues skipped by idempotency key.",
             ),
             (
                 "rust_queue_errors_total",
@@ -187,11 +201,22 @@ mod tests {
         m.inc_enqueued();
         m.inc_claimed();
         m.inc_dead_lettered();
+        m.inc_duplicates();
         let snap = m.snapshot();
         assert_eq!(snap.enqueued, 2);
         assert_eq!(snap.claimed, 1);
         assert_eq!(snap.acked, 0);
         assert_eq!(snap.dead_lettered, 1);
+        assert_eq!(snap.duplicates, 1);
+    }
+
+    #[test]
+    fn duplicates_counter_renders() {
+        let m = Metrics::new();
+        m.inc_duplicates();
+        assert!(m
+            .render_prometheus()
+            .contains("rust_queue_duplicates_total 1\n"));
     }
 
     #[test]

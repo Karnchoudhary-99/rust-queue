@@ -216,7 +216,12 @@ impl Server {
             return;
         }
         match (op, resp) {
-            ("enqueue", Response::Enqueued { .. }) => self.metrics.inc_enqueued(),
+            ("enqueue", Response::Enqueued { duplicate, .. }) => {
+                self.metrics.inc_enqueued();
+                if *duplicate {
+                    self.metrics.inc_duplicates();
+                }
+            }
             ("enqueue_many", Response::EnqueuedMany { ids, .. }) => {
                 for _ in ids {
                     self.metrics.inc_enqueued();
