@@ -83,6 +83,23 @@ pub enum Request {
     CancelSchedule { id: String },
     /// List all schedules. Answered by [`Response::Schedules`].
     ListSchedules,
+    /// List dead-lettered tasks in `queue`, oldest first. Read-only:
+    /// an unknown queue lists empty and the queue is not created.
+    /// Answered by [`Response::DeadTasks`].
+    ListDead { queue: String },
+    /// Requeue a dead-lettered task with a fresh retry budget.
+    /// Answered by [`Response::DeadRequeued`], or an error when the
+    /// id is not dead-lettered (or a live task reused the id).
+    RequeueDead { queue: String, id: String },
+    /// Discard one dead-lettered task permanently. Answered by
+    /// [`Response::DeadDiscarded`], or an error when unknown.
+    DiscardDead { queue: String, id: String },
+    /// Drop every dead-lettered task. Answered by
+    /// [`Response::DeadPurged`].
+    PurgeDead { queue: String },
+    /// Drop every task in the queue (queued, claimed, delayed, and
+    /// dead-lettered). Answered by [`Response::QueuePurged`].
+    PurgeQueue { queue: String },
 }
 
 fn default_max_attempts() -> u32 {
@@ -142,6 +159,33 @@ pub enum Response {
     /// All registered schedules, sorted by id.
     Schedules {
         schedules: Vec<Schedule>,
+    },
+    /// Dead-lettered tasks in a queue, oldest first.
+    DeadTasks {
+        queue: String,
+        tasks: Vec<Task>,
+    },
+    /// A dead-lettered task was requeued with a fresh retry budget.
+    DeadRequeued {
+        queue: String,
+        id: String,
+    },
+    /// A dead-lettered task was discarded permanently.
+    DeadDiscarded {
+        queue: String,
+        id: String,
+    },
+    /// The dead-letter list was purged; `count` tasks dropped.
+    DeadPurged {
+        queue: String,
+        count: usize,
+    },
+    /// The whole queue was purged: `live` queued/claimed/delayed
+    /// tasks and `dead` dead-lettered tasks dropped.
+    QueuePurged {
+        queue: String,
+        live: usize,
+        dead: usize,
     },
     Error {
         message: String,
@@ -215,6 +259,23 @@ mod tests {
                 id: "sched-1".into(),
             },
             Request::ListSchedules,
+            Request::ListDead {
+                queue: "emails".into(),
+            },
+            Request::RequeueDead {
+                queue: "emails".into(),
+                id: "t1".into(),
+            },
+            Request::DiscardDead {
+                queue: "emails".into(),
+                id: "t1".into(),
+            },
+            Request::PurgeDead {
+                queue: "emails".into(),
+            },
+            Request::PurgeQueue {
+                queue: "emails".into(),
+            },
         ];
         for req in requests {
             let line = encode_request(&req);
@@ -318,6 +379,27 @@ mod tests {
                 id: "sched-1".into(),
             },
             Response::Schedules { schedules: vec![] },
+            Response::DeadTasks {
+                queue: "q".into(),
+                tasks: vec![sample_task()],
+            },
+            Response::DeadRequeued {
+                queue: "q".into(),
+                id: "t1".into(),
+            },
+            Response::DeadDiscarded {
+                queue: "q".into(),
+                id: "t1".into(),
+            },
+            Response::DeadPurged {
+                queue: "q".into(),
+                count: 2,
+            },
+            Response::QueuePurged {
+                queue: "q".into(),
+                live: 3,
+                dead: 2,
+            },
             Response::Error {
                 message: "boom".into(),
             },
