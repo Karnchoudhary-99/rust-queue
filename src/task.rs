@@ -67,6 +67,17 @@ pub struct Task {
     /// keeps old journals and snapshots decodable.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Client-supplied idempotency key (see
+    /// [`Queue::enqueue_idempotent`](crate::queue::Queue::enqueue_idempotent)).
+    /// Enqueueing a second task with the same key in the same queue
+    /// returns the original task instead of storing a duplicate, so a
+    /// producer that retries after a dropped response cannot
+    /// double-enqueue the same logical work. `None` (the default)
+    /// means "no deduplication". `#[serde(default)]` keeps old
+    /// journals and snapshots (written before this field existed)
+    /// decodable.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
     pub created_at: u64,
 }
 
@@ -89,8 +100,19 @@ impl Task {
             expires_at: 0,
             retry_policy: RetryPolicy::default(),
             depends_on: Vec::new(),
+            idempotency_key: None,
             created_at: 0,
         }
+    }
+
+    /// Attach an idempotency key (see the
+    /// [`idempotency_key`](Self::idempotency_key) field). An empty key
+    /// is treated as no key at all — it must never match another
+    /// task's key, so the builder normalises it to `None`.
+    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.idempotency_key = if key.is_empty() { None } else { Some(key) };
+        self
     }
 
     /// Declare tasks in the same queue that must finish before this
@@ -221,6 +243,25 @@ mod tests {
         .unwrap();
         assert_eq!(t.retry_policy, RetryPolicy::Fixed { delay_secs: 5 });
         assert_eq!(t.retry_policy.delay_for_attempt(1, 0), 5);
+    }
+
+    #[test]
+    fn idempotency_key_builder_stores_key_and_empty_means_none() {
+        let t = task().with_idempotency_key("order-42");
+        assert_eq!(t.idempotency_key.as_deref(), Some("order-42"));
+        let t = task().with_idempotency_key("");
+        assert_eq!(t.idempotency_key, None);
+    }
+
+    #[test]
+    fn old_json_without_idempotency_key_still_decodes() {
+        // Journals/snapshots written before `idempotency_key` existed
+        // must keep loading: the field defaults to no key.
+        let t: Task = serde_json::from_str(
+            r#"{"id":"t1","queue":"q","payload":null,"priority":"Normal","state":"Queued","not_before":0,"attempts":0,"max_attempts":3,"claim_deadline":0,"created_at":0}"#,
+        )
+        .unwrap();
+        assert_eq!(t.idempotency_key, None);
     }
 
     #[test]
