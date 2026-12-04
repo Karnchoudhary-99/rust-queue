@@ -16,6 +16,16 @@ claiming, visibility timeouts, retries with backoff, and dead-lettering.
 - [x] Metrics + admin HTTP endpoints
 - [x] Benchmarks + docs
 
+## Depth (post-roadmap hardening)
+
+The roadmap is complete; the pace rule holds the public flip until
+~Dec 8–10, so the extra days go into depth, not an early flip:
+
+- [x] Dead-letter management (2026-12-04): list / requeue / discard /
+  purge-dead / purge-queue over the wire, on the typed client, and on
+  the `rq` CLI — journaled in durable mode, with a fresh retry budget
+  on requeue. See [docs/dead-letter.md](docs/dead-letter.md).
+
 ## Quick start
 
 ```sh
@@ -94,6 +104,26 @@ curl 127.0.0.1:7879/queues    # JSON queue counts
 Off by default; bind to localhost. See
 [docs/metrics.md](docs/metrics.md) for the counter table, a scrape
 example, and the honest limitations (no auth, counters only).
+
+## Dead-letter management
+
+Tasks that exhaust `max_attempts` land in the dead-letter list. List
+them, requeue one with a fresh retry budget, discard one, or purge
+the list (or the whole queue):
+
+```sh
+rq-server --data-dir ./data &  # durable server on 127.0.0.1:7878
+rq --data-dir ./data dead            # list dead-lettered tasks
+rq --data-dir ./data requeue flaky-1 # try it again, attempts reset
+rq --data-dir ./data purge-dead      # empty the dead-letter list
+```
+
+The same ops exist on the wire (`list_dead`, `requeue_dead`,
+`discard_dead`, `purge_dead`, `purge_queue`) and on the typed
+`Client`. Every admin op is journaled in durable mode, so it survives
+restarts. See [docs/dead-letter.md](docs/dead-letter.md) for the
+semantics and honest limitations (purges are irreversible, no failure
+reason is stored).
 
 ## Benchmarks
 
