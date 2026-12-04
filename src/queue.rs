@@ -26,6 +26,16 @@ impl From<QueueError> for String {
     }
 }
 
+/// The result of an idempotent enqueue (see
+/// [`Queue::enqueue_idempotent`](Queue::enqueue_idempotent)): either a
+/// fresh task landed, or an earlier task with the same idempotency key
+/// already exists — its id is returned and nothing new is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnqueueOutcome {
+    Enqueued,
+    Duplicate(String),
+}
+
 /// A named queue plus its dead-letter queue.
 #[derive(Debug, Default)]
 pub struct Queue {
@@ -144,6 +154,47 @@ impl Queue {
         self.validate_tasks(std::slice::from_ref(&task))?;
         self.tasks.insert(task.id.clone(), task);
         Ok(())
+    }
+
+    /// The task holding `key` in this queue, if any — live (queued,
+    /// claimed, or delayed) or dead-lettered. A key is held until its
+    /// task leaves the queue for good (acknowledged, expired,
+    /// discarded from the dead-letter list, or purged), so a producer
+    /// retry while the original is still around can never create a
+    /// second copy of the same logical work. Empty keys never match
+    /// (see [`Task::with_idempotency_key`](crate::task::Task::with_idempotency_key)).
+    /// The lookup is a linear scan, like [`Queue::claim`](Self::claim)
+    /// — fine for a queue's usual depth, and documented honestly
+    /// rather than hidden behind an index that could drift.
+    pub fn find_by_idempotency_key(&self, key: &str) -> Option<&Task> {
+        if key.is_empty() {
+            return None;
+        }
+        self.tasks
+            .values()
+            .chain(self.dead.iter())
+            .find(|t| t.idempotency_key.as_deref() == Some(key))
+    }
+
+    /// Enqueue a task, deduplicating on its idempotency key: when a
+    /// task carrying the same non-empty key already exists in this
+    /// queue (live or dead-lettered), the existing task's id is
+    /// returned as [`EnqueueOutcome::Duplicate`] and nothing new is
+    /// stored — the retrying producer gets the original id back, so
+    /// it can track the work it already submitted. A task with no key
+    /// behaves exactly like [`Queue::enqueue`](Self::enqueue),
+    /// including its duplicate-id / dependency validation; a
+    /// duplicate id under a *different* key is still rejected.
+    /// The key is scoped to this queue only: the same key in another
+    /// queue is a different operation.
+    pub fn enqueue_idempotent(&mut self, task: Task) -> Result<EnqueueOutcome, QueueError> {
+        if let Some(key) = task.idempotency_key.clone() {
+            if let Some(existing) = self.find_by_idempotency_key(&key) {
+                return Ok(EnqueueOutcome::Duplicate(existing.id.clone()));
+            }
+        }
+        self.enqueue(task)?;
+        Ok(EnqueueOutcome::Enqueued)
     }
 
     /// Enqueue several tasks at once, atomically: either every task
