@@ -372,12 +372,20 @@ impl Server {
                 id,
                 backoff_secs,
             } => match self.store(&mut stores, &queue) {
-                Ok(store) => match store.fail(&id, now, backoff_secs) {
-                    Ok(state) => Response::Failed { queue, id, state },
-                    Err(e) => Response::Error {
-                        message: e.to_string(),
-                    },
-                },
+                Ok(store) => {
+                    // An explicit backoff overrides the task's policy
+                    // for this one failure; None means "use the policy".
+                    let result = match backoff_secs {
+                        Some(backoff) => store.fail(&id, now, backoff),
+                        None => store.fail_with_policy(&id, now),
+                    };
+                    match result {
+                        Ok(state) => Response::Failed { queue, id, state },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 Err(e) => Response::Error {
                     message: e.to_string(),
                 },
@@ -416,6 +424,7 @@ impl Server {
                 payload,
                 priority,
                 max_attempts,
+                retry_policy,
                 interval_secs,
             } => {
                 if !valid_queue_name(&queue) {
@@ -425,11 +434,12 @@ impl Server {
                 }
                 let result = {
                     let mut schedules = self.schedules.lock().unwrap_or_else(|e| e.into_inner());
-                    schedules.add(
+                    schedules.add_with_policy(
                         queue.clone(),
                         payload,
                         priority,
                         max_attempts,
+                        retry_policy.unwrap_or_default(),
                         interval_secs,
                         now,
                     )

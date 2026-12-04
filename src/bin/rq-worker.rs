@@ -39,11 +39,11 @@ struct Args {
     max_tasks: Option<usize>,
     poll_ms: u64,
     visibility_timeout_secs: u64,
-    backoff_secs: u64,
+    backoff_secs: Option<u64>,
 }
 
 fn usage() -> String {
-    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff 5]".to_string()
+    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy".to_string()
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -56,7 +56,7 @@ fn parse_args() -> Result<Args, String> {
         max_tasks: None,
         poll_ms: 500,
         visibility_timeout_secs: 30,
-        backoff_secs: 5,
+        backoff_secs: None,
     };
     let mut i = 0;
     while i < raw.len() {
@@ -95,7 +95,7 @@ fn parse_args() -> Result<Args, String> {
             "--backoff" => {
                 i += 1;
                 let v = raw.get(i).ok_or("--backoff needs seconds")?;
-                args.backoff_secs = v.parse().map_err(|_| "--backoff needs seconds")?;
+                args.backoff_secs = Some(v.parse().map_err(|_| "--backoff needs seconds")?);
             }
             "--help" | "-h" => {
                 println!("{}", usage());

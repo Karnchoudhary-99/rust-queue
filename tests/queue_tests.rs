@@ -97,6 +97,85 @@ fn fail_retries_with_backoff_then_dead_letters() {
 }
 
 #[test]
+fn fail_with_policy_grows_exponential_delay() {
+    use rust_queue::RetryPolicy;
+    let mut q = Queue::new("q");
+    let t = task("a")
+        .with_max_attempts(10)
+        .with_retry_policy(RetryPolicy::Exponential {
+            base_secs: 5,
+            factor: 2,
+            max_secs: 60,
+        });
+    q.enqueue(t).unwrap();
+    // Attempt 1 fails -> 5s; attempt 2 -> 10s; attempt 3 -> 20s.
+    let mut now = 100;
+    for expected_delay in [5u64, 10, 20] {
+        let claimed = q.claim(now, 30).unwrap();
+        assert_eq!(
+            q.fail_with_policy(&claimed.task.id, now).unwrap(),
+            TaskState::Queued
+        );
+        assert_eq!(q.get("a").unwrap().not_before, now + expected_delay);
+        assert!(q.claim(now, 30).is_none());
+        now += expected_delay;
+    }
+    // Attempt 4 -> 40s; attempt 5 would be 80s but caps at 60s.
+    let claimed = q.claim(now, 30).unwrap();
+    assert_eq!(
+        q.fail_with_policy(&claimed.task.id, now).unwrap(),
+        TaskState::Queued
+    );
+    assert_eq!(q.get("a").unwrap().not_before, now + 40);
+    now += 40;
+    let claimed = q.claim(now, 30).unwrap();
+    assert_eq!(
+        q.fail_with_policy(&claimed.task.id, now).unwrap(),
+        TaskState::Queued
+    );
+    assert_eq!(q.get("a").unwrap().not_before, now + 60);
+}
+
+#[test]
+fn fail_with_policy_uses_default_fixed_five() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a").with_max_attempts(2)).unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    assert_eq!(
+        q.fail_with_policy(&claimed.task.id, 100).unwrap(),
+        TaskState::Queued
+    );
+    assert_eq!(q.get("a").unwrap().not_before, 105);
+}
+
+#[test]
+fn fail_with_policy_jittered_delay_stays_in_bounds() {
+    use rust_queue::RetryPolicy;
+    let mut q = Queue::new("q");
+    let t = task("a")
+        .with_max_attempts(2)
+        .with_retry_policy(RetryPolicy::Jittered {
+            inner: Box::new(RetryPolicy::Fixed { delay_secs: 100 }),
+        });
+    q.enqueue(t).unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    assert_eq!(
+        q.fail_with_policy(&claimed.task.id, 100).unwrap(),
+        TaskState::Queued
+    );
+    let not_before = q.get("a").unwrap().not_before;
+    assert!((150..200).contains(&not_before), "got {not_before}");
+}
+
+#[test]
+fn fail_with_policy_rejects_unknown_and_unclaimed() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    assert!(q.fail_with_policy("missing", 100).is_err());
+    assert!(q.fail_with_policy("a", 100).is_err()); // not claimed yet
+}
+
+#[test]
 fn task_json_round_trip() {
     let t = task("a").with_priority(Priority::High);
     let s = serde_json::to_string(&t).unwrap();

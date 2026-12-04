@@ -94,6 +94,58 @@ fn client_fail_retries_then_dead_letters() {
 }
 
 #[test]
+fn client_fail_with_policy_uses_task_retry_policy() {
+    use rust_queue::RetryPolicy;
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client
+        .enqueue(
+            "q",
+            task("flaky")
+                .with_max_attempts(3)
+                .with_retry_policy(RetryPolicy::Exponential {
+                    base_secs: 1,
+                    factor: 2,
+                    max_secs: 0,
+                }),
+        )
+        .expect("enqueue");
+
+    // First failure: policy says 1s (attempt 1: 1 * 2^0).
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    let state = client
+        .fail_with_policy("q", &claimed.task.id)
+        .expect("fail");
+    assert_eq!(state, TaskState::Queued);
+    assert!(client.claim("q", 30).expect("claim").is_none());
+    let status = client.status("q").expect("status");
+    assert_eq!(status.delayed, 1);
+
+    // After 1s the task is claimable again; the second failure
+    // waits 2s (attempt 2: 1 * 2^1).
+    thread::sleep(Duration::from_millis(1100));
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    let state = client
+        .fail_with_policy("q", &claimed.task.id)
+        .expect("fail");
+    assert_eq!(state, TaskState::Queued);
+    assert!(client.claim("q", 30).expect("claim").is_none());
+    thread::sleep(Duration::from_millis(2100));
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    client.ack("q", &claimed.task.id).expect("ack");
+
+    // An explicit backoff still overrides the policy: fail with 0
+    // on a fresh task and it is claimable immediately.
+    client
+        .enqueue("q", task("override").with_max_attempts(2))
+        .expect("enqueue");
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    let state = client.fail("q", &claimed.task.id, 0).expect("fail");
+    assert_eq!(state, TaskState::Queued);
+    assert!(client.claim("q", 30).expect("claim").is_some());
+}
+
+#[test]
 fn client_connect_to_nothing_is_io_error() {
     // Port 1 on loopback refuses connections; a fast failure, not a hang.
     let err = Client::connect_timeout("127.0.0.1:1", Duration::from_secs(2)).unwrap_err();
@@ -150,7 +202,7 @@ fn worker_fails_and_dead_letters_after_max_attempts() {
     let config = WorkerConfig {
         queue: "jobs".to_string(),
         poll_interval: Duration::from_millis(10),
-        backoff_secs: 0,
+        backoff_secs: Some(0),
         max_tasks: Some(1),
         ..WorkerConfig::default()
     };

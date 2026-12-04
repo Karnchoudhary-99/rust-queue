@@ -175,7 +175,7 @@ fn fail_retries_then_dead_letters() {
     let failed = client.request(&Request::Fail {
         queue: "q".into(),
         id: "t1".into(),
-        backoff_secs: 0,
+        backoff_secs: Some(0),
     });
     assert!(matches!(
         failed,
@@ -436,6 +436,41 @@ fn delayed_task_is_not_claimable_until_its_time() {
 }
 
 #[test]
+fn schedule_with_policy_fires_tasks_carrying_it() {
+    use rust_queue::RetryPolicy;
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let policy = RetryPolicy::Linear {
+        base_secs: 10,
+        step_secs: 5,
+        max_secs: 60,
+    };
+    let scheduled = client.request(&Request::Schedule {
+        queue: "reports".into(),
+        payload: serde_json::json!({"job": "nightly"}),
+        priority: Priority::Normal,
+        max_attempts: 3,
+        retry_policy: Some(policy.clone()),
+        interval_secs: 3600,
+    });
+    let id = match scheduled {
+        Response::Scheduled { id, .. } => id,
+        other => panic!("schedule failed: {other:?}"),
+    };
+    let listed = client.request(&Request::ListSchedules);
+    match listed {
+        Response::Schedules { schedules } => {
+            assert_eq!(schedules.len(), 1);
+            assert_eq!(schedules[0].id, id);
+            assert_eq!(schedules[0].retry_policy, policy);
+            // A fired task carries the same policy.
+            assert_eq!(schedules[0].fired_task(1).retry_policy, policy);
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+}
+
+#[test]
 fn schedule_fires_recurring_tasks_and_cancel_stops_it() {
     let server = Server::in_memory();
     server.start_scheduler();
@@ -446,6 +481,7 @@ fn schedule_fires_recurring_tasks_and_cancel_stops_it() {
         payload: serde_json::json!({"job": "tick"}),
         priority: Priority::Normal,
         max_attempts: 3,
+        retry_policy: None,
         interval_secs: 1,
     });
     let id = match scheduled {
@@ -512,6 +548,7 @@ fn schedule_validation_errors() {
         payload: serde_json::json!({}),
         priority: Priority::Normal,
         max_attempts: 3,
+        retry_policy: None,
         interval_secs: 0,
     });
     assert!(matches!(zero, Response::Error { .. }));
@@ -520,6 +557,7 @@ fn schedule_validation_errors() {
         payload: serde_json::json!({}),
         priority: Priority::Normal,
         max_attempts: 3,
+        retry_policy: None,
         interval_secs: 60,
     });
     assert!(matches!(bad_queue, Response::Error { .. }));
@@ -539,6 +577,7 @@ fn schedules_survive_durable_restart() {
         payload: serde_json::json!({"job": "report"}),
         priority: Priority::High,
         max_attempts: 2,
+        retry_policy: None,
         interval_secs: 3600,
     });
     assert!(matches!(scheduled, Response::Scheduled { .. }));
@@ -583,7 +622,7 @@ fn server_metrics_count_handled_requests() {
     let failed = server.handle(Request::Fail {
         queue: "q".into(),
         id: "t1".into(),
-        backoff_secs: 0,
+        backoff_secs: Some(0),
     });
     assert!(matches!(
         failed,
@@ -623,6 +662,7 @@ fn server_metrics_count_handled_requests() {
             payload: serde_json::json!({}),
             priority: Priority::Normal,
             max_attempts: 3,
+            retry_policy: None,
             interval_secs: 60,
         }),
         Response::Scheduled { .. }
@@ -749,7 +789,7 @@ fn dead_letter(client: &mut Client, id: &str) {
     let failed = client.request(&Request::Fail {
         queue: "jobs".into(),
         id: claimed_id,
-        backoff_secs: 0,
+        backoff_secs: Some(0),
     });
     assert!(matches!(
         failed,
@@ -800,7 +840,7 @@ fn dead_letter_admin_over_tcp() {
     let failed = client.request(&Request::Fail {
         queue: "jobs".into(),
         id: "flaky".into(),
-        backoff_secs: 0,
+        backoff_secs: Some(0),
     });
     assert!(matches!(
         failed,

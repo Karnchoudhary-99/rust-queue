@@ -12,6 +12,7 @@
 //! at the next sweep and its `next_run_at` jumps forward past the
 //! missed slots. A schedule that fires while the server is down does
 //! not produce a burst of catch-up tasks on restart.
+use crate::retry::RetryPolicy;
 use crate::task::{Priority, Task};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -39,6 +40,10 @@ pub struct Schedule {
     pub payload: serde_json::Value,
     pub priority: Priority,
     pub max_attempts: u32,
+    /// Retry policy every fired task carries. `#[serde(default)]`
+    /// keeps schedules saved before this field existed loadable.
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
     /// Seconds between firings.
     pub interval_secs: u64,
     /// Epoch second of the next firing.
@@ -59,6 +64,7 @@ impl Schedule {
         )
         .with_priority(self.priority)
         .with_max_attempts(self.max_attempts)
+        .with_retry_policy(self.retry_policy.clone())
     }
 }
 
@@ -76,12 +82,40 @@ impl ScheduleRegistry {
 
     /// Register a new schedule. The first firing is `interval_secs`
     /// after `now` — a schedule never fires immediately on creation.
+    /// Fired tasks use the default fixed 5-second retry policy; use
+    /// [`ScheduleRegistry::add_with_policy`] to choose one.
     pub fn add(
         &mut self,
         queue: impl Into<String>,
         payload: serde_json::Value,
         priority: Priority,
         max_attempts: u32,
+        interval_secs: u64,
+        now: u64,
+    ) -> Result<Schedule, ScheduleError> {
+        self.add_with_policy(
+            queue,
+            payload,
+            priority,
+            max_attempts,
+            RetryPolicy::default(),
+            interval_secs,
+            now,
+        )
+    }
+
+    /// Register a new schedule whose fired tasks carry `retry_policy`.
+    /// Eight arguments is over clippy's default limit, but this is a
+    /// flat template constructor — one field per schedule attribute —
+    /// and splitting it would only move the same fields elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_with_policy(
+        &mut self,
+        queue: impl Into<String>,
+        payload: serde_json::Value,
+        priority: Priority,
+        max_attempts: u32,
+        retry_policy: RetryPolicy,
         interval_secs: u64,
         now: u64,
     ) -> Result<Schedule, ScheduleError> {
@@ -95,6 +129,7 @@ impl ScheduleRegistry {
             payload,
             priority,
             max_attempts: max_attempts.max(1),
+            retry_policy,
             interval_secs,
             next_run_at: now + interval_secs,
             runs: 0,
@@ -226,6 +261,37 @@ mod tests {
             .add("q", serde_json::json!({}), Priority::Normal, 3, 0, 1000)
             .unwrap_err();
         assert!(matches!(err, ScheduleError::IntervalTooSmall(0)));
+    }
+
+    #[test]
+    fn fired_task_carries_schedule_retry_policy() {
+        use crate::retry::RetryPolicy;
+        let mut reg = registry();
+        let policy = RetryPolicy::Exponential {
+            base_secs: 5,
+            factor: 2,
+            max_secs: 300,
+        };
+        let schedule = reg
+            .add_with_policy(
+                "q",
+                serde_json::json!({"job": "x"}),
+                Priority::Normal,
+                3,
+                policy.clone(),
+                10,
+                1000,
+            )
+            .unwrap();
+        assert_eq!(schedule.fired_task(1).retry_policy, policy);
+        // add() defaults to the fixed 5s policy.
+        let plain = reg
+            .add("q", serde_json::json!({}), Priority::Normal, 3, 10, 1000)
+            .unwrap();
+        assert_eq!(
+            plain.fired_task(1).retry_policy,
+            RetryPolicy::Fixed { delay_secs: 5 }
+        );
     }
 
     #[test]

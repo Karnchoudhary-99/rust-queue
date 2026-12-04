@@ -14,8 +14,10 @@
 //! rq --data-dir ./data purge         # drop every task in the queue
 //! rq --data-dir ./data expire       # drop tasks whose TTL has passed
 //! rq chain                           # in-memory demo: extract -> transform -> load
+//! rq retry exponential:5:2:300       # in-memory demo: fail one task repeatedly,
+//!                                    # printing the growing retry delay
 //! ```
-use rust_queue::{PersistentQueue, Priority, Queue, QueueStore, Task};
+use rust_queue::{PersistentQueue, Priority, Queue, QueueStore, RetryPolicy, Task};
 use std::env;
 use std::process::ExitCode;
 
@@ -68,6 +70,16 @@ fn run() -> Result<(), String> {
     // each step depends on the previous one.
     if command.as_deref() == Some("chain") {
         return chain_demo(now);
+    }
+
+    // The retry demo runs on a fresh in-memory queue: one task with
+    // the given retry policy, failed until it dead-letters, printing
+    // each computed delay so the policy is visible.
+    if command.as_deref() == Some("retry") {
+        let spec = command_arg
+            .as_deref()
+            .ok_or("retry needs a policy spec, e.g. rq retry exponential:5:2:300")?;
+        return retry_demo(now, RetryPolicy::parse(spec).map_err(|e| e.to_string())?);
     }
 
     match data_dir {
@@ -200,6 +212,47 @@ fn run_admin(
         }
         other => Err(format!("unknown command: {other}")),
     }
+}
+
+fn retry_demo(mut now: u64, policy: RetryPolicy) -> Result<(), String> {
+    let mut q = Queue::new("retry-demo");
+    let task = Task::new("flaky", "retry-demo", serde_json::json!({"job": "flaky"}))
+        .with_max_attempts(5)
+        .with_retry_policy(policy.clone());
+    q.enqueue(task).map_err(|e| e.to_string())?;
+    println!("policy: {policy}");
+    loop {
+        let Some(claimed) = q.claim(now, 30) else {
+            // Still in backoff: jump to the next claimable instant.
+            now = q.get("flaky").map(|t| t.not_before).unwrap_or(now + 1);
+            continue;
+        };
+        let state = q
+            .fail_with_policy(&claimed.task.id, now)
+            .map_err(|e| e.to_string())?;
+        let t = q.get("flaky");
+        match state {
+            rust_queue::TaskState::Queued => {
+                let not_before = t.map(|t| t.not_before).unwrap_or(now);
+                println!(
+                    "attempt {} failed: next claimable at {} (delay {}s)",
+                    claimed.task.attempts,
+                    not_before,
+                    not_before - now
+                );
+                now = not_before;
+            }
+            rust_queue::TaskState::Dead => {
+                println!(
+                    "attempt {} failed: dead-lettered after {} attempts",
+                    claimed.task.attempts, claimed.task.attempts
+                );
+                break;
+            }
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 fn chain_demo(now: u64) -> Result<(), String> {

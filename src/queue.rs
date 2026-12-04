@@ -284,6 +284,28 @@ impl Queue {
         }
     }
 
+    /// Fail a claimed task using the task's own retry policy for the
+    /// backoff: the delay is evaluated from `attempts` (already
+    /// incremented by the claim), so an exponential policy grows
+    /// across retries. An explicit backoff (see [`Queue::fail`])
+    /// always wins when the caller passes one; this is the default
+    /// when it does not. Dead-lettering at `max_attempts` is
+    /// unchanged.
+    pub fn fail_with_policy(&mut self, id: &str, now: u64) -> Result<TaskState, QueueError> {
+        let backoff_secs = {
+            let task = self
+                .tasks
+                .get(id)
+                .ok_or_else(|| QueueError::NotFound(id.into()))?;
+            if task.state != TaskState::Claimed {
+                return Err(QueueError::NotClaimed(id.into()));
+            }
+            task.retry_policy
+                .delay_for_attempt(task.attempts, crate::retry::seed_for(&task.id))
+        };
+        self.fail(id, now, backoff_secs)
+    }
+
     /// Return expired claims to the queued state.
     pub fn requeue_expired(&mut self, now: u64) -> usize {
         let mut n = 0;

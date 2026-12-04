@@ -40,6 +40,15 @@ The roadmap is complete; the pace rule holds the public flip until
   (wire, typed client, admin `/metrics` gauge and `/queues`). No
   new journal record — chains survive restarts and checkpoints.
   See [docs/task-dependencies.md](docs/task-dependencies.md).
+- [x] Retry / backoff policies (2026-12-04): per-task `retry_policy` —
+  fixed, linear, exponential, and jittered (deterministic, factor in
+  [0.5, 1.0)) — evaluated from `attempts` on every failure; the wire
+  `fail` op's `backoff_secs` is now optional and overrides the policy
+  for one failure only, and the worker uses the policy unless
+  `--backoff` is given. Schedules can set a policy for fired tasks.
+  Policies survive restarts and journal replay. Try
+  `cargo run --bin rq -- retry exponential:5:2:300`.
+  See [docs/retry-policies.md](docs/retry-policies.md).
 
 ## Quick start
 
@@ -208,5 +217,7 @@ Nagle + delayed-ACK interaction. Full table and caveats in
 - A task is claimed with a **visibility timeout**: if the worker does not
   `ack` before the deadline, the task returns to the queue.
 - Failed tasks retry with backoff until `max_attempts`, then move to the
-  dead-letter queue.
+  dead-letter queue. The backoff is per-task: fixed, linear,
+  exponential, or jittered — see
+  [docs/retry-policies.md](docs/retry-policies.md).
 - Within a priority, tasks are claimed FIFO by creation time.

@@ -174,6 +174,43 @@ fn failed_task_retries_with_backoff_then_dead_letters_across_reopens() {
 }
 
 #[test]
+fn fail_with_policy_delay_survives_reopen_and_replay() {
+    use rust_queue::RetryPolicy;
+    let dir = tmpdir("pq-policy");
+    let mut t1 = demo_task("t1");
+    t1.max_attempts = 3;
+    t1.retry_policy = RetryPolicy::Exponential {
+        base_secs: 10,
+        factor: 2,
+        max_secs: 0,
+    };
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(t1).unwrap();
+        let claimed = pq.claim(1_000, 30).unwrap().unwrap();
+        let state = pq.fail_with_policy(&claimed.task.id, 1_000).unwrap();
+        assert_eq!(state, TaskState::Queued);
+    } // "crash": drop without checkpoint — journal must replay the delay
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert!(pq.claim(1_005, 30).unwrap().is_none()); // 10s backoff
+    let claimed = pq.claim(1_011, 30).unwrap().unwrap();
+    assert_eq!(claimed.task.attempts, 2);
+    // Second failure: 10 * 2 = 20s, and the policy itself survived.
+    assert_eq!(
+        claimed.task.retry_policy,
+        RetryPolicy::Exponential {
+            base_secs: 10,
+            factor: 2,
+            max_secs: 0,
+        }
+    );
+    let state = pq.fail_with_policy(&claimed.task.id, 1_011).unwrap();
+    assert_eq!(state, TaskState::Queued);
+    assert_eq!(pq.queue().get("t1").unwrap().not_before, 1_031);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn duplicate_enqueue_rejected_after_reopen() {
     let dir = tmpdir("pq-dup");
     {
