@@ -7,8 +7,13 @@
 //! rq --data-dir ./data claim  # claim + ack one from the durable queue
 //! rq --data-dir ./data status # show queued / dead counts
 //! rq --data-dir ./data checkpoint  # snapshot + truncate the journal
+//! rq --data-dir ./data dead   # list dead-lettered tasks
+//! rq --data-dir ./data requeue <id>  # requeue a dead task (fresh attempts)
+//! rq --data-dir ./data discard <id>  # drop one dead task permanently
+//! rq --data-dir ./data purge-dead    # drop all dead-lettered tasks
+//! rq --data-dir ./data purge         # drop every task in the queue
 //! ```
-use rust_queue::{PersistentQueue, Priority, Queue, Task};
+use rust_queue::{PersistentQueue, Priority, Queue, QueueStore, Task};
 use std::env;
 use std::process::ExitCode;
 
@@ -35,6 +40,7 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut data_dir: Option<String> = None;
     let mut command: Option<String> = None;
+    let mut command_arg: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -43,10 +49,13 @@ fn run() -> Result<(), String> {
                 data_dir = Some(args.get(i).ok_or("--data-dir needs a path")?.clone());
             }
             other => {
-                if command.is_some() {
+                if command.is_none() {
+                    command = Some(other.to_string());
+                } else if command_arg.is_none() {
+                    command_arg = Some(other.to_string());
+                } else {
                     return Err(format!("unexpected argument: {other}"));
                 }
-                command = Some(other.to_string());
             }
         }
         i += 1;
@@ -60,10 +69,14 @@ fn run() -> Result<(), String> {
                 q.enqueue(task).map_err(|e| e.to_string())?;
             }
             println!("queued: {} tasks", q.len());
-            if command.as_deref() == Some("claim") {
-                claim_in_memory(&mut q, now);
+            match command.as_deref() {
+                None => Ok(()),
+                Some("claim") => {
+                    claim_in_memory(&mut q, now);
+                    Ok(())
+                }
+                Some(cmd) => run_admin(&mut q, cmd, command_arg.as_deref()),
             }
-            Ok(())
         }
         Some(dir) => {
             let mut pq = PersistentQueue::open(&dir, "demo").map_err(|e| e.to_string())?;
@@ -96,6 +109,7 @@ fn run() -> Result<(), String> {
                     } else {
                         println!("nothing to claim");
                     }
+                    Ok(())
                 }
                 Some("status") => {
                     println!(
@@ -103,16 +117,66 @@ fn run() -> Result<(), String> {
                         pq.queue().len(),
                         pq.queue().dead_len()
                     );
+                    Ok(())
                 }
                 Some("checkpoint") => {
                     pq.checkpoint().map_err(|e| e.to_string())?;
                     println!("checkpoint written; journal truncated");
+                    Ok(())
                 }
-                Some(other) => return Err(format!("unknown command: {other}")),
-                None => {}
+                Some(cmd) => run_admin(&mut pq, cmd, command_arg.as_deref()),
+                None => Ok(()),
+            }
+        }
+    }
+}
+
+/// Dead-letter admin commands, shared by the in-memory and durable
+/// modes: both backends implement [`QueueStore`], so one match covers
+/// both. Unknown commands are an error; unknown task ids are an error
+/// from the store.
+fn run_admin(store: &mut dyn QueueStore, command: &str, arg: Option<&str>) -> Result<(), String> {
+    match command {
+        "dead" => {
+            let dead = store.dead_tasks();
+            if dead.is_empty() {
+                println!("no dead-lettered tasks");
+            } else {
+                for task in &dead {
+                    println!(
+                        "{} attempts={}/{} payload={}",
+                        task.id, task.attempts, task.max_attempts, task.payload
+                    );
+                }
             }
             Ok(())
         }
+        "requeue" => {
+            let id = arg.ok_or("requeue needs a task id")?;
+            let task = store.requeue_dead(id).map_err(|e| e.to_string())?;
+            println!(
+                "requeued {} (attempts reset to 0, {} max)",
+                task.id, task.max_attempts
+            );
+            Ok(())
+        }
+        "discard" => {
+            let id = arg.ok_or("discard needs a task id")?;
+            let task = store.discard_dead(id).map_err(|e| e.to_string())?;
+            println!("discarded dead task {}", task.id);
+            Ok(())
+        }
+        "purge-dead" => {
+            let n = store.purge_dead().map_err(|e| e.to_string())?;
+            println!("purged {n} dead-lettered task(s)");
+            Ok(())
+        }
+        "purge" => {
+            let (live, dead) = store.purge().map_err(|e| e.to_string())?;
+            println!("purged {live} live and {dead} dead task(s)");
+            Ok(())
+        }
+        other => Err(format!("unknown command: {other}")),
     }
 }
 
