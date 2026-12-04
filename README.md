@@ -49,6 +49,15 @@ The roadmap is complete; the pace rule holds the public flip until
   Policies survive restarts and journal replay. Try
   `cargo run --bin rq -- retry exponential:5:2:300`.
   See [docs/retry-policies.md](docs/retry-policies.md).
+- [x] Idempotency keys (2026-12-04): per-task `idempotency_key` —
+  enqueueing a second task with the same key in the same queue returns
+  the original task's id (`duplicate: true` on the wire) and stores
+  nothing new; the key is held while the task is live or
+  dead-lettered, and released on ack, expiry, discard, or purge.
+  Duplicates write no journal record and are counted as
+  `rust_queue_duplicates_total`. Try
+  `cargo run --bin rq -- idem order-42`.
+  See [docs/idempotency.md](docs/idempotency.md).
 
 ## Quick start
 
@@ -186,6 +195,24 @@ See [docs/task-dependencies.md](docs/task-dependencies.md) for the
 semantics and honest limitations (no conditional branching, no
 dependency timeout — combine with a TTL if a step must not wait
 forever).
+
+## Idempotency keys
+
+A producer that retries after a dropped response must not double-enqueue
+the same logical work. Attach a key with
+`Task::with_idempotency_key("order-42")`: a second enqueue with the same
+key in the same queue returns the original task's id and stores nothing
+new (`duplicate: true` in the `enqueued` response, `Client::enqueue_idempotent`
+returns `(id, was_duplicate)`). The key is held while the task is live
+or dead-lettered, and released on ack, expiry, discard, or purge.
+
+```sh
+cargo run --bin rq -- idem order-42  # demo: retry returns the original id
+```
+
+See [docs/idempotency.md](docs/idempotency.md) for the semantics and
+honest limitations (linear-scan lookup, keys not retained after the task
+is gone, `enqueue_many` does not deduplicate).
 
 ## Benchmarks
 
