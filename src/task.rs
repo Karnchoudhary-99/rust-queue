@@ -36,6 +36,16 @@ pub struct Task {
     pub max_attempts: u32,
     /// Epoch second the current claim expires (0 = not claimed).
     pub claim_deadline: u64,
+    /// Absolute epoch second after which the task is stale and must
+    /// never be claimed (0 = no expiry). Set with
+    /// [`Task::with_ttl`](Self::with_ttl). The expiry sweep
+    /// ([`Queue::expire`](crate::queue::Queue::expire)) removes
+    /// expired tasks; [`Task::is_ready`](Self::is_ready) already
+    /// refuses them, so an expired task can never be claimed even
+    /// between sweeps. `#[serde(default)]` keeps old journals and
+    /// snapshots (written before this field existed) decodable.
+    #[serde(default)]
+    pub expires_at: u64,
     pub created_at: u64,
 }
 
@@ -55,6 +65,7 @@ impl Task {
             attempts: 0,
             max_attempts: 3,
             claim_deadline: 0,
+            expires_at: 0,
             created_at: 0,
         }
     }
@@ -74,6 +85,26 @@ impl Task {
         self
     }
 
+    /// Set a time-to-live, in seconds from `now`: the task expires
+    /// at `now + ttl_secs` and is dropped by the expiry sweep after
+    /// that. A `ttl_secs` of 0 means "never expires".
+    pub fn with_ttl(mut self, now: u64, ttl_secs: u64) -> Self {
+        self.expires_at = if ttl_secs == 0 { 0 } else { now + ttl_secs };
+        self
+    }
+
+    /// Set the absolute expiry epoch second directly (0 = never).
+    pub fn with_expires_at(mut self, expires_at: u64) -> Self {
+        self.expires_at = expires_at;
+        self
+    }
+
+    /// True when the task has passed its expiry time. A task with
+    /// `expires_at == 0` never expires.
+    pub fn is_expired(&self, now: u64) -> bool {
+        self.expires_at != 0 && self.expires_at <= now
+    }
+
     /// Reset a dead-lettered task for another round of attempts:
     /// queued, fresh attempt budget (`attempts` back to 0,
     /// `max_attempts` kept), claimable immediately. Used by
@@ -88,8 +119,53 @@ impl Task {
         self
     }
 
-    /// True when the task is claimable right now.
+    /// True when the task is claimable right now. An expired task is
+    /// never ready, even before the expiry sweep removes it.
     pub fn is_ready(&self, now: u64) -> bool {
-        self.state == TaskState::Queued && self.not_before <= now
+        self.state == TaskState::Queued && self.not_before <= now && !self.is_expired(now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task() -> Task {
+        Task::new("t1", "q", serde_json::json!({"job": "x"}))
+    }
+
+    #[test]
+    fn ttl_sets_absolute_expiry() {
+        let t = task().with_ttl(1000, 60);
+        assert_eq!(t.expires_at, 1060);
+        assert!(!t.is_expired(1059));
+        assert!(t.is_expired(1060));
+        assert!(t.is_expired(2000));
+    }
+
+    #[test]
+    fn zero_ttl_never_expires() {
+        let t = task().with_ttl(1000, 0);
+        assert_eq!(t.expires_at, 0);
+        assert!(!t.is_expired(u64::MAX));
+    }
+
+    #[test]
+    fn expired_task_is_never_ready() {
+        let t = task().with_expires_at(100);
+        assert!(t.is_ready(99));
+        assert!(!t.is_ready(100));
+    }
+
+    #[test]
+    fn old_json_without_expires_at_still_decodes() {
+        // Journals/snapshots written before `expires_at` existed must
+        // keep loading: the field defaults to 0 (never expires).
+        let t: Task = serde_json::from_str(
+            r#"{"id":"t1","queue":"q","payload":null,"priority":"Normal","state":"Queued","not_before":0,"attempts":0,"max_attempts":3,"claim_deadline":0,"created_at":0}"#,
+        )
+        .unwrap();
+        assert_eq!(t.expires_at, 0);
+        assert!(!t.is_expired(u64::MAX));
     }
 }
