@@ -6,7 +6,7 @@
 //! the seam: the server talks to `dyn QueueStore` and never learns which
 //! backend a queue uses.
 use crate::persist::{PersistError, PersistentQueue};
-use crate::queue::{ClaimedTask, Queue, QueueError};
+use crate::queue::{ClaimedTask, EnqueueOutcome, Queue, QueueError};
 use crate::task::{Task, TaskState};
 
 /// Per-queue depth snapshot: `(queued, claimed, delayed, waiting, dead)`.
@@ -26,6 +26,12 @@ pub trait QueueStore: Send {
     fn name(&self) -> &str;
 
     fn enqueue(&mut self, task: Task) -> Result<(), StoreError>;
+
+    /// Idempotent enqueue: returns [`EnqueueOutcome`] — `Enqueued`
+    /// for a fresh task, `Duplicate(id)` when a task with the same
+    /// idempotency key already exists (nothing new is stored). See
+    /// [`Queue::enqueue_idempotent`](crate::queue::Queue::enqueue_idempotent).
+    fn enqueue_idempotent(&mut self, task: Task) -> Result<EnqueueOutcome, StoreError>;
 
     /// Enqueue several tasks atomically (all or none).
     fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), StoreError>;
@@ -106,6 +112,10 @@ impl QueueStore for Queue {
         Ok(Queue::enqueue(self, task)?)
     }
 
+    fn enqueue_idempotent(&mut self, task: Task) -> Result<EnqueueOutcome, StoreError> {
+        Ok(Queue::enqueue_idempotent(self, task)?)
+    }
+
     fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), StoreError> {
         Ok(Queue::enqueue_many(self, tasks)?)
     }
@@ -175,6 +185,10 @@ impl QueueStore for PersistentQueue {
 
     fn enqueue(&mut self, task: Task) -> Result<(), StoreError> {
         Ok(PersistentQueue::enqueue(self, task)?)
+    }
+
+    fn enqueue_idempotent(&mut self, task: Task) -> Result<EnqueueOutcome, StoreError> {
+        Ok(PersistentQueue::enqueue_idempotent(self, task)?)
     }
 
     fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), StoreError> {
