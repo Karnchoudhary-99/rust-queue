@@ -20,6 +20,7 @@
 //! [`MAX_LINE_BYTES`]): a bad request yields
 //! `{"op":"error","message":"..."}` and the next line is read normally.
 use crate::queue::ClaimedTask;
+use crate::retry::RetryPolicy;
 use crate::schedule::Schedule;
 use crate::task::{Task, TaskState};
 use serde::{Deserialize, Serialize};
@@ -88,18 +89,23 @@ pub enum Request {
     /// Acknowledge a claimed task (it is done and removed).
     Ack { queue: String, id: String },
     /// Fail a claimed task: retry with backoff, or dead-letter it once
-    /// `max_attempts` is reached.
+    /// `max_attempts` is reached. When `backoff_secs` is `None` (the
+    /// default when omitted) the server uses the task's own retry
+    /// policy for the delay; an explicit value overrides the policy
+    /// for this one failure only.
     Fail {
         queue: String,
         id: String,
-        #[serde(default = "default_backoff")]
-        backoff_secs: u64,
+        #[serde(default)]
+        backoff_secs: Option<u64>,
     },
     /// Queue depth and dead-letter counts.
     Status { queue: String },
     /// Register a recurring job: every `interval_secs` seconds the
     /// server enqueues a fresh task with `payload` into `queue`.
-    /// Answered by [`Response::Scheduled`].
+    /// Answered by [`Response::Scheduled`]. When `retry_policy` is
+    /// given, every fired task carries it; otherwise fired tasks use
+    /// the default fixed 5-second backoff.
     Schedule {
         queue: String,
         payload: serde_json::Value,
@@ -107,6 +113,8 @@ pub enum Request {
         priority: crate::task::Priority,
         #[serde(default = "default_max_attempts")]
         max_attempts: u32,
+        #[serde(default)]
+        retry_policy: Option<RetryPolicy>,
         interval_secs: u64,
     },
     /// Cancel a schedule by id. Answered by
@@ -139,10 +147,6 @@ fn default_max_attempts() -> u32 {
 
 fn default_visibility_timeout() -> u64 {
     30
-}
-
-fn default_backoff() -> u64 {
-    5
 }
 
 /// A server response: one JSON object per line.
@@ -308,7 +312,12 @@ mod tests {
             Request::Fail {
                 queue: "emails".into(),
                 id: "t1".into(),
-                backoff_secs: 10,
+                backoff_secs: Some(10),
+            },
+            Request::Fail {
+                queue: "emails".into(),
+                id: "t1".into(),
+                backoff_secs: None,
             },
             Request::Status {
                 queue: "emails".into(),
@@ -318,6 +327,11 @@ mod tests {
                 payload: serde_json::json!({"to": "a@b.c"}),
                 priority: Priority::High,
                 max_attempts: 2,
+                retry_policy: Some(RetryPolicy::Exponential {
+                    base_secs: 5,
+                    factor: 2,
+                    max_secs: 300,
+                }),
                 interval_secs: 3600,
             },
             Request::CancelSchedule {
@@ -395,11 +409,13 @@ mod tests {
             Request::Schedule {
                 priority,
                 max_attempts,
+                retry_policy,
                 interval_secs,
                 ..
             } => {
                 assert_eq!(priority, Priority::Normal);
                 assert_eq!(max_attempts, 3);
+                assert_eq!(retry_policy, None);
                 assert_eq!(interval_secs, 60);
             }
             other => panic!("unexpected variant: {other:?}"),
@@ -418,7 +434,16 @@ mod tests {
         }
         let req = decode_request(r#"{"op":"fail","queue":"q","id":"t1"}"#).unwrap();
         match req {
-            Request::Fail { backoff_secs, .. } => assert_eq!(backoff_secs, 5),
+            // Omitted backoff means "use the task's retry policy";
+            // the default policy is a fixed 5s, so the effective
+            // delay is unchanged from the old default.
+            Request::Fail { backoff_secs, .. } => assert_eq!(backoff_secs, None),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        let req =
+            decode_request(r#"{"op":"fail","queue":"q","id":"t1","backoff_secs":10}"#).unwrap();
+        match req {
+            Request::Fail { backoff_secs, .. } => assert_eq!(backoff_secs, Some(10)),
             other => panic!("unexpected variant: {other:?}"),
         }
     }

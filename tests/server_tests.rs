@@ -175,7 +175,7 @@ fn fail_retries_then_dead_letters() {
     let failed = client.request(&Request::Fail {
         queue: "q".into(),
         id: "t1".into(),
-        backoff_secs: 0,
+        backoff_secs: Some(0),
     });
     assert!(matches!(
         failed,
@@ -446,6 +446,7 @@ fn schedule_fires_recurring_tasks_and_cancel_stops_it() {
         payload: serde_json::json!({"job": "tick"}),
         priority: Priority::Normal,
         max_attempts: 3,
+        retry_policy: None,
         interval_secs: 1,
     });
     let id = match scheduled {
@@ -512,6 +513,7 @@ fn schedule_validation_errors() {
         payload: serde_json::json!({}),
         priority: Priority::Normal,
         max_attempts: 3,
+        retry_policy: None,
         interval_secs: 0,
     });
     assert!(matches!(zero, Response::Error { .. }));
@@ -520,6 +522,7 @@ fn schedule_validation_errors() {
         payload: serde_json::json!({}),
         priority: Priority::Normal,
         max_attempts: 3,
+        retry_policy: None,
         interval_secs: 60,
     });
     assert!(matches!(bad_queue, Response::Error { .. }));
@@ -539,6 +542,7 @@ fn schedules_survive_durable_restart() {
         payload: serde_json::json!({"job": "report"}),
         priority: Priority::High,
         max_attempts: 2,
+        retry_policy: None,
         interval_secs: 3600,
     });
     assert!(matches!(scheduled, Response::Scheduled { .. }));
@@ -583,7 +587,7 @@ fn server_metrics_count_handled_requests() {
     let failed = server.handle(Request::Fail {
         queue: "q".into(),
         id: "t1".into(),
-        backoff_secs: 0,
+        backoff_secs: Some(0),
     });
     assert!(matches!(
         failed,
@@ -623,6 +627,7 @@ fn server_metrics_count_handled_requests() {
             payload: serde_json::json!({}),
             priority: Priority::Normal,
             max_attempts: 3,
+            retry_policy: None,
             interval_secs: 60,
         }),
         Response::Scheduled { .. }
@@ -749,7 +754,7 @@ fn dead_letter(client: &mut Client, id: &str) {
     let failed = client.request(&Request::Fail {
         queue: "jobs".into(),
         id: claimed_id,
-        backoff_secs: 0,
+        backoff_secs: Some(0),
     });
     assert!(matches!(
         failed,
@@ -800,7 +805,7 @@ fn dead_letter_admin_over_tcp() {
     let failed = client.request(&Request::Fail {
         queue: "jobs".into(),
         id: "flaky".into(),
-        backoff_secs: 0,
+        backoff_secs: Some(0),
     });
     assert!(matches!(
         failed,
