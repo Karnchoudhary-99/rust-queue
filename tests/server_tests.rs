@@ -436,6 +436,41 @@ fn delayed_task_is_not_claimable_until_its_time() {
 }
 
 #[test]
+fn schedule_with_policy_fires_tasks_carrying_it() {
+    use rust_queue::RetryPolicy;
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let policy = RetryPolicy::Linear {
+        base_secs: 10,
+        step_secs: 5,
+        max_secs: 60,
+    };
+    let scheduled = client.request(&Request::Schedule {
+        queue: "reports".into(),
+        payload: serde_json::json!({"job": "nightly"}),
+        priority: Priority::Normal,
+        max_attempts: 3,
+        retry_policy: Some(policy.clone()),
+        interval_secs: 3600,
+    });
+    let id = match scheduled {
+        Response::Scheduled { id, .. } => id,
+        other => panic!("schedule failed: {other:?}"),
+    };
+    let listed = client.request(&Request::ListSchedules);
+    match listed {
+        Response::Schedules { schedules } => {
+            assert_eq!(schedules.len(), 1);
+            assert_eq!(schedules[0].id, id);
+            assert_eq!(schedules[0].retry_policy, policy);
+            // A fired task carries the same policy.
+            assert_eq!(schedules[0].fired_task(1).retry_policy, policy);
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+}
+
+#[test]
 fn schedule_fires_recurring_tasks_and_cancel_stops_it() {
     let server = Server::in_memory();
     server.start_scheduler();
