@@ -46,6 +46,17 @@ pub struct Task {
     /// snapshots (written before this field existed) decodable.
     #[serde(default)]
     pub expires_at: u64,
+    /// Ids of tasks in the same queue that must finish before this
+    /// task becomes claimable (see
+    /// [`Queue::deps_satisfied`](crate::queue::Queue::deps_satisfied)).
+    /// A dependency is satisfied once it leaves the live queue —
+    /// acknowledged, expired, or discarded after dead-lettering. A
+    /// dead-lettered dependency still blocks: the operator can requeue
+    /// it (it may then complete) or discard it (unblocks the
+    /// dependent). Empty means "no dependencies". `#[serde(default)]`
+    /// keeps old journals and snapshots decodable.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     pub created_at: u64,
 }
 
@@ -66,8 +77,25 @@ impl Task {
             max_attempts: 3,
             claim_deadline: 0,
             expires_at: 0,
+            depends_on: Vec::new(),
             created_at: 0,
         }
+    }
+
+    /// Declare tasks in the same queue that must finish before this
+    /// one is claimable. Duplicate and empty ids are dropped; the
+    /// queue validates at enqueue time that every dependency exists
+    /// and that the dependency graph stays acyclic.
+    pub fn with_depends_on(mut self, ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let mut deps: Vec<String> = ids
+            .into_iter()
+            .map(Into::into)
+            .filter(|id| !id.is_empty())
+            .collect();
+        deps.sort();
+        deps.dedup();
+        self.depends_on = deps;
+        self
     }
 
     pub fn with_priority(mut self, priority: Priority) -> Self {
@@ -155,6 +183,23 @@ mod tests {
         let t = task().with_expires_at(100);
         assert!(t.is_ready(99));
         assert!(!t.is_ready(100));
+    }
+
+    #[test]
+    fn depends_on_builder_sorts_and_dedups() {
+        let t = task().with_depends_on(["b", "a", "b", "", "a"]);
+        assert_eq!(t.depends_on, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn old_json_without_depends_on_still_decodes() {
+        // Journals/snapshots written before `depends_on` existed must
+        // keep loading: the field defaults to no dependencies.
+        let t: Task = serde_json::from_str(
+            r#"{"id":"t1","queue":"q","payload":null,"priority":"Normal","state":"Queued","not_before":0,"attempts":0,"max_attempts":3,"claim_deadline":0,"expires_at":0,"created_at":0}"#,
+        )
+        .unwrap();
+        assert!(t.depends_on.is_empty());
     }
 
     #[test]
