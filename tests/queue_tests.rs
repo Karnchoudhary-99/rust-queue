@@ -188,3 +188,84 @@ fn purge_clears_live_claimed_and_dead() {
     assert_eq!(q.dead_len(), 0);
     assert_eq!(q.purge(), (0, 0));
 }
+
+#[test]
+fn expire_drops_only_expired_tasks() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("stale").with_expires_at(100)).unwrap();
+    q.enqueue(task("fresh").with_expires_at(500)).unwrap();
+    q.enqueue(task("immortal")).unwrap();
+    let mut dropped = q.expire(100);
+    dropped.sort();
+    assert_eq!(dropped, vec!["stale"]);
+    assert_eq!(q.len(), 2);
+    assert!(q.get("stale").is_none());
+    assert!(q.expire(100).is_empty());
+    assert_eq!(q.expire(500), vec!["fresh"]);
+    assert_eq!(q.len(), 1);
+}
+
+#[test]
+fn expire_drops_claimed_task_past_its_deadline() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a").with_expires_at(100)).unwrap();
+    q.claim(50, 300).unwrap();
+    assert_eq!(q.expire(100), vec!["a"]);
+    assert!(q.ack("a").is_err());
+}
+
+#[test]
+fn expire_leaves_dead_lettered_tasks_alone() {
+    let mut q = Queue::new("q");
+    dead_lettered(&mut q, "a", 1);
+    // The dead copy keeps its expiry, but expire() must not touch it.
+    assert!(q.expire(u64::MAX).is_empty());
+    assert_eq!(q.dead_len(), 1);
+}
+
+#[test]
+fn claim_skips_expired_task_for_fresh_one() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("stale").with_priority(Priority::Critical).with_expires_at(100)).unwrap();
+    q.enqueue(task("fresh").with_priority(Priority::Low)).unwrap();
+    let claimed = q.claim(200, 30).unwrap();
+    assert_eq!(claimed.task.id, "fresh");
+}
+
+#[test]
+fn enqueue_many_lands_all_or_none() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    let batch = vec![task("b"), task("c")];
+    q.enqueue_many(batch).unwrap();
+    assert_eq!(q.len(), 3);
+    // One duplicate in the batch rejects the whole batch.
+    let bad = vec![task("d"), task("a"), task("e")];
+    assert!(q.enqueue_many(bad).is_err());
+    assert_eq!(q.len(), 3);
+    assert!(q.get("d").is_none());
+    assert!(q.get("e").is_none());
+    // A duplicate inside the batch itself also rejects it.
+    let dup = vec![task("f"), task("f")];
+    assert!(q.enqueue_many(dup).is_err());
+    assert!(q.get("f").is_none());
+}
+
+#[test]
+fn claim_many_takes_up_to_count_in_priority_order() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("low").with_priority(Priority::Low)).unwrap();
+    q.enqueue(task("high").with_priority(Priority::High)).unwrap();
+    q.enqueue(task("mid").with_priority(Priority::Normal)).unwrap();
+    let claimed = q.claim_many(100, 30, 2);
+    assert_eq!(claimed.len(), 2);
+    assert_eq!(claimed[0].task.id, "high");
+    assert_eq!(claimed[1].task.id, "mid");
+    assert_eq!(q.len(), 1);
+    // Asking for more than available claims only what is there.
+    let rest = q.claim_many(100, 30, 5);
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].task.id, "low");
+    assert!(q.claim_many(100, 30, 3).is_empty());
+    assert!(q.claim_many(100, 30, 0).is_empty());
+}
