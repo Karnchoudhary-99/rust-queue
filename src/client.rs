@@ -67,6 +67,12 @@ pub struct QueueStatus {
     /// Queued tasks blocked on unfinished dependencies.
     pub waiting: usize,
     pub dead: usize,
+    /// True once a `shutdown` was requested: the server takes no
+    /// new work.
+    pub draining: bool,
+    /// Requests being handled at the moment of the status check,
+    /// excluding the status request itself.
+    pub in_flight: usize,
 }
 
 /// A blocking client for one rust-queue server connection.
@@ -536,6 +542,8 @@ impl Client {
                 delayed,
                 waiting,
                 dead,
+                draining,
+                in_flight,
                 ..
             } => Ok(QueueStatus {
                 queued,
@@ -543,9 +551,25 @@ impl Client {
                 delayed,
                 waiting,
                 dead,
+                draining,
+                in_flight,
             }),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "status",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Ask the server to shut down gracefully: it stops accepting
+    /// new work, finishes in-flight requests, then exits. Returns how
+    /// many requests were in flight when the shutdown was requested
+    /// (excluding the shutdown request itself).
+    pub fn shutdown(&mut self) -> Result<usize, ClientError> {
+        match Self::ok_or_server(self.request(&Request::Shutdown)?)? {
+            Response::ShuttingDown { in_flight } => Ok(in_flight),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "shutting_down",
                 got: Box::new(other),
             }),
         }
