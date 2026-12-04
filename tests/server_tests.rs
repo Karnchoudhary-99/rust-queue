@@ -753,7 +753,8 @@ fn admin_endpoints_live_on_real_server_process() {
     }
     let health = http_get(&admin_addr, "/healthz");
     assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "{health}");
-    assert!(health.contains(r#"{"status":"ok"}"#));
+    assert!(health.contains(r#""status":"ok""#));
+    assert!(health.contains(r#""draining":false"#));
     let metrics = http_get(&admin_addr, "/metrics");
     assert!(metrics.starts_with("HTTP/1.1 200 OK\r\n"), "{metrics}");
     assert!(metrics.contains("rust_queue_enqueued_total 1\n"));

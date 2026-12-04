@@ -25,7 +25,10 @@
 //!
 //! Stopping: Ctrl-C / SIGTERM kills the process; a claimed-but-unacked
 //! task reappears in the queue when its visibility timeout expires.
-//! Use `--max-tasks N` for a bounded run (demos, one-shot jobs).
+//! Use `--max-tasks N` for a bounded run (demos, one-shot jobs), or
+//! `--stop-file <path>` for a graceful drain: `touch` the file and the
+//! worker finishes its current task, acks/fails it, then exits
+//! (removing the file before the next start).
 use rust_queue::{Client, HandlerError, Task, Worker, WorkerConfig};
 use std::env;
 use std::process::{Command, ExitCode};
@@ -40,10 +43,11 @@ struct Args {
     poll_ms: u64,
     visibility_timeout_secs: u64,
     backoff_secs: Option<u64>,
+    stop_file: Option<String>,
 }
 
 fn usage() -> String {
-    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy".to_string()
+    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N] [--stop-file <path>]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy\n  --stop-file <path> drains the worker gracefully when the file appears (current task finishes, then it exits)".to_string()
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -57,6 +61,7 @@ fn parse_args() -> Result<Args, String> {
         poll_ms: 500,
         visibility_timeout_secs: 30,
         backoff_secs: None,
+        stop_file: None,
     };
     let mut i = 0;
     while i < raw.len() {
@@ -96,6 +101,10 @@ fn parse_args() -> Result<Args, String> {
                 i += 1;
                 let v = raw.get(i).ok_or("--backoff needs seconds")?;
                 args.backoff_secs = Some(v.parse().map_err(|_| "--backoff needs seconds")?);
+            }
+            "--stop-file" => {
+                i += 1;
+                args.stop_file = Some(raw.get(i).ok_or("--stop-file needs a path")?.clone());
             }
             "--help" | "-h" => {
                 println!("{}", usage());
@@ -154,6 +163,7 @@ fn run() -> Result<(), String> {
         poll_interval: Duration::from_millis(args.poll_ms),
         backoff_secs: args.backoff_secs,
         max_tasks: args.max_tasks,
+        stop_file: args.stop_file.map(std::path::PathBuf::from),
         ..WorkerConfig::default()
     };
     let mode = match &args.exec {
@@ -171,8 +181,8 @@ fn run() -> Result<(), String> {
     }
     .map_err(|e| e.to_string())?;
     eprintln!(
-        "rq-worker: done — processed={} acked={} failed={} dead={} errors={}",
-        stats.processed, stats.acked, stats.failed, stats.dead, stats.errors
+        "rq-worker: done — processed={} acked={} failed={} dead={} errors={} drained={}",
+        stats.processed, stats.acked, stats.failed, stats.dead, stats.errors, stats.drained
     );
     Ok(())
 }
