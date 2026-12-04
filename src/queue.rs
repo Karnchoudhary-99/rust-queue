@@ -188,11 +188,7 @@ impl Queue {
             .iter()
             .position(|t| t.id == id)
             .ok_or_else(|| QueueError::NotFound(id.into()))?;
-        let mut task = self.dead.remove(pos);
-        task.state = TaskState::Queued;
-        task.attempts = 0;
-        task.not_before = 0;
-        task.claim_deadline = 0;
+        let task = self.dead.remove(pos).reset_for_requeue();
         self.tasks.insert(task.id.clone(), task.clone());
         Ok(task)
     }
@@ -294,6 +290,37 @@ impl Queue {
                     task.not_before = *not_before;
                     task.claim_deadline = 0;
                 }
+                Ok(())
+            }
+            Record::DeadRequeued { task } => {
+                let pos = self
+                    .dead
+                    .iter()
+                    .position(|t| t.id == task.id)
+                    .ok_or_else(|| QueueError::NotFound(task.id.clone()))?;
+                if self.tasks.contains_key(&task.id) {
+                    return Err(QueueError::Duplicate(task.id.clone(), self.name.clone()));
+                }
+                self.dead.remove(pos);
+                self.tasks.insert(task.id.clone(), task.clone());
+                Ok(())
+            }
+            Record::DeadDiscarded { id } => {
+                let pos = self
+                    .dead
+                    .iter()
+                    .position(|t| t.id == *id)
+                    .ok_or_else(|| QueueError::NotFound(id.clone()))?;
+                self.dead.remove(pos);
+                Ok(())
+            }
+            Record::DeadPurged => {
+                self.dead.clear();
+                Ok(())
+            }
+            Record::Purged => {
+                self.tasks.clear();
+                self.dead.clear();
                 Ok(())
             }
         }

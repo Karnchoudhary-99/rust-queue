@@ -74,6 +74,20 @@ impl Task {
         self
     }
 
+    /// Reset a dead-lettered task for another round of attempts:
+    /// queued, fresh attempt budget (`attempts` back to 0,
+    /// `max_attempts` kept), claimable immediately. Used by
+    /// [`Queue::requeue_dead`](crate::queue::Queue::requeue_dead) and
+    /// by the journal record for the same operation, so the in-memory
+    /// result and the replayed record always agree.
+    pub fn reset_for_requeue(mut self) -> Self {
+        self.state = TaskState::Queued;
+        self.attempts = 0;
+        self.not_before = 0;
+        self.claim_deadline = 0;
+        self
+    }
+
     /// True when the task is claimable right now.
     pub fn is_ready(&self, now: u64) -> bool {
         self.state == TaskState::Queued && self.not_before <= now

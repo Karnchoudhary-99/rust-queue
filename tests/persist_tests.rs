@@ -248,3 +248,92 @@ fn torn_journal_tail_is_reported_and_state_stays_intact() {
     assert!(pq.queue().get("t1").is_some());
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Drive a task to the dead-letter list, for the admin-op tests.
+fn dead_letter(pq: &mut PersistentQueue, id: &str, now: u64) {
+    let before = pq.queue().dead_len();
+    let mut t = demo_task(id);
+    t.max_attempts = 1;
+    pq.enqueue(t).unwrap();
+    let claimed = pq.claim(now, 30).unwrap().unwrap();
+    assert_eq!(pq.fail(&claimed.task.id, now, 0).unwrap(), TaskState::Dead);
+    assert_eq!(pq.queue().dead_len(), before + 1);
+}
+
+#[test]
+fn journal_round_trips_dead_letter_admin_records() {
+    let dir = tmpdir("journal-dead-admin");
+    let path = dir.join("journal.log");
+    let records = vec![
+        Record::DeadRequeued {
+            task: demo_task("t1"),
+        },
+        Record::DeadDiscarded { id: "t2".into() },
+        Record::DeadPurged,
+        Record::Purged,
+    ];
+    let mut journal = Journal::open(&path).unwrap();
+    for record in &records {
+        journal.append(record).unwrap();
+    }
+    drop(journal);
+    let replayed = replay(&path).unwrap();
+    assert_eq!(replayed.skipped_lines, 0);
+    assert_eq!(as_json(&replayed.records), as_json(&records));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dead_letter_requeue_survives_reopen() {
+    let dir = tmpdir("pq-requeue-dead");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        dead_letter(&mut pq, "t1", 1_000);
+        let back = pq.requeue_dead("t1").unwrap();
+        assert_eq!(back.attempts, 0);
+        assert_eq!(back.state, TaskState::Queued);
+    } // crash before checkpoint
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().dead_len(), 0);
+    assert_eq!(pq.queue().len(), 1);
+    let task = pq.queue().get("t1").unwrap();
+    assert_eq!(task.attempts, 0);
+    assert_eq!(task.state, TaskState::Queued);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dead_letter_discard_and_purges_survive_reopen() {
+    let dir = tmpdir("pq-discard-purge");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        dead_letter(&mut pq, "t1", 1_000);
+        dead_letter(&mut pq, "t2", 1_000);
+        let dropped = pq.discard_dead("t1").unwrap();
+        assert_eq!(dropped.id, "t1");
+        assert_eq!(pq.purge_dead().unwrap(), 1);
+        assert_eq!(pq.queue().dead_len(), 0);
+        pq.enqueue(demo_task("live")).unwrap();
+        assert_eq!(pq.purge().unwrap(), (1, 0));
+    }
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().len(), 0);
+    assert_eq!(pq.queue().dead_len(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_after_dead_letter_admin_loads_snapshot_only() {
+    let dir = tmpdir("pq-dead-checkpoint");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        dead_letter(&mut pq, "t1", 1_000);
+        pq.requeue_dead("t1").unwrap();
+        pq.checkpoint().unwrap();
+        assert_eq!(fs::metadata(dir.join("journal.log")).unwrap().len(), 0);
+    }
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().len(), 1);
+    assert_eq!(pq.queue().dead_len(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
