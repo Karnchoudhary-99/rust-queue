@@ -282,6 +282,80 @@ impl Client {
         }
     }
 
+    /// List dead-lettered tasks in `queue`, oldest first. An unknown
+    /// queue lists empty (the server does not create it).
+    pub fn list_dead(&mut self, queue: &str) -> Result<Vec<Task>, ClientError> {
+        let req = Request::ListDead {
+            queue: queue.to_string(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::DeadTasks { tasks, .. } => Ok(tasks),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "dead_tasks",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Requeue a dead-lettered task with a fresh retry budget.
+    pub fn requeue_dead(&mut self, queue: &str, id: &str) -> Result<(), ClientError> {
+        let req = Request::RequeueDead {
+            queue: queue.to_string(),
+            id: id.to_string(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::DeadRequeued { .. } => Ok(()),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "dead_requeued",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Discard one dead-lettered task permanently.
+    pub fn discard_dead(&mut self, queue: &str, id: &str) -> Result<(), ClientError> {
+        let req = Request::DiscardDead {
+            queue: queue.to_string(),
+            id: id.to_string(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::DeadDiscarded { .. } => Ok(()),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "dead_discarded",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Drop every dead-lettered task. Returns how many were dropped.
+    pub fn purge_dead(&mut self, queue: &str) -> Result<usize, ClientError> {
+        let req = Request::PurgeDead {
+            queue: queue.to_string(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::DeadPurged { count, .. } => Ok(count),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "dead_purged",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Drop every task in the queue (live + dead). Returns
+    /// `(live_removed, dead_removed)`.
+    pub fn purge_queue(&mut self, queue: &str) -> Result<(usize, usize), ClientError> {
+        let req = Request::PurgeQueue {
+            queue: queue.to_string(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::QueuePurged { live, dead, .. } => Ok((live, dead)),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "queue_purged",
+                got: Box::new(other),
+            }),
+        }
+    }
+
     /// Queue depth and dead-letter counts. A never-seen queue reports
     /// all zeros (the server does not create it for a status check).
     pub fn status(&mut self, queue: &str) -> Result<QueueStatus, ClientError> {
