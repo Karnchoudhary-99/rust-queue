@@ -3,7 +3,11 @@
 //!
 //! Endpoints:
 //!
-//! - `GET /healthz` — `{"status":"ok"}`, for load balancers.
+//! - `GET /healthz` — `{"status":"ok","draining":false}`, for load
+//!   balancers. `draining` turns true once a shutdown was requested,
+//!   so a balancer can stop sending traffic before the process exits.
+//! - `POST /shutdown` — start a graceful shutdown (same as the
+//!   `shutdown` wire op): `{"status":"shutting_down","in_flight":N}`.
 //! - `GET /metrics` — Prometheus text: operation counters plus one
 //!   gauge set per loaded queue.
 //! - `GET /queues` — JSON array of `{queue, queued, claimed,
@@ -23,6 +27,14 @@ const MAX_HEAD_BYTES: usize = 8192;
 /// Pure routing: method + path in, `(status, content-type, body)` out.
 /// No sockets involved, so tests drive it directly.
 pub fn route(method: &str, path: &str, server: &Server) -> (u16, &'static str, String) {
+    if method == "POST" && path == "/shutdown" {
+        let in_flight = server.request_shutdown();
+        return (
+            200,
+            "application/json",
+            format!("{{\"status\":\"shutting_down\",\"in_flight\":{in_flight}}}"),
+        );
+    }
     if method != "GET" {
         return (
             405,
@@ -31,7 +43,14 @@ pub fn route(method: &str, path: &str, server: &Server) -> (u16, &'static str, S
         );
     }
     match path {
-        "/healthz" => (200, "application/json", r#"{"status":"ok"}"#.to_string()),
+        "/healthz" => (
+            200,
+            "application/json",
+            format!(
+                "{{\"status\":\"ok\",\"draining\":{}}}",
+                server.is_draining()
+            ),
+        ),
         "/metrics" => {
             let queues: Vec<(String, crate::store::QueueCounts)> = server
                 .queue_names()
@@ -192,7 +211,21 @@ mod tests {
         let (status, content_type, body) = route("GET", "/healthz", &server);
         assert_eq!(status, 200);
         assert_eq!(content_type, "application/json");
-        assert_eq!(body, r#"{"status":"ok"}"#);
+        assert_eq!(body, r#"{"status":"ok","draining":false}"#);
+    }
+
+    #[test]
+    fn post_shutdown_starts_draining_and_healthz_reports_it() {
+        let server = Server::in_memory();
+        let (status, _, body) = route("POST", "/shutdown", &server);
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"status":"shutting_down","in_flight":0}"#);
+        assert!(server.is_draining());
+        let (_, _, body) = route("GET", "/healthz", &server);
+        assert_eq!(body, r#"{"status":"ok","draining":true}"#);
+        // A second shutdown is idempotent, not an error.
+        let (status, _, _) = route("POST", "/shutdown", &server);
+        assert_eq!(status, 200);
     }
 
     #[test]
