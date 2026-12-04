@@ -1,6 +1,6 @@
 //! Persistence tests: journal replay, torn-line tolerance, snapshots.
 use rust_queue::persist::{replay, Journal, PersistentQueue, Record, Snapshot};
-use rust_queue::{Priority, Queue, QueueError, Task, TaskState};
+use rust_queue::{EnqueueOutcome, Priority, Queue, QueueError, Task, TaskState};
 use std::fs;
 use std::path::PathBuf;
 
@@ -495,5 +495,58 @@ fn rejected_dependency_enqueue_leaves_journal_clean() {
     assert!(pq.queue().get("good").is_some());
     let claimed = pq.claim(1_000_000, 30).unwrap().unwrap();
     assert_eq!(claimed.task.id, "good");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_idempotent_enqueue_writes_no_journal_record() {
+    let dir = tmpdir("idem-no-journal-write");
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    let t1 = demo_task("t1").with_idempotency_key("order-42");
+    assert_eq!(
+        pq.enqueue_idempotent(t1).unwrap(),
+        EnqueueOutcome::Enqueued
+    );
+    let t2 =
+        Task::new("t2", "demo", serde_json::json!({"job": "t2"})).with_idempotency_key("order-42");
+    assert_eq!(
+        pq.enqueue_idempotent(t2).unwrap(),
+        EnqueueOutcome::Duplicate("t1".into())
+    );
+    // Exactly one journal line: the duplicate stored nothing, so a
+    // restart can never resurrect it as a second task.
+    let journal = fs::read_to_string(dir.join("journal.log")).unwrap();
+    assert_eq!(journal.lines().count(), 1);
+    drop(pq);
+    // Reopen: replay still sees one task, and the key still dedupes.
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().len(), 1);
+    let t3 =
+        Task::new("t3", "demo", serde_json::json!({"job": "t3"})).with_idempotency_key("order-42");
+    assert_eq!(
+        pq.enqueue_idempotent(t3).unwrap(),
+        EnqueueOutcome::Duplicate("t1".into())
+    );
+    assert_eq!(pq.queue().len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idempotency_key_survives_checkpoint() {
+    let dir = tmpdir("idem-checkpoint");
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    pq.enqueue_idempotent(demo_task("t1").with_idempotency_key("order-42"))
+        .unwrap();
+    pq.checkpoint().unwrap();
+    drop(pq);
+    // Snapshot-only reopen: the key rides along in the task itself.
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    let t2 =
+        Task::new("t2", "demo", serde_json::json!({"job": "t2"})).with_idempotency_key("order-42");
+    assert_eq!(
+        pq.enqueue_idempotent(t2).unwrap(),
+        EnqueueOutcome::Duplicate("t1".into())
+    );
+    assert_eq!(pq.queue().len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
