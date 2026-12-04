@@ -31,11 +31,12 @@ pub struct HandlerError {
     /// Human-readable reason; logged by the worker.
     pub message: String,
     /// Advisory only. The server retries a failed task until
-    /// `max_attempts` either way — the worker cannot skip the retry
-    /// policy, it can only choose the backoff. Return `retry: false`
-    /// for a permanent failure so logs (and callers) can tell it apart
-    /// from a transient one; the task is still dead-lettered after its
-    /// remaining attempts.
+    /// `max_attempts` either way, using the task's retry policy
+    /// unless the worker configured a fixed backoff override — the
+    /// worker cannot skip retries, it can only choose the backoff.
+    /// Return `retry: false` for a permanent failure so logs (and
+    /// callers) can tell it apart from a transient one; the task is
+    /// still dead-lettered after its remaining attempts.
     pub retry: bool,
 }
 
@@ -91,7 +92,10 @@ pub struct WorkerConfig {
     /// after a transport error).
     pub poll_interval: Duration,
     /// Delay before a failed task becomes claimable again.
-    pub backoff_secs: u64,
+    /// `None` (the default) means "use each task's own retry
+    /// policy"; `Some(secs)` overrides the policy with a fixed
+    /// delay for every failure this worker reports.
+    pub backoff_secs: Option<u64>,
     /// Stop after this many tasks have been processed (`None` = run
     /// forever). A processed task is one that was claimed, whether it
     /// was acked or failed.
@@ -115,7 +119,7 @@ impl Default for WorkerConfig {
             queue: "default".to_string(),
             visibility_timeout_secs: 30,
             poll_interval: Duration::from_millis(500),
-            backoff_secs: 5,
+            backoff_secs: None,
             max_tasks: None,
             max_consecutive_errors: 5,
         }
@@ -166,7 +170,8 @@ impl Worker {
     /// Run the claim/handle/ack loop until `max_tasks` is reached, or
     /// until the client fails `max_consecutive_errors` times in a row.
     /// Handler failures never stop the loop: the task is failed with
-    /// the configured backoff and the worker moves on.
+    /// the task's retry policy (or the configured fixed backoff when
+    /// one is set) and the worker moves on.
     pub fn run<F>(&mut self, mut handler: F) -> Result<WorkerStats, WorkerError>
     where
         F: FnMut(&Task) -> Result<(), HandlerError>,
@@ -194,11 +199,14 @@ impl Worker {
                         Err(e) => {
                             let kind = if e.retry { "retryable" } else { "permanent" };
                             eprintln!("rq-worker: task {id} failed ({kind}): {}", e.message);
-                            let state = self.client.fail(
-                                &self.config.queue,
-                                &id,
-                                self.config.backoff_secs,
-                            )?;
+                            let state = match self.config.backoff_secs {
+                                Some(backoff) => {
+                                    self.client.fail(&self.config.queue, &id, backoff)?
+                                }
+                                // No worker-level override: the server
+                                // applies the task's own retry policy.
+                                None => self.client.fail_with_policy(&self.config.queue, &id)?,
+                            };
                             self.stats.failed += 1;
                             if state == TaskState::Dead {
                                 self.stats.dead += 1;

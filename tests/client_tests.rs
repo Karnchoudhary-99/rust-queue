@@ -202,7 +202,7 @@ fn worker_fails_and_dead_letters_after_max_attempts() {
     let config = WorkerConfig {
         queue: "jobs".to_string(),
         poll_interval: Duration::from_millis(10),
-        backoff_secs: 0,
+        backoff_secs: Some(0),
         max_tasks: Some(1),
         ..WorkerConfig::default()
     };
