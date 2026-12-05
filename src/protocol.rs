@@ -99,6 +99,13 @@ pub enum Request {
         #[serde(default)]
         result: Option<serde_json::Value>,
     },
+    /// Acknowledge several claimed tasks at once. Each id is acked
+    /// independently — a bad id (unknown, or not claimed) is
+    /// reported in `errors` and does not stop the rest. Answered by
+    /// [`Response::AckedMany`]. No result is stored for any task;
+    /// use [`Request::Ack`] when a worker produced a return value.
+    /// See `docs/batch-ops.md`.
+    AckMany { queue: String, ids: Vec<String> },
     /// Fetch the stored result of a finished task. Answered by
     /// [`Response::TaskResult`] with `result: None` when the task was
     /// never acked with a result, was acked without one, or its
@@ -118,6 +125,12 @@ pub enum Request {
         #[serde(default)]
         backoff_secs: Option<u64>,
     },
+    /// Fail several claimed tasks at once, each with its own retry
+    /// policy. Each id is failed independently — a bad id is
+    /// reported in `errors` and does not stop the rest. Answered by
+    /// [`Response::FailedMany`]. Allowed while the server is
+    /// draining, like [`Request::Fail`]. See `docs/batch-ops.md`.
+    FailMany { queue: String, ids: Vec<String> },
     /// Renew a claimed task's visibility timeout: the new deadline is
     /// `now + extra_secs` (measured from the server's clock at
     /// receipt, not stacked on the old deadline). Answered by
@@ -216,6 +229,24 @@ fn default_visibility_timeout() -> u64 {
     30
 }
 
+/// One entry in a batch response's `errors`: the id that failed and
+/// the server's message for it (e.g. `task t1 not found`). The rest
+/// of the batch still landed — see [`Response::AckedMany`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchError {
+    pub id: String,
+    pub message: String,
+}
+
+/// One entry in a `fail_many` response's `failed`: the id and the
+/// state it moved to (`Queued` for a retry, `Dead` for a
+/// dead-letter).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedOutcome {
+    pub id: String,
+    pub state: TaskState,
+}
+
 /// A server response: one JSON object per line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -259,6 +290,17 @@ pub enum Response {
         #[serde(default)]
         result_stored: bool,
     },
+    /// The outcome of an `ack_many` batch: the ids acked, in the
+    /// order given, and the ids that failed with the server's
+    /// message for each (`task … not found`, `task … is not
+    /// claimed`). A batch with every id bad answers with an empty
+    /// `acked` and one error per id — not an `error` response, so
+    /// the caller can tell a partial batch from a bad request.
+    AckedMany {
+        queue: String,
+        acked: Vec<String>,
+        errors: Vec<BatchError>,
+    },
     /// The stored result of a finished task, or `None` when there is
     /// no stored result for that id (see [`Request::GetResult`]).
     TaskResult {
@@ -270,6 +312,17 @@ pub enum Response {
         queue: String,
         id: String,
         state: TaskState,
+    },
+    /// The outcome of a `fail_many` batch: `(id, state)` pairs for
+    /// the tasks failed (`Queued` for a retry, `Dead` for a
+    /// dead-letter), and the ids that failed to fail with the
+    /// server's message for each. Like [`Response::AckedMany`], a
+    /// batch with every id bad is a normal response with an empty
+    /// `failed`, not an `error`.
+    FailedMany {
+        queue: String,
+        failed: Vec<FailedOutcome>,
+        errors: Vec<BatchError>,
     },
     /// A claimed task's visibility timeout was renewed;
     /// `claim_deadline` is the new deadline (epoch seconds).
@@ -452,6 +505,10 @@ mod tests {
                 id: "t1".into(),
                 result: None,
             },
+            Request::AckMany {
+                queue: "emails".into(),
+                ids: vec!["t1".into(), "t2".into()],
+            },
             Request::GetResult {
                 queue: "emails".into(),
                 id: "t1".into(),
@@ -465,6 +522,10 @@ mod tests {
                 queue: "emails".into(),
                 id: "t1".into(),
                 backoff_secs: None,
+            },
+            Request::FailMany {
+                queue: "emails".into(),
+                ids: vec!["t1".into(), "t2".into()],
             },
             Request::Status {
                 queue: "emails".into(),
@@ -667,6 +728,14 @@ mod tests {
                 id: "t1".into(),
                 result_stored: false,
             },
+            Response::AckedMany {
+                queue: "q".into(),
+                acked: vec!["t1".into()],
+                errors: vec![BatchError {
+                    id: "t2".into(),
+                    message: "task t2 not found".into(),
+                }],
+            },
             Response::TaskResult {
                 queue: "q".into(),
                 id: "t1".into(),
@@ -687,6 +756,17 @@ mod tests {
                 queue: "q".into(),
                 id: "t1".into(),
                 state: TaskState::Dead,
+            },
+            Response::FailedMany {
+                queue: "q".into(),
+                failed: vec![FailedOutcome {
+                    id: "t1".into(),
+                    state: TaskState::Queued,
+                }],
+                errors: vec![BatchError {
+                    id: "t2".into(),
+                    message: "task t2 is not claimed".into(),
+                }],
             },
             Response::Status {
                 queue: "q".into(),
