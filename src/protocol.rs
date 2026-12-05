@@ -325,7 +325,10 @@ pub enum Response {
         aging: Option<AgingConfig>,
     },
     /// The queue was paused or resumed.
-    PausedSet { queue: String, paused: bool },
+    PausedSet {
+        queue: String,
+        paused: bool,
+    },
     /// The server accepted a `shutdown` request and is draining:
     /// `in_flight` is how many requests were being handled at that
     /// moment. New connections are still accepted until the drain

@@ -1765,10 +1765,7 @@ fn pause_blocks_claims_over_the_wire() {
         queue: "emails".into(),
         paused: true,
     });
-    assert!(matches!(
-        paused,
-        Response::PausedSet { paused: true, .. }
-    ));
+    assert!(matches!(paused, Response::PausedSet { paused: true, .. }));
     // Nothing to claim while paused — but the status shows the queue
     // is paused, not empty.
     assert!(matches!(
@@ -1781,9 +1778,7 @@ fn pause_blocks_claims_over_the_wire() {
     match client.request(&Request::Status {
         queue: "emails".into(),
     }) {
-        Response::Status {
-            queued, paused, ..
-        } => {
+        Response::Status { queued, paused, .. } => {
             assert_eq!(queued, 1);
             assert!(paused);
         }
@@ -1833,8 +1828,5 @@ fn pause_changes_are_counted_in_metrics() {
     let resp = server.handle(Request::Status {
         queue: "never-seen".into(),
     });
-    assert!(matches!(
-        resp,
-        Response::Status { paused: false, .. }
-    ));
+    assert!(matches!(resp, Response::Status { paused: false, .. }));
 }

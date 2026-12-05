@@ -121,6 +121,17 @@ The roadmap is complete; the pace rule holds the public flip until
   and `rq heartbeat` demos the pattern. Try
   `cargo run --bin rq -- heartbeat`.
   See [docs/claim-heartbeat.md](docs/claim-heartbeat.md).
+- [x] Queue pause / resume (2026-12-05): the wire `set_paused` op
+  pauses a queue — `claim`/`claim_many` return nothing while
+  paused, but enqueues still land and in-flight work can still be
+  acked, failed, or extended, so a pause is a maintenance window,
+  not a shutdown. `status` reports `paused`, `Client::set_paused`
+  / `QueueStatus.paused` on the typed client, `rq pause` / `rq
+  resume` on the CLI, `rust_queue_pause_changes_total` counted,
+  and `GET /queues` reports `paused` per queue. The state is
+  journaled in durable mode and folded into checkpoints, so a
+  restart never silently resumes a queue.
+  See [docs/queue-pause.md](docs/queue-pause.md).
 
 ## Quick start
 

@@ -63,6 +63,7 @@ Counters (all `rust_queue_*_total`):
 | `aged_claims` | Claims where priority aging lifted the task above its base priority (`rust_queue_aged_claims_total`). A steadily climbing count means low-priority work is only getting done because aging rescued it. See [priority-aging.md](priority-aging.md). |
 | `results_stored` | Acks that stored a task result (`rust_queue_results_stored_total`). See [task-results.md](task-results.md). |
 | `claims_extended` | Claim extensions granted (`rust_queue_claims_extended_total`). See [claim-heartbeat.md](claim-heartbeat.md). |
+| `pause_changes` | Queue pause/resume changes (`rust_queue_pause_changes_total`). Counts both directions — a pause and a resume are each one change. See [queue-pause.md](queue-pause.md). |
 | `errors` | Requests answered with an `error` response. |
 
 Gauges, one set per loaded queue: `rust_queue_queued`,
@@ -84,8 +85,11 @@ scrape_configs:
 JSON array of one object per loaded queue:
 
 ```json
-[{"queue":"emails","queued":3,"claimed":1,"delayed":0,"dead":0}]
+[{"queue":"emails","queued":3,"claimed":1,"delayed":0,"waiting":0,"dead":0,"paused":false}]
 ```
+
+`paused` is true while the queue is paused (no task can be
+claimed); see [queue-pause.md](queue-pause.md).
 
 ## Honest limitations
 
