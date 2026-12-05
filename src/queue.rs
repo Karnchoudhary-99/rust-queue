@@ -72,6 +72,13 @@ pub struct Queue {
     /// means aging is off and claims follow strict base priority.
     /// See [`Queue::set_aging`].
     aging: Option<AgingConfig>,
+    /// Whether the queue is paused: while paused, no task can be
+    /// claimed (see [`Queue::next_claimable`]), but enqueues still
+    /// land and in-flight work can still be acked or failed. A
+    /// maintenance window, not a shutdown: producers keep
+    /// submitting, workers just get nothing new until the queue is
+    /// resumed. See [`Queue::set_paused`].
+    paused: bool,
 }
 
 impl Queue {
@@ -84,6 +91,7 @@ impl Queue {
             result_order: VecDeque::new(),
             max_depth: None,
             aging: None,
+            paused: false,
         }
     }
 
@@ -129,6 +137,26 @@ impl Queue {
     /// The live-task cap, if one is set.
     pub fn max_depth(&self) -> Option<usize> {
         self.max_depth
+    }
+
+    /// Whether the queue is paused: no task can be claimed while
+    /// paused (see [`Queue::next_claimable`]).
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Pause (`true`) or resume (`false`) the queue. Pausing stops
+    /// new claims only — enqueues still land, and tasks already
+    /// claimed can still be acked, failed, or extended, so a worker
+    /// mid-task is never stranded by a pause. Resuming makes the
+    /// queued tasks claimable again immediately; nothing was lost
+    /// while paused, so there is no backlog to replay. Idempotent:
+    /// pausing an already-paused queue (or resuming a running one)
+    /// is a no-op. Callers that persist the queue should journal
+    /// the change (see [`Record::PausedSet`](crate::persist::Record::PausedSet))
+    /// so a restart replays the same paused state.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
     }
 
     /// Set (or clear, with `None`) the live-task cap. The cap counts
@@ -454,7 +482,13 @@ impl Queue {
 
     /// The task [`claim`](Self::claim) would pick right now, without
     /// mutating anything. Used to journal a claim before applying it.
+    /// A paused queue has no claimable task, however many are queued
+    /// (see [`Queue::set_paused`]) — the tasks wait, unclaimed,
+    /// until the queue is resumed.
     pub fn next_claimable(&self, now: u64) -> Option<&Task> {
+        if self.paused {
+            return None;
+        }
         let mut best: Option<&Task> = None;
         for task in self.tasks.values() {
             if !task.is_ready(now) {
@@ -697,9 +731,9 @@ impl Queue {
     }
 
     /// Rebuild a queue from a snapshot's tasks, dead-letter list, and
-    /// stored results, restoring its cap and aging config too.
-    /// Results arrive in storage order (oldest first), which becomes
-    /// the eviction order again.
+    /// stored results, restoring its cap, aging config, and paused
+    /// state too. Results arrive in storage order (oldest first),
+    /// which becomes the eviction order again.
     pub fn restore(
         name: impl Into<String>,
         tasks: Vec<Task>,
@@ -707,6 +741,7 @@ impl Queue {
         max_depth: Option<usize>,
         aging: Option<AgingConfig>,
         results: Vec<TaskResult>,
+        paused: bool,
     ) -> Self {
         let mut result_order = VecDeque::new();
         let mut result_map = HashMap::new();
@@ -727,6 +762,7 @@ impl Queue {
             result_order,
             max_depth,
             aging,
+            paused,
         }
     }
 

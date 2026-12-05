@@ -214,6 +214,10 @@ impl PersistentQueue {
                 snap.max_depth,
                 snap.aging,
                 snap.results,
+                // Snapshots written before pause existed carry no
+                // paused state — they load unpaused (see
+                // `Snapshot.paused`, wired in the next commit).
+                false,
             ),
             None => Queue::new(name),
         };
