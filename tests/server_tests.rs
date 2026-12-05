@@ -497,15 +497,26 @@ fn schedule_fires_recurring_tasks_and_cancel_stops_it() {
     };
     assert_eq!(id, "sched-1");
 
-    // At least two firings in ~2.5s (1s ticker, 1s interval).
-    std::thread::sleep(std::time::Duration::from_millis(2600));
-    let status = client.request(&Request::Status {
-        queue: "ticks".into(),
-    });
-    let queued = match status {
-        Response::Status { queued, .. } => queued,
-        other => panic!("unexpected status: {other:?}"),
-    };
+    // At least two firings: the ticker runs every 1s and the interval
+    // is 1s, so two firings land in ~2s — but poll with a deadline
+    // instead of a fixed sleep, so a loaded runner (CI) that delays
+    // one tick does not flake the test (it did on PR #18's first CI
+    // run: 1 firing in 2.6s).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut queued = 0;
+    while std::time::Instant::now() < deadline {
+        let status = client.request(&Request::Status {
+            queue: "ticks".into(),
+        });
+        queued = match status {
+            Response::Status { queued, .. } => queued,
+            other => panic!("unexpected status: {other:?}"),
+        };
+        if queued >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     assert!(queued >= 2, "expected >= 2 fired tasks, got {queued}");
 
     // Fired tasks trace back to the schedule.
