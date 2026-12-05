@@ -400,14 +400,50 @@ impl Client {
 
     /// Acknowledge a claimed task: it is done and removed.
     pub fn ack(&mut self, queue: &str, id: &str) -> Result<(), ClientError> {
+        self.ack_with_result(queue, id, None).map(|_| ())
+    }
+
+    /// Acknowledge a claimed task, storing `result` as the task's
+    /// return value when `Some`. Returns whether the server stored
+    /// the result (`true` exactly when a result was given). Fetch it
+    /// later with [`Client::get_result`].
+    pub fn ack_with_result(
+        &mut self,
+        queue: &str,
+        id: &str,
+        result: Option<serde_json::Value>,
+    ) -> Result<bool, ClientError> {
         let req = Request::Ack {
+            queue: queue.to_string(),
+            id: id.to_string(),
+            result,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Acked { result_stored, .. } => Ok(result_stored),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "acked",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Fetch the stored result of a finished task, or `None` when the
+    /// task was never acked with a result, was acked without one, or
+    /// its result was already evicted. An unknown queue answers
+    /// `None` (the server does not create it).
+    pub fn get_result(
+        &mut self,
+        queue: &str,
+        id: &str,
+    ) -> Result<Option<crate::result::TaskResult>, ClientError> {
+        let req = Request::GetResult {
             queue: queue.to_string(),
             id: id.to_string(),
         };
         match Self::ok_or_server(self.request(&req)?)? {
-            Response::Acked { .. } => Ok(()),
+            Response::TaskResult { result, .. } => Ok(result),
             other => Err(ClientError::UnexpectedResponse {
-                expected: "acked",
+                expected: "task_result",
                 got: Box::new(other),
             }),
         }

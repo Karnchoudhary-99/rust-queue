@@ -244,6 +244,28 @@ impl Worker {
     where
         F: FnMut(&Task) -> Result<(), HandlerError>,
     {
+        self.run_inner(|task| handler(task).map(|()| None))
+    }
+
+    /// Like [`Worker::run`], but the handler returns the task's result
+    /// on success: `Ok(Some(value))` acks the task and stores `value`
+    /// as its result (fetchable later with `get_result`),
+    /// `Ok(None)` acks without storing anything. Use this when the
+    /// producer needs the outcome, not just "it finished".
+    pub fn run_with_result<F>(&mut self, handler: F) -> Result<WorkerStats, WorkerError>
+    where
+        F: FnMut(&Task) -> Result<Option<serde_json::Value>, HandlerError>,
+    {
+        self.run_inner(handler)
+    }
+
+    /// The shared loop behind [`Worker::run`] and
+    /// [`Worker::run_with_result`]: the handler's `Ok` carries an
+    /// optional result value to store on ack.
+    fn run_inner<G>(&mut self, mut handler: G) -> Result<WorkerStats, WorkerError>
+    where
+        G: FnMut(&Task) -> Result<Option<serde_json::Value>, HandlerError>,
+    {
         let mut consecutive_errors = 0usize;
         loop {
             if self.drain_requested() {
@@ -264,8 +286,9 @@ impl Worker {
                     self.stats.processed += 1;
                     let id = claimed.task.id.clone();
                     match handler(&claimed.task) {
-                        Ok(()) => {
-                            self.client.ack(&self.config.queue, &id)?;
+                        Ok(result) => {
+                            self.client
+                                .ack_with_result(&self.config.queue, &id, result)?;
                             self.stats.acked += 1;
                         }
                         Err(e) => {

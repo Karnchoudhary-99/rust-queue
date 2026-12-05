@@ -748,3 +748,76 @@ fn aged_claim_over_the_wire_uses_effective_priority() {
     assert_eq!(claimed.task.priority, Priority::Low);
     assert_eq!(claimed.effective_priority, Priority::High);
 }
+
+#[test]
+fn client_ack_with_result_and_get_result_over_the_wire() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    // Unknown ids and queues answer None — never an error, and the
+    // server does not create the queue for a read.
+    assert_eq!(client.get_result("nope", "t1").unwrap(), None);
+    client.enqueue("q", task("t1")).unwrap();
+    assert_eq!(client.get_result("q", "t1").unwrap(), None);
+    let claimed = client.claim("q", 30).unwrap().expect("claimable");
+    let stored = client
+        .ack_with_result("q", &claimed.task.id, Some(serde_json::json!({"rows": 42})))
+        .unwrap();
+    assert!(stored);
+    let result = client
+        .get_result("q", "t1")
+        .unwrap()
+        .expect("result stored");
+    assert_eq!(result.id, "t1");
+    assert_eq!(result.queue, "q");
+    assert_eq!(result.result, serde_json::json!({"rows": 42}));
+    assert_eq!(result.attempts, 1);
+    assert!(result.finished_at > 0);
+    // A plain ack stores nothing: get_result stays None.
+    client.enqueue("q", task("t2")).unwrap();
+    let claimed = client.claim("q", 30).unwrap().expect("claimable");
+    let stored = client.ack_with_result("q", &claimed.task.id, None).unwrap();
+    assert!(!stored);
+    assert_eq!(client.get_result("q", "t2").unwrap(), None);
+    // And the plain ack() helper keeps working unchanged.
+    client.enqueue("q", task("t3")).unwrap();
+    let claimed = client.claim("q", 30).unwrap().expect("claimable");
+    client.ack("q", &claimed.task.id).unwrap();
+    assert_eq!(client.get_result("q", "t3").unwrap(), None);
+}
+
+#[test]
+fn worker_run_with_result_stores_handler_return_values() {
+    let addr = start_server(Server::in_memory());
+    let mut seeder = connect(&addr);
+    for id in ["w1", "w2"] {
+        seeder.enqueue("jobs", task(id)).expect("enqueue");
+    }
+    drop(seeder);
+
+    let config = WorkerConfig {
+        queue: "jobs".to_string(),
+        poll_interval: Duration::from_millis(10),
+        max_tasks: Some(2),
+        ..WorkerConfig::default()
+    };
+    let mut worker = Worker::new(worker_client(&addr), config);
+    let stats = worker
+        .run_with_result(|t: &Task| {
+            if t.id == "w1" {
+                Ok(Some(serde_json::json!({"processed": t.id.clone()})))
+            } else {
+                Ok(None)
+            }
+        })
+        .expect("worker run");
+    assert_eq!((stats.processed, stats.acked, stats.failed), (2, 2, 0));
+
+    let mut checker = connect(&addr);
+    let first = checker
+        .get_result("jobs", "w1")
+        .unwrap()
+        .expect("w1 result");
+    assert_eq!(first.result, serde_json::json!({"processed": "w1"}));
+    assert_eq!(first.attempts, 1);
+    assert_eq!(checker.get_result("jobs", "w2").unwrap(), None);
+}

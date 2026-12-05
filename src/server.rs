@@ -50,6 +50,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::ClaimMany { .. } => "claim_many",
         Request::Expire { .. } => "expire",
         Request::Ack { .. } => "ack",
+        Request::GetResult { .. } => "get_result",
         Request::Fail { .. } => "fail",
         Request::Status { .. } => "status",
         Request::Schedule { .. } => "schedule",
@@ -80,11 +81,22 @@ fn valid_queue_name(name: &str) -> bool {
 /// A factory that opens (or creates) the store for a queue name.
 type QueueFactory = dyn Fn(&str) -> Result<Box<dyn QueueStore>, StoreError> + Send + Sync;
 
+/// Whether a queue already has durable state on disk (used by the
+/// read-only ops, below). In-memory servers have nothing on disk, so
+/// this is always false there.
+type QueueExists = dyn Fn(&str) -> bool + Send + Sync;
+
 /// A task-queue server over TCP. Cheap to clone: clones share the same
 /// stores, factory, and schedules.
 pub struct Server {
     stores: Arc<Mutex<HashMap<String, Box<dyn QueueStore>>>>,
     open: Arc<QueueFactory>,
+    /// Whether a queue name already has a store on disk. Read-only
+    /// ops (`status`, `list_dead`, `get_result`) load a queue that
+    /// exists, but never create one — so a restarted durable server
+    /// answers from the real state instead of reporting an unloaded
+    /// queue as empty.
+    exists: Arc<QueueExists>,
     schedules: Arc<Mutex<ScheduleRegistry>>,
     metrics: Arc<Metrics>,
     /// Where schedules are saved in durable mode (`None` = in-memory).
@@ -102,6 +114,7 @@ impl Clone for Server {
         Self {
             stores: Arc::clone(&self.stores),
             open: Arc::clone(&self.open),
+            exists: Arc::clone(&self.exists),
             schedules: Arc::clone(&self.schedules),
             metrics: Arc::clone(&self.metrics),
             schedule_path: self.schedule_path.clone(),
@@ -114,12 +127,25 @@ impl Clone for Server {
 impl Server {
     /// Build a server from a queue factory: called with a queue name
     /// whenever a request touches a queue that is not loaded yet.
+    /// Read-only ops never create a queue: they load one only when
+    /// the `exists` check says it already has durable state.
     pub fn new(
         open: impl Fn(&str) -> Result<Box<dyn QueueStore>, StoreError> + Send + Sync + 'static,
+    ) -> Self {
+        Self::new_with_exists(open, |_| false)
+    }
+
+    /// Like [`Server::new`], with an explicit existence check for
+    /// read-only ops: `exists(name)` is true when the queue already
+    /// has state to load (a directory on disk in durable mode).
+    pub fn new_with_exists(
+        open: impl Fn(&str) -> Result<Box<dyn QueueStore>, StoreError> + Send + Sync + 'static,
+        exists: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> Self {
         Self {
             stores: Arc::new(Mutex::new(HashMap::new())),
             open: Arc::new(open),
+            exists: Arc::new(exists),
             schedules: Arc::new(Mutex::new(ScheduleRegistry::new())),
             metrics: Arc::new(Metrics::new()),
             schedule_path: None,
@@ -149,10 +175,14 @@ impl Server {
                 ScheduleRegistry::new()
             }
         };
-        let mut server = Self::new(move |name| {
-            let queue = PersistentQueue::open(data_dir.join(name), name)?;
-            Ok(Box::new(queue))
-        });
+        let exists_dir = data_dir.clone();
+        let mut server = Self::new_with_exists(
+            move |name| {
+                let queue = PersistentQueue::open(data_dir.join(name), name)?;
+                Ok(Box::new(queue))
+            },
+            move |name| exists_dir.join(name).is_dir(),
+        );
         server.schedules = Arc::new(Mutex::new(schedules));
         server.schedule_path = Some(schedule_path);
         server
@@ -189,6 +219,34 @@ impl Server {
             stores.insert(queue.to_string(), store);
         }
         Ok(stores.get_mut(queue).expect("just inserted"))
+    }
+
+    /// Load the store for `queue` for a read-only op: the queue is
+    /// returned when already loaded, or loaded from disk when the
+    /// `exists` check says it has durable state. `None` means the
+    /// queue was never seen and has nothing on disk — the caller
+    /// reports empty/zero/`None` without creating anything. A
+    /// queue name that fails validation is an error, like
+    /// [`Server::store`]: a read must not be smuggled past the
+    /// name check by being read-only.
+    fn store_if_exists<'a>(
+        &self,
+        stores: &'a mut HashMap<String, Box<dyn QueueStore>>,
+        queue: &str,
+    ) -> Result<Option<&'a mut Box<dyn QueueStore>>, StoreError> {
+        if !valid_queue_name(queue) {
+            return Err(StoreError::Queue(crate::queue::QueueError::NotFound(
+                format!("invalid queue name: {queue}"),
+            )));
+        }
+        if !stores.contains_key(queue) {
+            if !(self.exists)(queue) {
+                return Ok(None);
+            }
+            let store = (self.open)(queue)?;
+            stores.insert(queue.to_string(), store);
+        }
+        Ok(stores.get_mut(queue))
     }
 
     /// Handle one request and produce its response. Pure except for the
@@ -296,7 +354,12 @@ impl Server {
                     }
                 }
             }
-            ("ack", Response::Acked { .. }) => self.metrics.inc_acked(),
+            ("ack", Response::Acked { result_stored, .. }) => {
+                self.metrics.inc_acked();
+                if *result_stored {
+                    self.metrics.inc_results_stored();
+                }
+            }
             ("fail", Response::Failed { state, .. }) => {
                 self.metrics.inc_failed();
                 if *state == crate::task::TaskState::Dead {
@@ -469,17 +532,50 @@ impl Server {
                     message: e.to_string(),
                 },
             },
-            Request::Ack { queue, id } => match self.store(&mut stores, &queue) {
-                Ok(store) => match store.ack(&id) {
-                    Ok(task) => Response::Acked { queue, id: task.id },
-                    Err(e) => Response::Error {
-                        message: e.to_string(),
-                    },
-                },
+            Request::Ack { queue, id, result } => match self.store(&mut stores, &queue) {
+                Ok(store) => {
+                    let result_stored = result.is_some();
+                    let acked = match result {
+                        Some(value) => store.ack_with_result(&id, Some(value), now),
+                        None => store.ack(&id),
+                    };
+                    match acked {
+                        Ok(task) => Response::Acked {
+                            queue,
+                            id: task.id,
+                            result_stored,
+                        },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 Err(e) => Response::Error {
                     message: e.to_string(),
                 },
             },
+            Request::GetResult { queue, id } => {
+                // Read-only like status: it must not create the queue,
+                // but a queue that exists on disk (durable mode, after
+                // a restart) is loaded — otherwise a stored result
+                // would be invisible until some mutating op happened
+                // to load the queue first.
+                match self.store_if_exists(&mut stores, &queue) {
+                    Ok(Some(store)) => Response::TaskResult {
+                        queue,
+                        id: id.clone(),
+                        result: store.result(&id),
+                    },
+                    Ok(None) => Response::TaskResult {
+                        queue,
+                        id,
+                        result: None,
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
             Request::Fail {
                 queue,
                 id,
@@ -504,18 +600,16 @@ impl Server {
                 },
             },
             Request::Status { queue } => {
-                if !valid_queue_name(&queue) {
-                    return Response::Error {
-                        message: format!("invalid queue name: {queue}"),
-                    };
-                }
-                // Status is read-only: it must not create the queue.
+                // Status is read-only: it must not create the queue,
+                // but a queue that exists on disk (durable mode, after
+                // a restart) is loaded so the counts are real, not
+                // zeros for an unloaded queue.
                 // `in_flight` excludes this status request itself (it
                 // returns immediately), so a drain-wait loop polling
                 // status can observe 0 and know the server is quiet.
                 let in_flight = self.in_flight().saturating_sub(1);
-                match stores.get(&queue) {
-                    Some(store) => {
+                match self.store_if_exists(&mut stores, &queue) {
+                    Ok(Some(store)) => {
                         let (queued, claimed, delayed, waiting, dead) = store.counts(now);
                         Response::Status {
                             queue,
@@ -530,7 +624,7 @@ impl Server {
                             aging: store.aging(),
                         }
                     }
-                    None => Response::Status {
+                    Ok(None) => Response::Status {
                         queue,
                         queued: 0,
                         claimed: 0,
@@ -541,6 +635,9 @@ impl Server {
                         in_flight,
                         max_depth: None,
                         aging: None,
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
                     },
                 }
             }
@@ -604,20 +701,20 @@ impl Server {
                 }
             }
             Request::ListDead { queue } => {
-                if !valid_queue_name(&queue) {
-                    return Response::Error {
-                        message: format!("invalid queue name: {queue}"),
-                    };
-                }
-                // Read-only like status: it must not create the queue.
-                match stores.get(&queue) {
-                    Some(store) => Response::DeadTasks {
+                // Read-only like status: it must not create the queue,
+                // but a queue that exists on disk is loaded so the
+                // list is real.
+                match self.store_if_exists(&mut stores, &queue) {
+                    Ok(Some(store)) => Response::DeadTasks {
                         queue,
                         tasks: store.dead_tasks(),
                     },
-                    None => Response::DeadTasks {
+                    Ok(None) => Response::DeadTasks {
                         queue,
                         tasks: vec![],
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
                     },
                 }
             }

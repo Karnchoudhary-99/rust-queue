@@ -201,6 +201,7 @@ mod tests {
         server.handle(Request::Ack {
             queue: "nope".into(),
             id: "nope".into(),
+            result: None,
         });
         server
     }

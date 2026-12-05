@@ -61,6 +61,10 @@ println!("acked={} failed={} dead={}", stats.acked, stats.failed, stats.dead);
   failed task until `max_attempts` either way, then dead-letters it.
   A permanent failure still consumes an attempt — the distinction
   exists so logs can tell a bad payload from a transient outage.
+- `Worker::run_with_result` is the same loop with a handler that
+  returns `Ok(Some(value))` to store `value` as the task's result
+  (fetchable later with `get_result`), or `Ok(None)` to ack without
+  one. See [task-results.md](task-results.md).
 - An empty queue is polled every `poll_interval` (default 500 ms).
 - Handler failures never stop the loop. Transport errors sleep and
   retry; after `max_consecutive_errors` in a row the run returns

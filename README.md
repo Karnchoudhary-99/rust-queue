@@ -95,6 +95,18 @@ The roadmap is complete; the pace rule holds the public flip until
   `rust_queue_aged_claims_total`. The config is journaled in
   durable mode and folded into checkpoints, so it survives restarts.
   See [docs/priority-aging.md](docs/priority-aging.md).
+- [x] Task results (2026-12-05): the wire `ack` op takes an optional
+  `result` (any JSON value) — stored as the task's return value and
+  fetchable later with the read-only `get_result` op (`TaskResult`:
+  `id`, `queue`, `result`, `finished_at`, `attempts`). At most 100
+  results per queue, oldest evicted; a queue purge drops them, and
+  re-enqueueing an id drops the previous run's result so a poll never
+  sees a stale one. `Worker::run_with_result` lets handlers return a
+  value; `Client::ack_with_result` / `get_result` on the typed
+  client; `rq result <id>` on the CLI. Journaled with the ack in
+  durable mode and folded into checkpoints; counted as
+  `rust_queue_results_stored_total`.
+  See [docs/task-results.md](docs/task-results.md).
 
 ## Quick start
 

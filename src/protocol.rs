@@ -21,6 +21,7 @@
 //! `{"op":"error","message":"..."}` and the next line is read normally.
 use crate::aging::AgingConfig;
 use crate::queue::ClaimedTask;
+use crate::result::TaskResult;
 use crate::retry::RetryPolicy;
 use crate::schedule::Schedule;
 use crate::task::{Task, TaskState};
@@ -87,8 +88,25 @@ pub enum Request {
     /// automatically once a second, so this op is mainly for tests
     /// and for forcing a sweep on demand.
     Expire { queue: String },
-    /// Acknowledge a claimed task (it is done and removed).
-    Ack { queue: String, id: String },
+    /// Acknowledge a claimed task (it is done and removed). When
+    /// `result` is given, the value is stored as the task's result
+    /// (see [`Request::GetResult`]) and the ack reports
+    /// `result_stored: true`; an ack without a result stores nothing.
+    /// Answered by [`Response::Acked`].
+    Ack {
+        queue: String,
+        id: String,
+        #[serde(default)]
+        result: Option<serde_json::Value>,
+    },
+    /// Fetch the stored result of a finished task. Answered by
+    /// [`Response::TaskResult`] with `result: None` when the task was
+    /// never acked with a result, was acked without one, or its
+    /// result was already evicted — the three cases are
+    /// indistinguishable by design (a result is a rendezvous, not a
+    /// record). Read-only: an unknown queue answers `None` and the
+    /// queue is not created.
+    GetResult { queue: String, id: String },
     /// Fail a claimed task: retry with backoff, or dead-letter it once
     /// `max_attempts` is reached. When `backoff_secs` is `None` (the
     /// default when omitted) the server uses the task's own retry
@@ -213,6 +231,18 @@ pub enum Response {
     Acked {
         queue: String,
         id: String,
+        /// True when the ack carried a result and it was stored.
+        /// Defaults to false for responses from older servers (which
+        /// never stored results).
+        #[serde(default)]
+        result_stored: bool,
+    },
+    /// The stored result of a finished task, or `None` when there is
+    /// no stored result for that id (see [`Request::GetResult`]).
+    TaskResult {
+        queue: String,
+        id: String,
+        result: Option<TaskResult>,
     },
     Failed {
         queue: String,
@@ -374,6 +404,16 @@ mod tests {
                 queue: "emails".into(),
             },
             Request::Ack {
+                queue: "emails".into(),
+                id: "t1".into(),
+                result: Some(serde_json::json!({"rows": 42})),
+            },
+            Request::Ack {
+                queue: "emails".into(),
+                id: "t1".into(),
+                result: None,
+            },
+            Request::GetResult {
                 queue: "emails".into(),
                 id: "t1".into(),
             },
@@ -573,6 +613,28 @@ mod tests {
             Response::Acked {
                 queue: "q".into(),
                 id: "t1".into(),
+                result_stored: true,
+            },
+            Response::Acked {
+                queue: "q".into(),
+                id: "t1".into(),
+                result_stored: false,
+            },
+            Response::TaskResult {
+                queue: "q".into(),
+                id: "t1".into(),
+                result: Some(TaskResult::new(
+                    "t1",
+                    "q",
+                    serde_json::json!({"rows": 42}),
+                    1_700_000_000,
+                    2,
+                )),
+            },
+            Response::TaskResult {
+                queue: "q".into(),
+                id: "t1".into(),
+                result: None,
             },
             Response::Failed {
                 queue: "q".into(),
@@ -736,6 +798,25 @@ mod tests {
         let resp = decode_response(r#"{"op":"shutting_down","in_flight":2}"#).unwrap();
         match resp {
             Response::ShuttingDown { in_flight } => assert_eq!(in_flight, 2),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ack_result_and_stored_flag_default_when_omitted() {
+        // Requests from clients that predate results carry no
+        // `result` field; they must still decode, as a plain ack.
+        let req = decode_request(r#"{"op":"ack","queue":"q","id":"t1"}"#).unwrap();
+        match req {
+            Request::Ack { result, .. } => assert_eq!(result, None),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        // Responses from servers that predate results carry no
+        // `result_stored` field; they must still decode, as no
+        // result stored.
+        let resp = decode_response(r#"{"op":"acked","queue":"q","id":"t1"}"#).unwrap();
+        match resp {
+            Response::Acked { result_stored, .. } => assert!(!result_stored),
             other => panic!("unexpected variant: {other:?}"),
         }
     }

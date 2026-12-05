@@ -19,6 +19,7 @@
 //! rq --data-dir ./data aging        # show the priority-aging config
 //! rq --data-dir ./data aging 60:2   # +1 priority every 60s waited, up to 2 boosts
 //! rq --data-dir ./data aging none   # turn aging off
+//! rq --data-dir ./data result <id>  # show a finished task's stored result
 //! rq chain                           # in-memory demo: extract -> transform -> load
 //! rq retry exponential:5:2:300       # in-memory demo: fail one task repeatedly,
 //!                                    # printing the growing retry delay
@@ -228,6 +229,25 @@ fn run_admin(
             let (live, dead) = store.purge().map_err(|e| e.to_string())?;
             println!("purged {live} live and {dead} dead task(s)");
             Ok(())
+        }
+        "result" => {
+            let id = arg.ok_or("result needs a task id")?;
+            match store.result(id) {
+                Some(stored) => {
+                    println!(
+                        "{} finished at {} after {} attempt(s): {}",
+                        stored.id,
+                        stored.finished_at,
+                        stored.attempts,
+                        serde_json::to_string_pretty(&stored.result).map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
+                None => {
+                    println!("no result stored for {id}");
+                    Ok(())
+                }
+            }
         }
         "expire" => {
             let ids = store.expire(now).map_err(|e| e.to_string())?;

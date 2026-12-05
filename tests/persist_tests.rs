@@ -40,7 +40,10 @@ fn journal_append_and_replay_round_trips_all_record_types() {
             state: TaskState::Queued,
             not_before: 1_000_060,
         },
-        Record::Acked { id: "t1".into() },
+        Record::Acked {
+            id: "t1".into(),
+            result: None,
+        },
     ];
     let mut journal = Journal::open(&path).unwrap();
     for record in &records {
@@ -122,6 +125,7 @@ fn snapshot_round_trips_queue_state_and_leaves_no_temp_file() {
         snap.dead,
         snap.max_depth,
         snap.aging,
+        snap.results,
     );
     assert_eq!(restored.len(), 2);
     let _ = fs::remove_dir_all(&dir);
@@ -717,5 +721,70 @@ fn snapshot_without_aging_field_still_loads_as_no_aging() {
     let snap = Snapshot::read_from(&path).unwrap().expect("snapshot");
     assert_eq!(snap.aging, None);
     assert_eq!(snap.max_depth, None);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn result_survives_restart_via_journal() {
+    let dir = tmpdir("result-journal");
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    pq.enqueue(demo_task("t1")).unwrap();
+    let claimed = pq.claim(1_000_000, 30).unwrap().expect("claimable");
+    assert_eq!(claimed.task.attempts, 1);
+    pq.ack_with_result("t1", Some(serde_json::json!({"rows": 7})), 1_000_005)
+        .unwrap();
+    drop(pq);
+    let reopened = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(reopened.skipped_journal_lines(), 0);
+    let stored = reopened
+        .queue()
+        .result("t1")
+        .expect("result survived restart");
+    assert_eq!(stored.result, serde_json::json!({"rows": 7}));
+    assert_eq!(stored.finished_at, 1_000_005);
+    assert_eq!(stored.attempts, 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn result_survives_checkpoint_snapshot() {
+    let dir = tmpdir("result-snapshot");
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    pq.enqueue(demo_task("t1")).unwrap();
+    pq.claim(1_000_000, 30).unwrap();
+    pq.ack_with_result("t1", Some(serde_json::json!({"ok": true})), 1_000_005)
+        .unwrap();
+    pq.checkpoint().unwrap();
+    // The journal is empty after the checkpoint, so the result must
+    // come back from the snapshot alone.
+    assert_eq!(fs::read_to_string(dir.join("journal.log")).unwrap(), "");
+    drop(pq);
+    let reopened = PersistentQueue::open(&dir, "demo").unwrap();
+    let stored = reopened
+        .queue()
+        .result("t1")
+        .expect("result survived checkpoint");
+    assert_eq!(stored.result, serde_json::json!({"ok": true}));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn old_style_journal_ack_without_result_replays_as_plain_ack() {
+    // A journal written before results existed carries no `result`
+    // field on its ack record. Replaying it must still remove the
+    // task and store nothing — never fail the open.
+    let dir = tmpdir("result-old-journal");
+    let task_json = serde_json::to_string(&demo_task("t1")).unwrap();
+    let lines = format!(
+        "{{\"op\":\"enqueued\",\"task\":{task_json}}}\n\
+         {{\"op\":\"claimed\",\"id\":\"t1\",\"attempts\":1,\"claim_deadline\":1000030}}\n\
+         {{\"op\":\"acked\",\"id\":\"t1\"}}\n"
+    );
+    fs::write(dir.join("journal.log"), lines).unwrap();
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.skipped_journal_lines(), 0);
+    assert!(pq.queue().get("t1").is_none());
+    assert!(pq.queue().result("t1").is_none());
+    assert_eq!(pq.queue().results_len(), 0);
     let _ = fs::remove_dir_all(&dir);
 }
