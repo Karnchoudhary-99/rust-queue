@@ -15,6 +15,7 @@
 //! [`crate::worker::WorkerConfig::max_consecutive_errors`], so a
 //! supervisor (systemd, Kubernetes, or a shell loop) can restart it
 //! with a clean connection.
+use crate::aging::AgingConfig;
 use crate::protocol::{decode_response, encode_request, Request, Response, MAX_LINE_BYTES};
 use crate::queue::ClaimedTask;
 use crate::task::{Task, TaskState};
@@ -75,6 +76,8 @@ pub struct QueueStatus {
     pub in_flight: usize,
     /// The live-task cap, if one is set (`None` = unlimited).
     pub max_depth: Option<usize>,
+    /// The priority-aging config, if one is set (`None` = aging off).
+    pub aging: Option<AgingConfig>,
 }
 
 /// A blocking client for one rust-queue server connection.
@@ -547,6 +550,7 @@ impl Client {
                 draining,
                 in_flight,
                 max_depth,
+                aging,
                 ..
             } => Ok(QueueStatus {
                 queued,
@@ -557,6 +561,7 @@ impl Client {
                 draining,
                 in_flight,
                 max_depth,
+                aging,
             }),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "status",
@@ -583,6 +588,29 @@ impl Client {
             Response::MaxDepthSet { max_depth, .. } => Ok(max_depth),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "max_depth_set",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Set the priority-aging config for `queue` (`None` = aging
+    /// off). Returns the config the server stored. Creates the queue
+    /// if needed; in durable mode the config is journaled and
+    /// survives restarts. A zero-interval config is rejected by the
+    /// server with an error.
+    pub fn set_aging(
+        &mut self,
+        queue: &str,
+        aging: Option<AgingConfig>,
+    ) -> Result<Option<AgingConfig>, ClientError> {
+        let req = Request::SetAging {
+            queue: queue.to_string(),
+            aging,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::AgingSet { aging, .. } => Ok(aging),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "aging_set",
                 got: Box::new(other),
             }),
         }

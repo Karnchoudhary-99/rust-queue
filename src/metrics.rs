@@ -20,6 +20,10 @@ pub struct Metrics {
     duplicates: AtomicU64,
     /// Enqueues rejected because the queue was at its capacity cap.
     rejected: AtomicU64,
+    /// Claims where aging lifted the task above its base priority —
+    /// the task was claimed at an effective priority higher than the
+    /// one it was enqueued with.
+    aged_claims: AtomicU64,
     errors: AtomicU64,
 }
 
@@ -65,6 +69,11 @@ impl Metrics {
     pub fn inc_rejected(&self) {
         self.rejected.fetch_add(1, Ordering::Relaxed);
     }
+    /// A claim where priority aging lifted the task above its base
+    /// priority (see [`AgingConfig`](crate::aging::AgingConfig)).
+    pub fn inc_aged_claims(&self) {
+        self.aged_claims.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_errors(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -82,6 +91,7 @@ impl Metrics {
             schedules_fired: self.schedules_fired.load(Ordering::Relaxed),
             duplicates: self.duplicates.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
+            aged_claims: self.aged_claims.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
@@ -108,6 +118,8 @@ pub struct MetricsSnapshot {
     pub duplicates: u64,
     /// Enqueues rejected because the queue was at capacity.
     pub rejected: u64,
+    /// Claims where aging lifted the task above its base priority.
+    pub aged_claims: u64,
     pub errors: u64,
 }
 
@@ -160,6 +172,11 @@ impl MetricsSnapshot {
                 "rust_queue_duplicates_total",
                 self.duplicates,
                 "Duplicate enqueues skipped by idempotency key.",
+            ),
+            (
+                "rust_queue_aged_claims_total",
+                self.aged_claims,
+                "Claims where priority aging lifted the task above its base priority.",
             ),
             (
                 "rust_queue_errors_total",
@@ -240,6 +257,18 @@ mod tests {
         assert!(m
             .render_prometheus()
             .contains("rust_queue_duplicates_total 1\n"));
+    }
+
+    #[test]
+    fn aged_claims_counter_renders() {
+        let m = Metrics::new();
+        m.inc_aged_claims();
+        m.inc_aged_claims();
+        let snap = m.snapshot();
+        assert_eq!(snap.aged_claims, 2);
+        assert!(m
+            .render_prometheus()
+            .contains("rust_queue_aged_claims_total 2\n"));
     }
 
     #[test]
