@@ -82,6 +82,28 @@ pub trait QueueStore: Send {
         now: u64,
     ) -> Result<Task, StoreError>;
 
+    /// Acknowledge several claimed tasks at once (see
+    /// [`Queue::ack_many`](crate::queue::Queue::ack_many)). Returns
+    /// `(acked, errors)`: the ids acked, and `(id, message)` pairs
+    /// for the ones that failed. A journal failure part-way through
+    /// leaves the earlier acks applied (durable backends) and
+    /// returns the error.
+    fn ack_many(
+        &mut self,
+        ids: &[String],
+    ) -> Result<(Vec<String>, Vec<(String, String)>), StoreError>;
+
+    /// Fail several claimed tasks at once, each with its own retry
+    /// policy (see [`Queue::fail_many`](crate::queue::Queue::fail_many)).
+    /// Returns `(failed, errors)`: `(id, state)` pairs for the
+    /// tasks failed, and `(id, message)` pairs for the ones that
+    /// failed to fail.
+    fn fail_many(
+        &mut self,
+        ids: &[String],
+        now: u64,
+    ) -> Result<(Vec<(String, TaskState)>, Vec<(String, String)>), StoreError>;
+
     /// The stored result for a finished task, if the task was acked
     /// with one and the result has not been evicted or purged.
     fn result(&self, id: &str) -> Option<TaskResult>;
@@ -209,6 +231,21 @@ impl QueueStore for Queue {
         Ok(Queue::ack(self, id)?)
     }
 
+    fn ack_many(
+        &mut self,
+        ids: &[String],
+    ) -> Result<(Vec<String>, Vec<(String, String)>), StoreError> {
+        Ok(Queue::ack_many(self, ids))
+    }
+
+    fn fail_many(
+        &mut self,
+        ids: &[String],
+        now: u64,
+    ) -> Result<(Vec<(String, TaskState)>, Vec<(String, String)>), StoreError> {
+        Ok(Queue::fail_many(self, ids, now))
+    }
+
     fn ack_with_result(
         &mut self,
         id: &str,
@@ -330,6 +367,21 @@ impl QueueStore for PersistentQueue {
 
     fn ack(&mut self, id: &str) -> Result<Task, StoreError> {
         Ok(PersistentQueue::ack(self, id)?)
+    }
+
+    fn ack_many(
+        &mut self,
+        ids: &[String],
+    ) -> Result<(Vec<String>, Vec<(String, String)>), StoreError> {
+        Ok(PersistentQueue::ack_many(self, ids)?)
+    }
+
+    fn fail_many(
+        &mut self,
+        ids: &[String],
+        now: u64,
+    ) -> Result<(Vec<(String, TaskState)>, Vec<(String, String)>), StoreError> {
+        Ok(PersistentQueue::fail_many(self, ids, now)?)
     }
 
     fn ack_with_result(
