@@ -21,6 +21,21 @@ pub enum StoreError {
     Persist(#[from] PersistError),
 }
 
+impl StoreError {
+    /// True when this error is a capacity rejection — the queue was
+    /// at its cap. The durable backend wraps the queue error in a
+    /// [`PersistError`], so both shapes have to be recognised; the
+    /// server uses this to count rejections separately from generic
+    /// errors.
+    pub fn is_queue_full(&self) -> bool {
+        matches!(
+            self,
+            StoreError::Queue(QueueError::QueueFull { .. })
+                | StoreError::Persist(PersistError::Queue(QueueError::QueueFull { .. }))
+        )
+    }
+}
+
 /// A named queue that can enqueue, claim, ack, and fail tasks.
 pub trait QueueStore: Send {
     fn name(&self) -> &str;
@@ -78,6 +93,13 @@ pub trait QueueStore: Send {
     /// Drop every task in the queue (live + dead). Returns
     /// `(live_removed, dead_removed)`.
     fn purge(&mut self) -> Result<(usize, usize), StoreError>;
+
+    /// Set (or clear, with `None`) the live-task cap. Durable
+    /// backends journal the change, so it survives a restart.
+    fn set_max_depth(&mut self, limit: Option<usize>) -> Result<(), StoreError>;
+
+    /// The live-task cap, if one is set.
+    fn max_depth(&self) -> Option<usize>;
 
     /// `(queued, claimed, delayed, waiting, dead)` counts, for status
     /// reporting. `queued` is ready-to-claim tasks only; tasks whose
@@ -173,6 +195,15 @@ impl QueueStore for Queue {
         Ok(Queue::purge(self))
     }
 
+    fn set_max_depth(&mut self, limit: Option<usize>) -> Result<(), StoreError> {
+        Queue::set_max_depth(self, limit);
+        Ok(())
+    }
+
+    fn max_depth(&self) -> Option<usize> {
+        Queue::max_depth(self)
+    }
+
     fn counts(&self, now: u64) -> QueueCounts {
         count_states(self, now)
     }
@@ -251,6 +282,14 @@ impl QueueStore for PersistentQueue {
 
     fn purge(&mut self) -> Result<(usize, usize), StoreError> {
         Ok(PersistentQueue::purge(self)?)
+    }
+
+    fn set_max_depth(&mut self, limit: Option<usize>) -> Result<(), StoreError> {
+        Ok(PersistentQueue::set_max_depth(self, limit)?)
+    }
+
+    fn max_depth(&self) -> Option<usize> {
+        self.queue().max_depth()
     }
 
     fn counts(&self, now: u64) -> QueueCounts {

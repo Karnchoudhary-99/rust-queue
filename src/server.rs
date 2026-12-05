@@ -60,6 +60,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::DiscardDead { .. } => "discard_dead",
         Request::PurgeDead { .. } => "purge_dead",
         Request::PurgeQueue { .. } => "purge_queue",
+        Request::SetMaxDepth { .. } => "set_max_depth",
         Request::Shutdown => "shutdown",
     }
 }
@@ -358,9 +359,19 @@ impl Server {
                                 id: existing,
                                 duplicate: true,
                             },
-                            Err(e) => Response::Error {
-                                message: e.to_string(),
-                            },
+                            Err(e) => {
+                                // Backpressure is its own signal, not
+                                // a generic error: count rejections
+                                // separately so operators can alert on
+                                // a full queue without wading through
+                                // every error.
+                                if e.is_queue_full() {
+                                    self.metrics.inc_rejected();
+                                }
+                                Response::Error {
+                                    message: e.to_string(),
+                                }
+                            }
                         }
                     }
                     Err(e) => Response::Error {
@@ -390,9 +401,14 @@ impl Server {
                     let ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
                     match store.enqueue_many(tasks) {
                         Ok(()) => Response::EnqueuedMany { queue, ids },
-                        Err(e) => Response::Error {
-                            message: e.to_string(),
-                        },
+                        Err(e) => {
+                            if e.is_queue_full() {
+                                self.metrics.inc_rejected();
+                            }
+                            Response::Error {
+                                message: e.to_string(),
+                            }
+                        }
                     }
                 }
                 Err(e) => Response::Error {
@@ -496,6 +512,7 @@ impl Server {
                             dead,
                             draining: self.is_draining(),
                             in_flight,
+                            max_depth: store.max_depth(),
                         }
                     }
                     None => Response::Status {
@@ -507,6 +524,7 @@ impl Server {
                         dead: 0,
                         draining: self.is_draining(),
                         in_flight,
+                        max_depth: None,
                     },
                 }
             }
@@ -631,6 +649,21 @@ impl Server {
                     message: e.to_string(),
                 },
             },
+            Request::SetMaxDepth { queue, max_depth } => {
+                // A cap change is admin config, not new work: it stays
+                // available while draining, like the dead-letter ops.
+                match self.store(&mut stores, &queue) {
+                    Ok(store) => match store.set_max_depth(max_depth) {
+                        Ok(()) => Response::MaxDepthSet { queue, max_depth },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
         }
     }
 

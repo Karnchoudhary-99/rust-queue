@@ -73,6 +73,8 @@ pub struct QueueStatus {
     /// Requests being handled at the moment of the status check,
     /// excluding the status request itself.
     pub in_flight: usize,
+    /// The live-task cap, if one is set (`None` = unlimited).
+    pub max_depth: Option<usize>,
 }
 
 /// A blocking client for one rust-queue server connection.
@@ -544,6 +546,7 @@ impl Client {
                 dead,
                 draining,
                 in_flight,
+                max_depth,
                 ..
             } => Ok(QueueStatus {
                 queued,
@@ -553,9 +556,33 @@ impl Client {
                 dead,
                 draining,
                 in_flight,
+                max_depth,
             }),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "status",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Set the live-task cap for `queue` (`None` = unlimited).
+    /// Returns the cap the server stored. Creates the queue if
+    /// needed; in durable mode the cap is journaled and survives
+    /// restarts. While the cap is in force, enqueues past it are
+    /// rejected with a server error naming the queue as full.
+    pub fn set_max_depth(
+        &mut self,
+        queue: &str,
+        max_depth: Option<usize>,
+    ) -> Result<Option<usize>, ClientError> {
+        let req = Request::SetMaxDepth {
+            queue: queue.to_string(),
+            max_depth,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::MaxDepthSet { max_depth, .. } => Ok(max_depth),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "max_depth_set",
                 got: Box::new(other),
             }),
         }

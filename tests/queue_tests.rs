@@ -1,4 +1,4 @@
-use rust_queue::{EnqueueOutcome, Priority, Queue, Task, TaskState};
+use rust_queue::{EnqueueOutcome, Priority, Queue, QueueError, Task, TaskState};
 
 fn task(id: &str) -> Task {
     Task::new(id, "q", serde_json::json!({"n": 1}))
@@ -608,4 +608,155 @@ fn purge_releases_idempotency_keys() {
             .unwrap(),
         EnqueueOutcome::Enqueued
     );
+}
+
+#[test]
+fn enqueue_rejected_when_queue_at_capacity() {
+    let mut q = Queue::new("q");
+    q.set_max_depth(Some(2));
+    assert_eq!(q.max_depth(), Some(2));
+    q.enqueue(task("a")).unwrap();
+    q.enqueue(task("b")).unwrap();
+    let err = q.enqueue(task("c")).unwrap_err();
+    assert!(matches!(
+        err,
+        QueueError::QueueFull { ref queue, limit: 2 } if queue == "q"
+    ));
+    assert_eq!(q.live_len(), 2);
+    assert!(q.get("c").is_none());
+}
+
+#[test]
+fn claimed_and_delayed_tasks_count_toward_capacity() {
+    let mut q = Queue::new("q");
+    q.set_max_depth(Some(2));
+    q.enqueue(task("a")).unwrap();
+    // Claimed tasks are still live: one claim does not free a slot.
+    let claimed = q.claim(100, 30).unwrap();
+    assert_eq!(claimed.task.id, "a");
+    q.enqueue(task("b").with_delay(500)).unwrap();
+    assert!(q.enqueue(task("c")).is_err());
+    // Acking frees a slot; a delayed task still holds one.
+    q.ack("a").unwrap();
+    q.enqueue(task("c")).unwrap();
+    assert_eq!(q.live_len(), 2);
+}
+
+#[test]
+fn dead_lettered_tasks_do_not_count_toward_capacity() {
+    let mut q = Queue::new("q");
+    q.set_max_depth(Some(1));
+    q.enqueue(task("a").with_max_attempts(1)).unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    q.fail(&claimed.task.id, 100, 0).unwrap();
+    assert_eq!(q.dead_len(), 1);
+    // The dead task holds no live slot: a fresh enqueue fits.
+    q.enqueue(task("b")).unwrap();
+    assert_eq!(q.live_len(), 1);
+}
+
+#[test]
+fn batch_rejected_whole_when_it_would_exceed_capacity() {
+    let mut q = Queue::new("q");
+    q.set_max_depth(Some(2));
+    q.enqueue(task("a")).unwrap();
+    assert!(q.enqueue_many(vec![task("b"), task("c")]).is_err());
+    assert_eq!(q.live_len(), 1);
+    assert!(q.get("b").is_none());
+    assert!(q.get("c").is_none());
+    // A batch that fits exactly lands.
+    q.enqueue_many(vec![task("b")]).unwrap();
+    assert_eq!(q.live_len(), 2);
+}
+
+#[test]
+fn lowering_cap_below_live_count_blocks_new_enqueues_only() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.enqueue(task("b")).unwrap();
+    q.set_max_depth(Some(1));
+    assert!(q.enqueue(task("c")).is_err());
+    // Existing work is untouched: claims and acks still work.
+    assert_eq!(q.claim(100, 30).unwrap().task.id, "a");
+    q.ack("a").unwrap();
+    assert_eq!(q.live_len(), 1);
+    // Still at the cap (1 live of 1): no room yet.
+    assert!(q.enqueue(task("c")).is_err());
+    assert_eq!(q.claim(100, 30).unwrap().task.id, "b");
+    q.ack("b").unwrap();
+    q.enqueue(task("c")).unwrap();
+}
+
+#[test]
+fn clearing_cap_allows_enqueues_again() {
+    let mut q = Queue::new("q");
+    q.set_max_depth(Some(1));
+    q.enqueue(task("a")).unwrap();
+    assert!(q.enqueue(task("b")).is_err());
+    q.set_max_depth(None);
+    assert_eq!(q.max_depth(), None);
+    q.enqueue(task("b")).unwrap();
+    assert_eq!(q.live_len(), 2);
+}
+
+#[test]
+fn zero_cap_rejects_every_enqueue() {
+    let mut q = Queue::new("q");
+    q.set_max_depth(Some(0));
+    assert!(q.enqueue(task("a")).is_err());
+    assert!(q.is_empty());
+}
+
+#[test]
+fn duplicate_id_error_wins_over_capacity() {
+    let mut q = Queue::new("q");
+    q.set_max_depth(Some(1));
+    q.enqueue(task("a")).unwrap();
+    // Same id again: a caller bug, reported as a duplicate — not
+    // as backpressure.
+    let err = q.enqueue(task("a")).unwrap_err();
+    assert!(matches!(err, QueueError::Duplicate(_, _)));
+}
+
+#[test]
+fn idempotent_duplicate_reported_even_when_queue_full() {
+    let mut q = Queue::new("q");
+    q.set_max_depth(Some(1));
+    q.enqueue_idempotent(task("a").with_idempotency_key("order-42"))
+        .unwrap();
+    // A producer retry under the same key must not fail just
+    // because the queue filled up after the first enqueue.
+    assert_eq!(
+        q.enqueue_idempotent(task("a2").with_idempotency_key("order-42"))
+            .unwrap(),
+        EnqueueOutcome::Duplicate("a".to_string())
+    );
+    // ...but a *new* key under the same cap is still rejected.
+    assert!(matches!(
+        q.enqueue_idempotent(task("b").with_idempotency_key("order-43"))
+            .unwrap_err(),
+        QueueError::QueueFull { .. }
+    ));
+}
+
+#[test]
+fn requeue_dead_rejected_when_queue_full() {
+    let mut q = Queue::new("q");
+    q.set_max_depth(Some(1));
+    q.enqueue(task("a").with_max_attempts(1)).unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    q.fail(&claimed.task.id, 100, 0).unwrap();
+    assert_eq!(q.dead_len(), 1);
+    // A live task took the freed slot, so the dead task cannot come back.
+    q.enqueue(task("b")).unwrap();
+    assert!(matches!(
+        q.requeue_dead("a").unwrap_err(),
+        QueueError::QueueFull { .. }
+    ));
+    assert_eq!(q.dead_len(), 1);
+    // Once the live task is done, the requeue fits again.
+    let claimed = q.claim(100, 30).unwrap();
+    q.ack(&claimed.task.id).unwrap();
+    q.requeue_dead("a").unwrap();
+    assert_eq!(q.live_len(), 1);
 }

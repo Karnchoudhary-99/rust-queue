@@ -18,6 +18,8 @@ pub enum QueueError {
     UnknownDependency(String, String),
     #[error("dependency cycle: {0}")]
     DependencyCycle(String),
+    #[error("queue {queue} is full (limit {limit} live tasks)")]
+    QueueFull { queue: String, limit: usize },
 }
 
 impl From<QueueError> for String {
@@ -42,6 +44,11 @@ pub struct Queue {
     name: String,
     tasks: HashMap<String, Task>,
     dead: Vec<Task>,
+    /// Maximum live tasks (queued, claimed, or delayed) this queue
+    /// will hold. `None` means unlimited. Dead-lettered tasks do not
+    /// count: they already failed and are managed separately. See
+    /// [`Queue::set_max_depth`].
+    max_depth: Option<usize>,
 }
 
 impl Queue {
@@ -50,11 +57,52 @@ impl Queue {
             name: name.into(),
             tasks: HashMap::new(),
             dead: Vec::new(),
+            max_depth: None,
         }
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The live-task cap, if one is set.
+    pub fn max_depth(&self) -> Option<usize> {
+        self.max_depth
+    }
+
+    /// Set (or clear, with `None`) the live-task cap. The cap counts
+    /// live tasks only — queued, claimed, or delayed — so a queue
+    /// already over the new cap keeps working: claims, acks, and
+    /// failures are unaffected, and only new enqueues are rejected
+    /// until the live count drops back under the cap. Lowering the
+    /// cap never drops tasks. A cap of 0 rejects every new enqueue.
+    pub fn set_max_depth(&mut self, limit: Option<usize>) {
+        self.max_depth = limit;
+    }
+
+    /// Live tasks: queued, claimed, and delayed (everything in the
+    /// live map). Dead-lettered tasks are not live.
+    pub fn live_len(&self) -> usize {
+        self.tasks.len()
+    }
+
+    /// Reject the enqueue of `additional` more live tasks when it
+    /// would push the live count past the cap. Called by every
+    /// enqueue path *before* anything is stored (and, for the durable
+    /// backend, before anything is journaled), so a rejected enqueue
+    /// leaves no trace. Callers that replay durable records must not
+    /// use this — replay inserts directly, because the journal was
+    /// written when the cap allowed the task.
+    pub fn check_capacity(&self, additional: usize) -> Result<(), QueueError> {
+        if let Some(limit) = self.max_depth {
+            if self.live_len() + additional > limit {
+                return Err(QueueError::QueueFull {
+                    queue: self.name.clone(),
+                    limit,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -149,11 +197,23 @@ impl Queue {
     }
 
     /// Enqueue a task. Duplicate ids, unknown dependencies, and
-    /// dependency cycles are rejected.
+    /// dependency cycles are rejected, as is any enqueue that would
+    /// push the live count past the cap (see
+    /// [`Queue::set_max_depth`]). Validation errors win over the cap:
+    /// a duplicate id is a caller bug, not backpressure.
     pub fn enqueue(&mut self, task: Task) -> Result<(), QueueError> {
         self.validate_tasks(std::slice::from_ref(&task))?;
+        self.check_capacity(1)?;
         self.tasks.insert(task.id.clone(), task);
         Ok(())
+    }
+
+    /// Insert a task with no validation and no capacity check. Only
+    /// for journal replay: the record was written when the enqueue
+    /// was accepted, so replay must reproduce it exactly — including
+    /// a queue whose cap has since been lowered below the live count.
+    pub(crate) fn enqueue_unchecked(&mut self, task: Task) {
+        self.tasks.insert(task.id.clone(), task);
     }
 
     /// The task holding `key` in this queue, if any — live (queued,
@@ -186,7 +246,10 @@ impl Queue {
     /// including its duplicate-id / dependency validation; a
     /// duplicate id under a *different* key is still rejected.
     /// The key is scoped to this queue only: the same key in another
-    /// queue is a different operation.
+    /// queue is a different operation. A duplicate key is reported
+    /// even when the queue is at its cap: the producer's retry must
+    /// not fail just because the queue filled up after its first
+    /// enqueue — no new task is stored, so the cap is not violated.
     pub fn enqueue_idempotent(&mut self, task: Task) -> Result<EnqueueOutcome, QueueError> {
         if let Some(key) = task.idempotency_key.clone() {
             if let Some(existing) = self.find_by_idempotency_key(&key) {
@@ -203,8 +266,11 @@ impl Queue {
     /// a caller can retry the batch as a unit instead of guessing
     /// which prefix got in. Dependencies may point at other tasks in
     /// the same batch, so a whole chain can be enqueued in one call.
+    /// The batch is also rejected whole when it would push the live
+    /// count past the cap — no partial batch ever lands.
     pub fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), QueueError> {
         self.validate_tasks(&tasks)?;
+        self.check_capacity(tasks.len())?;
         for task in tasks {
             self.tasks.insert(task.id.clone(), task);
         }
@@ -383,7 +449,10 @@ impl Queue {
     /// `max_attempts` kept), so the task gets a full fresh set of
     /// tries; it is claimable immediately. Fails when the id is not
     /// dead-lettered, or when a live task has since reused the id
-    /// (the dead copy is left untouched in that case).
+    /// (the dead copy is left untouched in that case). A requeue
+    /// counts as a new live task, so it is also rejected when the
+    /// queue is already at its cap — requeueing into a full queue
+    /// would just move the overload around.
     pub fn requeue_dead(&mut self, id: &str) -> Result<Task, QueueError> {
         if self.tasks.contains_key(id) {
             return Err(QueueError::Duplicate(id.into(), self.name.clone()));
@@ -393,6 +462,7 @@ impl Queue {
             .iter()
             .position(|t| t.id == id)
             .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        self.check_capacity(1)?;
         let task = self.dead.remove(pos).reset_for_requeue();
         self.tasks.insert(task.id.clone(), task.clone());
         Ok(task)
@@ -432,12 +502,19 @@ impl Queue {
         self.tasks.values()
     }
 
-    /// Rebuild a queue from a snapshot's tasks and dead-letter list.
-    pub fn restore(name: impl Into<String>, tasks: Vec<Task>, dead: Vec<Task>) -> Self {
+    /// Rebuild a queue from a snapshot's tasks and dead-letter list,
+    /// restoring its cap too.
+    pub fn restore(
+        name: impl Into<String>,
+        tasks: Vec<Task>,
+        dead: Vec<Task>,
+        max_depth: Option<usize>,
+    ) -> Self {
         Self {
             name: name.into(),
             tasks: tasks.into_iter().map(|t| (t.id.clone(), t)).collect(),
             dead,
+            max_depth,
         }
     }
 
@@ -448,7 +525,13 @@ impl Queue {
     pub fn apply_record(&mut self, record: &crate::persist::Record) -> Result<(), QueueError> {
         use crate::persist::Record;
         match record {
-            Record::Enqueued { task } => self.enqueue(task.clone()),
+            // Replay inserts directly, bypassing validation and the
+            // capacity cap: the record was written when the enqueue
+            // was accepted, so replay must reproduce it exactly.
+            Record::Enqueued { task } => {
+                self.enqueue_unchecked(task.clone());
+                Ok(())
+            }
             Record::Claimed {
                 id,
                 attempts,
@@ -534,6 +617,10 @@ impl Queue {
             Record::Purged => {
                 self.tasks.clear();
                 self.dead.clear();
+                Ok(())
+            }
+            Record::MaxDepthSet { limit } => {
+                self.max_depth = *limit;
                 Ok(())
             }
         }

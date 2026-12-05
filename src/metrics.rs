@@ -18,6 +18,8 @@ pub struct Metrics {
     schedules_cancelled: AtomicU64,
     schedules_fired: AtomicU64,
     duplicates: AtomicU64,
+    /// Enqueues rejected because the queue was at its capacity cap.
+    rejected: AtomicU64,
     errors: AtomicU64,
 }
 
@@ -55,6 +57,14 @@ impl Metrics {
     pub fn inc_duplicates(&self) {
         self.duplicates.fetch_add(1, Ordering::Relaxed);
     }
+    /// An enqueue (or enqueue_many batch) rejected because the queue
+    /// was at its capacity cap — backpressure, not a caller bug.
+    /// Scheduled firings lost to a full queue are counted as errors
+    /// by the scheduler, not here: this counter is for direct
+    /// producer enqueues only.
+    pub fn inc_rejected(&self) {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_errors(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -71,6 +81,7 @@ impl Metrics {
             schedules_cancelled: self.schedules_cancelled.load(Ordering::Relaxed),
             schedules_fired: self.schedules_fired.load(Ordering::Relaxed),
             duplicates: self.duplicates.load(Ordering::Relaxed),
+            rejected: self.rejected.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
@@ -95,6 +106,8 @@ pub struct MetricsSnapshot {
     pub schedules_fired: u64,
     /// Duplicate enqueues skipped by idempotency key.
     pub duplicates: u64,
+    /// Enqueues rejected because the queue was at capacity.
+    pub rejected: u64,
     pub errors: u64,
 }
 
@@ -159,6 +172,16 @@ impl MetricsSnapshot {
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
             ));
         }
+        // Rejections carry a reason label so new backpressure causes
+        // can be added without renaming the metric. Only "full"
+        // exists today.
+        out.push_str(
+            "# HELP rust_queue_rejected_total Enqueues rejected by backpressure.\n# TYPE rust_queue_rejected_total counter\n",
+        );
+        out.push_str(&format!(
+            "rust_queue_rejected_total{{reason=\"full\"}} {}\n",
+            self.rejected
+        ));
         for (name, help) in [
             ("rust_queue_queued", "Ready-to-claim tasks per queue."),
             ("rust_queue_claimed", "Claimed tasks per queue."),
@@ -217,6 +240,18 @@ mod tests {
         assert!(m
             .render_prometheus()
             .contains("rust_queue_duplicates_total 1\n"));
+    }
+
+    #[test]
+    fn rejected_counter_renders_with_full_reason() {
+        let m = Metrics::new();
+        m.inc_rejected();
+        m.inc_rejected();
+        let snap = m.snapshot();
+        assert_eq!(snap.rejected, 2);
+        assert!(m
+            .render_prometheus()
+            .contains("rust_queue_rejected_total{reason=\"full\"} 2\n"));
     }
 
     #[test]

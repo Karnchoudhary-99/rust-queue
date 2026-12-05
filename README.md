@@ -70,6 +70,18 @@ The roadmap is complete; the pace rule holds the public flip until
   `draining` + `in_flight`; `/healthz` reports `draining` for load
   balancers.
   See [docs/graceful-shutdown.md](docs/graceful-shutdown.md).
+- [x] Queue capacity limits & backpressure (2026-12-05): per-queue
+  `max_depth` cap on live tasks (queued + claimed + delayed;
+  dead-lettered tasks do not count) — enqueues past the cap are
+  rejected with a `queue … is full` error, batches atomically, and
+  counted as `rust_queue_rejected_total{reason="full"}`. Set with the
+  `set_max_depth` wire op, `Client::set_max_depth`, or
+  `rq capacity <n|none>`; reported in `status` as `max_depth`.
+  Lowering a cap never drops tasks; idempotent duplicates are still
+  reported when full; requeueing a dead task counts as a new live
+  task. The cap is journaled in durable mode and folded into
+  checkpoints, so it survives restarts.
+  See [docs/capacity.md](docs/capacity.md).
 
 ## Quick start
 
