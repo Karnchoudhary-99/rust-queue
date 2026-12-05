@@ -530,6 +530,30 @@ impl Queue {
         self.ack_with_result(id, None, 0)
     }
 
+    /// Acknowledge several claimed tasks in one call, for workers
+    /// that finish a batch together (a bulk insert, a page of
+    /// sends). Each id is acked independently: a bad id (unknown,
+    /// or not claimed) is reported in `errors` and does not stop
+    /// the rest of the batch — partial success is the point of a
+    /// batch, and the caller can retry just the failed ids. No
+    /// result is stored for any task — use
+    /// [`Queue::ack_with_result`] when a worker produced a return
+    /// value. Returns `(acked, errors)`: the ids acked, in the
+    /// order given, and `(id, message)` pairs for the ones that
+    /// failed. Duplicate ids in the input ack once and error once
+    /// (the second ack finds the task already gone).
+    pub fn ack_many(&mut self, ids: &[String]) -> (Vec<String>, Vec<(String, String)>) {
+        let mut acked = Vec::new();
+        let mut errors = Vec::new();
+        for id in ids {
+            match self.ack(id) {
+                Ok(task) => acked.push(task.id),
+                Err(e) => errors.push((id.clone(), e.to_string())),
+            }
+        }
+        (acked, errors)
+    }
+
     /// Acknowledge a claimed task, storing its result when one is
     /// given: the task is removed and its [`TaskResult`] is kept for
     /// later retrieval with [`Queue::result`]. At most
@@ -646,6 +670,30 @@ impl Queue {
                 .delay_for_attempt(task.attempts, crate::retry::seed_for(&task.id))
         };
         self.fail(id, now, backoff_secs)
+    }
+
+    /// Fail several claimed tasks in one call, each with its own
+    /// retry policy (see [`Queue::fail_with_policy`]). Like
+    /// [`Queue::ack_many`], each id is handled independently: a bad
+    /// id is reported in `errors` and does not stop the rest.
+    /// Returns `(failed, errors)`: `(id, state)` pairs for the
+    /// tasks failed — `state` is `Queued` for a retry and `Dead`
+    /// for a dead-letter — and `(id, message)` pairs for the ones
+    /// that failed to fail.
+    pub fn fail_many(
+        &mut self,
+        ids: &[String],
+        now: u64,
+    ) -> (Vec<(String, TaskState)>, Vec<(String, String)>) {
+        let mut failed = Vec::new();
+        let mut errors = Vec::new();
+        for id in ids {
+            match self.fail_with_policy(id, now) {
+                Ok(state) => failed.push((id.clone(), state)),
+                Err(e) => errors.push((id.clone(), e.to_string())),
+            }
+        }
+        (failed, errors)
     }
 
     /// Return expired claims to the queued state.
