@@ -1577,3 +1577,86 @@ fn server_metrics_count_aged_claims() {
         other => panic!("expected status, got {other:?}"),
     }
 }
+
+#[test]
+fn get_result_and_status_see_durable_state_after_restart() {
+    let dir = std::env::temp_dir().join(format!("rq-result-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let server = Server::durable(&dir);
+    assert!(matches!(
+        server.handle(Request::Enqueue {
+            queue: "reports".into(),
+            task: Task::new("r1", "reports", serde_json::json!({"month": "2026-11"})),
+            delay_secs: 0,
+            ttl_secs: 0,
+        }),
+        Response::Enqueued { .. }
+    ));
+    assert!(matches!(
+        server.handle(Request::Claim {
+            queue: "reports".into(),
+            visibility_timeout_secs: 30,
+        }),
+        Response::Claimed { task: Some(_), .. }
+    ));
+    assert!(matches!(
+        server.handle(Request::Ack {
+            queue: "reports".into(),
+            id: "r1".into(),
+            result: Some(serde_json::json!({"rows": 42})),
+        }),
+        Response::Acked {
+            result_stored: true,
+            ..
+        }
+    ));
+    drop(server);
+
+    // A fresh server on the same data dir: the read-only ops must
+    // load the queue from disk instead of reporting an unloaded
+    // queue as empty. (This caught a real bug: get_result returned
+    // None after a restart because the queue was never loaded.)
+    let server2 = Server::durable(&dir);
+    match server2.handle(Request::GetResult {
+        queue: "reports".into(),
+        id: "r1".into(),
+    }) {
+        Response::TaskResult {
+            result: Some(stored),
+            ..
+        } => {
+            assert_eq!(stored.result, serde_json::json!({"rows": 42}));
+            assert_eq!(stored.attempts, 1);
+        }
+        other => panic!("result did not survive restart: {other:?}"),
+    }
+    match server2.handle(Request::Status {
+        queue: "reports".into(),
+    }) {
+        Response::Status {
+            queued,
+            claimed,
+            dead,
+            ..
+        } => assert_eq!((queued, claimed, dead), (0, 0, 0)),
+        other => panic!("unexpected status: {other:?}"),
+    }
+    // A never-seen queue still answers None — and the read must not
+    // create its directory on disk.
+    assert!(matches!(
+        server2.handle(Request::GetResult {
+            queue: "nope".into(),
+            id: "r1".into(),
+        }),
+        Response::TaskResult { result: None, .. }
+    ));
+    assert!(!dir.join("nope").exists());
+    assert!(matches!(
+        server2.handle(Request::Status {
+            queue: "nope".into(),
+        }),
+        Response::Status { queued: 0, .. }
+    ));
+    assert!(!dir.join("nope").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
