@@ -58,6 +58,11 @@ pub enum Record {
     Expired { ids: Vec<String> },
     /// The whole queue was purged (live + dead tasks dropped).
     Purged,
+    /// The live-task cap changed (see
+    /// [`Queue::set_max_depth`](crate::queue::Queue::set_max_depth)).
+    /// `None` clears the cap. Replay just sets the field — a cap
+    /// change never drops or resurrects tasks.
+    MaxDepthSet { limit: Option<usize> },
 }
 
 /// What can go wrong while reading or writing durable state.
@@ -212,9 +217,12 @@ impl PersistentQueue {
     /// Enqueue a task; the record is fsynced before the task is visible.
     /// Dependencies are validated *before* journaling: a rejected
     /// enqueue (unknown dependency, cycle, duplicate) must not leave
-    /// a journal record that a replay would choke on.
+    /// a journal record that a replay would choke on. The capacity
+    /// cap is checked before journaling too, for the same reason: a
+    /// rejected enqueue must leave no trace a restart could resurrect.
     pub fn enqueue(&mut self, task: Task) -> Result<(), PersistError> {
         self.queue.validate_tasks(std::slice::from_ref(&task))?;
+        self.queue.check_capacity(1)?;
         self.journal
             .append(&Record::Enqueued { task: task.clone() })?;
         Ok(self.queue.enqueue(task)?)
@@ -233,6 +241,7 @@ impl PersistentQueue {
             }
         }
         self.queue.validate_tasks(std::slice::from_ref(&task))?;
+        self.queue.check_capacity(1)?;
         self.journal
             .append(&Record::Enqueued { task: task.clone() })?;
         self.queue.enqueue(task)?;
@@ -332,7 +341,9 @@ impl PersistentQueue {
 
     /// Requeue a dead-lettered task with a fresh retry budget,
     /// journaling the reset copy first. A journal failure leaves the
-    /// dead list untouched.
+    /// dead list untouched. The capacity cap is checked before
+    /// journaling: a requeue into a full queue is rejected, not
+    /// recorded.
     pub fn requeue_dead(&mut self, id: &str) -> Result<Task, PersistError> {
         let dead = self
             .queue
@@ -344,6 +355,7 @@ impl PersistentQueue {
         if self.queue.get(id).is_some() {
             return Err(QueueError::Duplicate(id.into(), self.queue.name().into()).into());
         }
+        self.queue.check_capacity(1)?;
         let reset = dead.reset_for_requeue();
         self.journal.append(&Record::DeadRequeued { task: reset })?;
         Ok(self.queue.requeue_dead(id)?)
@@ -368,9 +380,12 @@ impl PersistentQueue {
     /// Enqueue several tasks at once, journaling each one before it
     /// is visible (same per-record fsync as a single enqueue). The
     /// batch is validated up front, so a duplicate rejects the whole
-    /// batch before anything is journaled.
+    /// batch before anything is journaled. The capacity cap is
+    /// checked up front too, so a batch that would overflow the queue
+    /// journals nothing.
     pub fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), PersistError> {
         self.queue.validate_tasks(&tasks)?;
+        self.queue.check_capacity(tasks.len())?;
         for task in &tasks {
             self.journal
                 .append(&Record::Enqueued { task: task.clone() })?;
@@ -429,6 +444,17 @@ impl PersistentQueue {
     pub fn purge(&mut self) -> Result<(usize, usize), PersistError> {
         self.journal.append(&Record::Purged)?;
         Ok(self.queue.purge())
+    }
+
+    /// Set the live-task cap, journaling the change first so it
+    /// survives a restart (and is captured by the next checkpoint's
+    /// snapshot). Any limit is accepted — including one below the
+    /// current live count, which only blocks new enqueues until the
+    /// queue drains back under it.
+    pub fn set_max_depth(&mut self, limit: Option<usize>) -> Result<(), PersistError> {
+        self.journal.append(&Record::MaxDepthSet { limit })?;
+        self.queue.set_max_depth(limit);
+        Ok(())
     }
 
     /// Write a snapshot of the full queue state and truncate the journal.

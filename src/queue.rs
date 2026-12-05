@@ -619,6 +619,10 @@ impl Queue {
                 self.dead.clear();
                 Ok(())
             }
+            Record::MaxDepthSet { limit } => {
+                self.max_depth = *limit;
+                Ok(())
+            }
         }
     }
 }

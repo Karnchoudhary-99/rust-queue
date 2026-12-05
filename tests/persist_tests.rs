@@ -547,3 +547,81 @@ fn idempotency_key_survives_checkpoint() {
     assert_eq!(pq.queue().len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cap_survives_restart_and_checkpoint() {
+    let dir = tmpdir("cap-restart");
+    let mut q = PersistentQueue::open(&dir, "demo").unwrap();
+    q.enqueue(demo_task("t1")).unwrap();
+    q.set_max_depth(Some(2)).unwrap();
+    q.enqueue(demo_task("t2")).unwrap();
+    assert!(q.enqueue(demo_task("t3")).is_err());
+    // Restart: the cap is replayed from the journal, and the third
+    // task was never journaled, so it stays gone.
+    drop(q);
+    let mut q = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(q.queue().max_depth(), Some(2));
+    assert_eq!(q.queue().live_len(), 2);
+    assert!(q.enqueue(demo_task("t3")).is_err());
+    // Checkpoint folds the cap into the snapshot; the journal is
+    // truncated, so the reopen below reads the snapshot only.
+    q.checkpoint().unwrap();
+    drop(q);
+    let q = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(q.queue().max_depth(), Some(2));
+    assert_eq!(q.queue().live_len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejected_enqueue_writes_no_journal_record() {
+    let dir = tmpdir("cap-no-journal");
+    let mut q = PersistentQueue::open(&dir, "demo").unwrap();
+    q.set_max_depth(Some(1)).unwrap();
+    q.enqueue(demo_task("t1")).unwrap();
+    assert!(matches!(
+        q.enqueue(demo_task("t2")).unwrap_err(),
+        rust_queue::persist::PersistError::Queue(QueueError::QueueFull { .. })
+    ));
+    // The journal holds exactly the cap change + the one accepted
+    // enqueue: a restart must not resurrect the rejected task.
+    let journal = fs::read_to_string(dir.join("journal.log")).unwrap();
+    assert_eq!(journal.lines().count(), 2);
+    drop(q);
+    let q = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(q.queue().live_len(), 1);
+    assert!(q.queue().get("t2").is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cap_replay_does_not_block_restoring_over_cap_tasks() {
+    // A cap lowered below the live count must not stop a restart
+    // from restoring the tasks that were already there.
+    let dir = tmpdir("cap-replay-over");
+    let mut q = PersistentQueue::open(&dir, "demo").unwrap();
+    q.enqueue(demo_task("t1")).unwrap();
+    q.enqueue(demo_task("t2")).unwrap();
+    q.set_max_depth(Some(1)).unwrap();
+    drop(q);
+    let q = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(q.queue().max_depth(), Some(1));
+    assert_eq!(q.queue().live_len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clearing_cap_is_journaled_too() {
+    let dir = tmpdir("cap-clear");
+    let mut q = PersistentQueue::open(&dir, "demo").unwrap();
+    q.set_max_depth(Some(1)).unwrap();
+    q.enqueue(demo_task("t1")).unwrap();
+    assert!(q.enqueue(demo_task("t2")).is_err());
+    q.set_max_depth(None).unwrap();
+    q.enqueue(demo_task("t2")).unwrap();
+    drop(q);
+    let q = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(q.queue().max_depth(), None);
+    assert_eq!(q.queue().live_len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
