@@ -980,3 +980,24 @@ fn purge_drops_stored_results_too() {
     assert!(q.result("a").is_none());
     assert!(q.stored_results().is_empty());
 }
+
+#[test]
+fn re_enqueueing_an_id_drops_the_old_result() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.claim(1000, 30).unwrap();
+    q.ack_with_result("a", Some(serde_json::json!({"run": 1})), 1000)
+        .unwrap();
+    assert!(q.result("a").is_some());
+    // The id is reusable once the old task is acked — but the new
+    // task has not finished yet, so polling must see null, never
+    // the previous run's result.
+    q.enqueue(task("a")).unwrap();
+    assert!(q.result("a").is_none());
+    assert_eq!(q.results_len(), 0);
+    assert!(q.stored_results().is_empty());
+    q.claim(1000, 30).unwrap();
+    q.ack_with_result("a", Some(serde_json::json!({"run": 2})), 1001)
+        .unwrap();
+    assert_eq!(q.result("a").unwrap().result, serde_json::json!({"run": 2}));
+}

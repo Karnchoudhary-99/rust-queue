@@ -254,10 +254,15 @@ impl Queue {
     /// dependency cycles are rejected, as is any enqueue that would
     /// push the live count past the cap (see
     /// [`Queue::set_max_depth`]). Validation errors win over the cap:
-    /// a duplicate id is a caller bug, not backpressure.
+    /// a duplicate id is a caller bug, not backpressure. An id that
+    /// already has a stored result (from a previous task acked under
+    /// the same id) has that result dropped: the new task has not
+    /// finished yet, and a producer polling `get_result` while it
+    /// runs must see `null`, never the previous run's result.
     pub fn enqueue(&mut self, task: Task) -> Result<(), QueueError> {
         self.validate_tasks(std::slice::from_ref(&task))?;
         self.check_capacity(1)?;
+        self.drop_result(&task.id);
         self.tasks.insert(task.id.clone(), task);
         Ok(())
     }
@@ -266,8 +271,22 @@ impl Queue {
     /// for journal replay: the record was written when the enqueue
     /// was accepted, so replay must reproduce it exactly — including
     /// a queue whose cap has since been lowered below the live count.
+    /// Like [`Queue::enqueue`], a stored result for the same id is
+    /// dropped: replay must agree with the live path, which drops
+    /// the previous run's result when the id is reused.
     pub(crate) fn enqueue_unchecked(&mut self, task: Task) {
+        self.drop_result(&task.id);
         self.tasks.insert(task.id.clone(), task);
+    }
+
+    /// Drop the stored result for `id`, if any — used when the id is
+    /// reused by a new task (see [`Queue::enqueue`]). Removes the id
+    /// from the eviction order too, so the order never holds ids with
+    /// no result.
+    fn drop_result(&mut self, id: &str) {
+        if self.results.remove(id).is_some() {
+            self.result_order.retain(|stored| stored != id);
+        }
     }
 
     /// The task holding `key` in this queue, if any — live (queued,
@@ -326,6 +345,7 @@ impl Queue {
         self.validate_tasks(&tasks)?;
         self.check_capacity(tasks.len())?;
         for task in tasks {
+            self.drop_result(&task.id);
             self.tasks.insert(task.id.clone(), task);
         }
         Ok(())
