@@ -1927,3 +1927,244 @@ fn batch_ack_and_fail_stay_available_while_draining() {
     assert_eq!(server.metrics().snapshot().acked, 1);
     assert_eq!(server.metrics().snapshot().failed, 1);
 }
+
+#[test]
+fn list_tasks_over_tcp_filters_and_paginates() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for id in ["a", "b", "c"] {
+        assert!(matches!(
+            client.request(&Request::Enqueue {
+                queue: "q".into(),
+                task: task(id),
+                delay_secs: 0,
+                ttl_secs: 0,
+            }),
+            Response::Enqueued { .. }
+        ));
+    }
+    // One claim: "a" is first (same creation second, id tie-break).
+    assert!(matches!(
+        client.request(&Request::Claim {
+            queue: "q".into(),
+            visibility_timeout_secs: 30,
+        }),
+        Response::Claimed { task: Some(_), .. }
+    ));
+    let list = |client: &mut Client, state: Option<TaskState>, limit: usize, offset: usize| {
+        client.request(&Request::ListTasks {
+            queue: "q".into(),
+            state,
+            limit,
+            offset,
+        })
+    };
+    match list(&mut client, None, 100, 0) {
+        Response::TaskList { tasks, total, .. } => {
+            assert_eq!(total, 3);
+            assert_eq!(
+                tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                vec!["a", "b", "c"]
+            );
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+    match list(&mut client, Some(TaskState::Claimed), 100, 0) {
+        Response::TaskList { tasks, total, .. } => {
+            assert_eq!(total, 1);
+            assert_eq!(tasks[0].id, "a");
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+    match list(&mut client, Some(TaskState::Queued), 100, 0) {
+        Response::TaskList { tasks, total, .. } => {
+            assert_eq!(total, 2);
+            assert_eq!(
+                tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                vec!["b", "c"]
+            );
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+    match list(&mut client, None, 1, 1) {
+        Response::TaskList { tasks, total, .. } => {
+            assert_eq!(total, 3);
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].id, "b");
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+    // A Done filter finds nothing: acked tasks leave the queue.
+    match list(&mut client, Some(TaskState::Done), 100, 0) {
+        Response::TaskList { tasks, total, .. } => {
+            assert_eq!(total, 0);
+            assert!(tasks.is_empty());
+        }
+        other => panic!("unexpected list response: {other:?}"),
+    }
+}
+
+#[test]
+fn get_task_over_tcp_finds_live_and_dead_but_not_acked() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("live"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("doomed").with_max_attempts(1),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    // The claim takes "doomed" first (id tie-break); one failure
+    // dead-letters it.
+    assert!(matches!(
+        client.request(&Request::Claim {
+            queue: "q".into(),
+            visibility_timeout_secs: 30,
+        }),
+        Response::Claimed { task: Some(_), .. }
+    ));
+    assert!(matches!(
+        client.request(&Request::Fail {
+            queue: "q".into(),
+            id: "doomed".into(),
+            backoff_secs: Some(0),
+        }),
+        Response::Failed {
+            state: TaskState::Dead,
+            ..
+        }
+    ));
+    match client.request(&Request::GetTask {
+        queue: "q".into(),
+        id: "doomed".into(),
+    }) {
+        Response::TaskFound { task: Some(t), .. } => assert_eq!(t.state, TaskState::Dead),
+        other => panic!("unexpected get response: {other:?}"),
+    }
+    match client.request(&Request::GetTask {
+        queue: "q".into(),
+        id: "live".into(),
+    }) {
+        Response::TaskFound { task: Some(t), .. } => assert_eq!(t.state, TaskState::Queued),
+        other => panic!("unexpected get response: {other:?}"),
+    }
+    assert!(matches!(
+        client.request(&Request::GetTask {
+            queue: "q".into(),
+            id: "nope".into(),
+        }),
+        Response::TaskFound { task: None, .. }
+    ));
+    // Ack a task and it is gone from inspection too.
+    client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("done"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    assert!(matches!(
+        client.request(&Request::Claim {
+            queue: "q".into(),
+            visibility_timeout_secs: 30,
+        }),
+        Response::Claimed { task: Some(_), .. }
+    ));
+    assert!(matches!(
+        client.request(&Request::Ack {
+            queue: "q".into(),
+            id: "done".into(),
+            result: None,
+        }),
+        Response::Acked { .. }
+    ));
+    assert!(matches!(
+        client.request(&Request::GetTask {
+            queue: "q".into(),
+            id: "done".into(),
+        }),
+        Response::TaskFound { task: None, .. }
+    ));
+}
+
+#[test]
+fn list_and_get_on_unknown_queue_do_not_create_it() {
+    let dir = std::env::temp_dir().join(format!("rq-listing-unknown-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let server = Server::durable(&dir);
+    assert!(matches!(
+        server.handle(Request::ListTasks {
+            queue: "never-seen".into(),
+            state: None,
+            limit: 100,
+            offset: 0,
+        }),
+        Response::TaskList {
+            tasks,
+            total: 0,
+            ..
+        } if tasks.is_empty()
+    ));
+    assert!(!dir.join("never-seen").exists());
+    assert!(matches!(
+        server.handle(Request::GetTask {
+            queue: "never-seen".into(),
+            id: "t1".into(),
+        }),
+        Response::TaskFound { task: None, .. }
+    ));
+    assert!(!dir.join("never-seen").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_tasks_sees_durable_state_after_restart() {
+    let dir = std::env::temp_dir().join(format!("rq-listing-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let server = Server::durable(&dir);
+    for id in ["x", "y"] {
+        assert!(matches!(
+            server.handle(Request::Enqueue {
+                queue: "jobs".into(),
+                task: Task::new(id, "jobs", serde_json::json!({"job": id})),
+                delay_secs: 0,
+                ttl_secs: 0,
+            }),
+            Response::Enqueued { .. }
+        ));
+    }
+    drop(server);
+
+    // A fresh server on the same data dir: the read-only list must
+    // load the queue from disk instead of reporting an unloaded
+    // queue as empty.
+    let server2 = Server::durable(&dir);
+    match server2.handle(Request::ListTasks {
+        queue: "jobs".into(),
+        state: None,
+        limit: 100,
+        offset: 0,
+    }) {
+        Response::TaskList { tasks, total, .. } => {
+            assert_eq!(total, 2);
+            assert_eq!(
+                tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                vec!["x", "y"]
+            );
+        }
+        other => panic!("list did not survive restart: {other:?}"),
+    }
+    match server2.handle(Request::GetTask {
+        queue: "jobs".into(),
+        id: "y".into(),
+    }) {
+        Response::TaskFound { task: Some(t), .. } => assert_eq!(t.state, TaskState::Queued),
+        other => panic!("get did not survive restart: {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
