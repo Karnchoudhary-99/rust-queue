@@ -1169,7 +1169,9 @@ fn ack_many_acks_good_ids_and_reports_bad_ones() {
     assert_eq!(errors.len(), 2);
     assert!(errors[0].1.contains("not claimed"));
     assert!(errors[1].1.contains("not found"));
-    assert_eq!(q.len(), 2); // b still claimed, c still queued
+    // len counts queued tasks only: "c" is queued, "b" is claimed.
+    assert_eq!(q.len(), 1);
+    assert_eq!(q.get("b").unwrap().state, TaskState::Claimed);
 }
 
 #[test]
