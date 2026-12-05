@@ -924,6 +924,9 @@ fn client_ack_many_and_fail_many_round_trip() {
     assert_eq!(failed[0].1, TaskState::Queued);
     assert_eq!(errors.len(), 1);
     let status = client.status("emails").expect("status");
-    assert_eq!(status.queued, 1); // t3 is retrying
+    // t3 is retrying with the default fixed 5s backoff, so it is
+    // delayed, not queued, right after the fail.
+    assert_eq!(status.queued, 0);
+    assert_eq!(status.delayed, 1);
     assert_eq!(status.claimed, 0);
 }

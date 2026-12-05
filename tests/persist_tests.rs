@@ -923,7 +923,10 @@ fn batch_ack_survives_journal_replay() {
         assert_eq!(errors.len(), 1);
     } // "crash": drop without checkpoint, journal only
     let pq = PersistentQueue::open(&dir, "demo").unwrap();
-    assert_eq!(pq.queue().len(), 1); // only t3 left, still claimed
+    // Only t3 is left, still claimed (len counts queued tasks only).
+    assert_eq!(pq.queue().len(), 0);
+    let t3 = pq.queue().get("t3").expect("t3 survives");
+    assert_eq!(t3.state, TaskState::Claimed);
     assert!(pq.queue().get("t1").is_none());
     assert!(pq.queue().get("t2").is_none());
     let _ = fs::remove_dir_all(&dir);
