@@ -25,6 +25,10 @@
 //! rq --data-dir ./data resume  # resume the queue: queued tasks are claimable again
 //! rq --data-dir ./data ack-many <id1,id2>   # ack several claimed tasks at once
 //! rq --data-dir ./data fail-many <id1,id2>  # fail several claimed tasks at once
+//! rq --data-dir ./data tasks               # list tasks, oldest first
+//! rq --data-dir ./data tasks queued         # list only queued tasks
+//! rq --data-dir ./data tasks --limit 2 --offset 2  # page through them
+//! rq --data-dir ./data inspect <id>        # show one task as JSON
 //! rq heartbeat                       # in-memory demo: a 12s job keeps its
 //!                                    # 5s lease alive by extending it
 //! rq chain                           # in-memory demo: extract -> transform -> load
@@ -35,7 +39,9 @@
 //!                                    # the retry returns the original id
 //!                                    # and stores nothing new
 //! ```
-use rust_queue::{AgingConfig, PersistentQueue, Priority, Queue, QueueStore, RetryPolicy, Task};
+use rust_queue::{
+    AgingConfig, PersistentQueue, Priority, Queue, QueueStore, RetryPolicy, Task, TaskState,
+};
 use std::env;
 use std::process::ExitCode;
 
@@ -63,12 +69,30 @@ fn run() -> Result<(), String> {
     let mut data_dir: Option<String> = None;
     let mut command: Option<String> = None;
     let mut command_arg: Option<String> = None;
+    let mut limit: usize = 100;
+    let mut offset: usize = 0;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--data-dir" => {
                 i += 1;
                 data_dir = Some(args.get(i).ok_or("--data-dir needs a path")?.clone());
+            }
+            "--limit" => {
+                i += 1;
+                limit = args
+                    .get(i)
+                    .ok_or("--limit needs a number")?
+                    .parse()
+                    .map_err(|_| "--limit needs a number".to_string())?;
+            }
+            "--offset" => {
+                i += 1;
+                offset = args
+                    .get(i)
+                    .ok_or("--offset needs a number")?
+                    .parse()
+                    .map_err(|_| "--offset needs a number".to_string())?;
             }
             other => {
                 if command.is_none() {
@@ -131,7 +155,7 @@ fn run() -> Result<(), String> {
                     claim_in_memory(&mut q, now);
                     Ok(())
                 }
-                Some(cmd) => run_admin(&mut q, cmd, command_arg.as_deref(), now),
+                Some(cmd) => run_admin(&mut q, cmd, command_arg.as_deref(), now, limit, offset),
             }
         }
         Some(dir) => {
@@ -194,7 +218,7 @@ fn run() -> Result<(), String> {
                     println!("checkpoint written; journal truncated");
                     Ok(())
                 }
-                Some(cmd) => run_admin(&mut pq, cmd, command_arg.as_deref(), now),
+                Some(cmd) => run_admin(&mut pq, cmd, command_arg.as_deref(), now, limit, offset),
                 None => Ok(()),
             }
         }
@@ -210,8 +234,63 @@ fn run_admin(
     command: &str,
     arg: Option<&str>,
     now: u64,
+    limit: usize,
+    offset: usize,
 ) -> Result<(), String> {
     match command {
+        "tasks" => {
+            // `rq tasks [state] [--limit n] [--offset n]` lists tasks
+            // oldest first; the optional state is queued | claimed |
+            // done | dead (no state = every task). A Done filter is
+            // always empty — acked tasks leave the queue.
+            let state = match arg {
+                None | Some("all") => None,
+                Some("queued") => Some(TaskState::Queued),
+                Some("claimed") => Some(TaskState::Claimed),
+                Some("done") => Some(TaskState::Done),
+                Some("dead") => Some(TaskState::Dead),
+                Some(other) => {
+                    return Err(format!(
+                        "tasks needs a state: queued | claimed | done | dead, got {other}"
+                    ));
+                }
+            };
+            let (page, total) = store.list_tasks(state, limit, offset);
+            if page.is_empty() {
+                println!("no tasks (total {total})");
+            } else {
+                println!("showing {} of {total} task(s)", page.len(),);
+                for task in &page {
+                    println!(
+                        "{} {:?} {:?} attempts={}/{} created_at={} payload={}",
+                        task.id,
+                        task.state,
+                        task.priority,
+                        task.attempts,
+                        task.max_attempts,
+                        task.created_at,
+                        task.payload
+                    );
+                }
+            }
+            Ok(())
+        }
+        "inspect" => {
+            let id = arg.ok_or("inspect needs a task id")?;
+            match store.get_task(id) {
+                Some(task) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&task).map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
+                None => {
+                    println!("no task with id {id}");
+                    Ok(())
+                }
+            }
+        }
         "dead" => {
             let dead = store.dead_tasks();
             if dead.is_empty() {
