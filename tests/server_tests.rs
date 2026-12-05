@@ -2061,28 +2061,39 @@ fn get_task_over_tcp_finds_live_and_dead_but_not_acked() {
         }),
         Response::TaskFound { task: None, .. }
     ));
-    // Ack a task and it is gone from inspection too.
+    // Ack a task and it is gone from inspection too. The claim takes
+    // the oldest ready task, which may be "live" (enqueued a second
+    // earlier) rather than "done": claim until "done" is the one
+    // held, acking anything else first. (The first version of this
+    // test assumed the claim would take "done" — CI caught it: on a
+    // slower runner the two enqueues straddle a second boundary, so
+    // "live" wins the FIFO order.)
     client.request(&Request::Enqueue {
         queue: "q".into(),
         task: task("done"),
         delay_secs: 0,
         ttl_secs: 0,
     });
-    assert!(matches!(
-        client.request(&Request::Claim {
+    loop {
+        let claimed = match client.request(&Request::Claim {
             queue: "q".into(),
             visibility_timeout_secs: 30,
-        }),
-        Response::Claimed { task: Some(_), .. }
-    ));
-    assert!(matches!(
-        client.request(&Request::Ack {
-            queue: "q".into(),
-            id: "done".into(),
-            result: None,
-        }),
-        Response::Acked { .. }
-    ));
+        }) {
+            Response::Claimed { task: Some(c), .. } => c.task.id,
+            other => panic!("unexpected claim response: {other:?}"),
+        };
+        assert!(matches!(
+            client.request(&Request::Ack {
+                queue: "q".into(),
+                id: claimed.clone(),
+                result: None,
+            }),
+            Response::Acked { .. }
+        ));
+        if claimed == "done" {
+            break;
+        }
+    }
     assert!(matches!(
         client.request(&Request::GetTask {
             queue: "q".into(),
