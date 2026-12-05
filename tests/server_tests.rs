@@ -1660,3 +1660,81 @@ fn get_result_and_status_see_durable_state_after_restart() {
     assert!(!dir.join("nope").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn extend_claim_renews_lease_over_tcp() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("t1"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    let claimed = client.request(&Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    let first_deadline = match claimed {
+        Response::Claimed { task: Some(c), .. } => c.claim_deadline,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    // Renew for 60s: the new deadline must be later than the old one
+    // (measured from the server clock, not stacked — but with a 60s
+    // extension over a 30s lease it is strictly later either way).
+    let extended = client.request(&Request::ExtendClaim {
+        queue: "q".into(),
+        id: "t1".into(),
+        extra_secs: 60,
+    });
+    let new_deadline = match extended {
+        Response::ClaimExtended { claim_deadline, .. } => claim_deadline,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(new_deadline > first_deadline);
+    // Still claimed: a second claim finds nothing to take.
+    assert!(matches!(
+        client.request(&Request::Claim {
+            queue: "q".into(),
+            visibility_timeout_secs: 30,
+        }),
+        Response::Claimed { task: None, .. }
+    ));
+    // The ack still works after the extension.
+    assert!(matches!(
+        client.request(&Request::Ack {
+            queue: "q".into(),
+            id: "t1".into(),
+            result: None,
+        }),
+        Response::Acked { .. }
+    ));
+    // Unknown id and a zero extension are both errors, not new
+    // deadlines.
+    assert!(matches!(
+        client.request(&Request::ExtendClaim {
+            queue: "q".into(),
+            id: "nope".into(),
+            extra_secs: 60,
+        }),
+        Response::Error { .. }
+    ));
+    client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("t2"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    client.request(&Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(
+        client.request(&Request::ExtendClaim {
+            queue: "q".into(),
+            id: "t2".into(),
+            extra_secs: 0,
+        }),
+        Response::Error { .. }
+    ));
+}
