@@ -118,6 +118,19 @@ pub enum Request {
         #[serde(default)]
         backoff_secs: Option<u64>,
     },
+    /// Renew a claimed task's visibility timeout: the new deadline is
+    /// `now + extra_secs` (measured from the server's clock at
+    /// receipt, not stacked on the old deadline). Answered by
+    /// [`Response::ClaimExtended`], or an error when the task is not
+    /// currently claimed, its claim already lapsed, or `extra_secs`
+    /// is outside `1..=MAX_CLAIM_EXTENSION_SECS`. Allowed while the
+    /// server is draining, like ack/fail — a worker finishing its
+    /// task during a drain still needs its lease.
+    ExtendClaim {
+        queue: String,
+        id: String,
+        extra_secs: u64,
+    },
     /// Queue depth and dead-letter counts.
     Status { queue: String },
     /// Register a recurring job: every `interval_secs` seconds the
@@ -248,6 +261,13 @@ pub enum Response {
         queue: String,
         id: String,
         state: TaskState,
+    },
+    /// A claimed task's visibility timeout was renewed;
+    /// `claim_deadline` is the new deadline (epoch seconds).
+    ClaimExtended {
+        queue: String,
+        id: String,
+        claim_deadline: u64,
     },
     Status {
         queue: String,
@@ -789,6 +809,36 @@ mod tests {
                 aging: None
             } if queue == "q"
         ));
+    }
+
+    #[test]
+    fn extend_claim_decodes_both_directions() {
+        let req = decode_request(r#"{"op":"extend_claim","queue":"q","id":"t1","extra_secs":60}"#)
+            .unwrap();
+        assert!(matches!(
+            req,
+            Request::ExtendClaim {
+                queue,
+                id,
+                extra_secs: 60
+            } if queue == "q" && id == "t1"
+        ));
+        let resp = decode_response(
+            r#"{"op":"claim_extended","queue":"q","id":"t1","claim_deadline":1070}"#,
+        )
+        .unwrap();
+        match resp {
+            Response::ClaimExtended {
+                queue,
+                id,
+                claim_deadline,
+            } => {
+                assert_eq!(queue, "q");
+                assert_eq!(id, "t1");
+                assert_eq!(claim_deadline, 1070);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 
     #[test]

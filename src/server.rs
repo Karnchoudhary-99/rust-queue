@@ -52,6 +52,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::Ack { .. } => "ack",
         Request::GetResult { .. } => "get_result",
         Request::Fail { .. } => "fail",
+        Request::ExtendClaim { .. } => "extend_claim",
         Request::Status { .. } => "status",
         Request::Schedule { .. } => "schedule",
         Request::CancelSchedule { .. } => "cancel_schedule",
@@ -595,6 +596,31 @@ impl Server {
                         },
                     }
                 }
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            },
+            Request::ExtendClaim {
+                queue,
+                id,
+                extra_secs,
+            } => match self.store(&mut stores, &queue) {
+                // Renewing a lease is not new work: it stays available
+                // while draining, like ack/fail, so a worker finishing
+                // its task during a drain can still hold its claim.
+                Ok(store) => match store.extend_claim(&id, now, extra_secs) {
+                    Ok(claim_deadline) => {
+                        self.metrics.inc_claims_extended();
+                        Response::ClaimExtended {
+                            queue,
+                            id,
+                            claim_deadline,
+                        }
+                    }
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                },
                 Err(e) => Response::Error {
                     message: e.to_string(),
                 },

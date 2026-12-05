@@ -19,7 +19,10 @@
 //! rq --data-dir ./data aging        # show the priority-aging config
 //! rq --data-dir ./data aging 60:2   # +1 priority every 60s waited, up to 2 boosts
 //! rq --data-dir ./data aging none   # turn aging off
+//! rq --data-dir ./data extend <id>:<extra_secs>  # renew a claimed task's lease
 //! rq --data-dir ./data result <id>  # show a finished task's stored result
+//! rq heartbeat                       # in-memory demo: a 12s job keeps its
+//!                                    # 5s lease alive by extending it
 //! rq chain                           # in-memory demo: extract -> transform -> load
 //! rq retry exponential:5:2:300       # in-memory demo: fail one task repeatedly,
 //!                                    # printing the growing retry delay
@@ -100,6 +103,15 @@ fn run() -> Result<(), String> {
     if command.as_deref() == Some("idem") {
         let key = command_arg.as_deref().unwrap_or("order-42").to_string();
         return idem_demo(now, &key);
+    }
+
+    // The heartbeat demo runs on a fresh in-memory queue: one task
+    // claimed with a 5s lease, then 12s of simulated work where the
+    // lease is renewed every 2s — plus the contrast: a second task
+    // claimed and never extended is claimable again once its lease
+    // lapses.
+    if command.as_deref() == Some("heartbeat") {
+        return heartbeat_demo(now);
     }
 
     match data_dir {
@@ -228,6 +240,29 @@ fn run_admin(
         "purge" => {
             let (live, dead) = store.purge().map_err(|e| e.to_string())?;
             println!("purged {live} live and {dead} dead task(s)");
+            Ok(())
+        }
+        "extend" => {
+            // `rq extend <id>:<extra_secs>` renews a claimed task's
+            // lease; the new deadline is now + extra_secs. This uses
+            // the real wall clock, not the demo `now`: a lease lives
+            // on the server's clock, and the demo clock (1_000_000)
+            // would set a deadline decades in the past.
+            let spec = arg.ok_or("extend needs '<id>:<extra_secs>', e.g. rq extend t1:60")?;
+            let (id, secs) = spec
+                .split_once(':')
+                .ok_or_else(|| format!("extend needs '<id>:<extra_secs>', got {spec}"))?;
+            let extra_secs: u64 = secs
+                .parse()
+                .map_err(|_| format!("extend needs '<id>:<extra_secs>', got {spec}"))?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let deadline = store
+                .extend_claim(id, now, extra_secs)
+                .map_err(|e| e.to_string())?;
+            println!("extended {id} (new deadline {deadline})");
             Ok(())
         }
         "result" => {
@@ -373,6 +408,50 @@ fn retry_demo(mut now: u64, policy: RetryPolicy) -> Result<(), String> {
             _ => break,
         }
     }
+    Ok(())
+}
+
+fn heartbeat_demo(now: u64) -> Result<(), String> {
+    let mut q = Queue::new("heartbeat-demo");
+    q.enqueue(Task::new(
+        "slow",
+        "heartbeat-demo",
+        serde_json::json!({"job": "slow"}),
+    ))
+    .map_err(|e| e.to_string())?;
+    let claimed = q.claim(now, 5).expect("task claimable");
+    println!(
+        "claimed slow (deadline {} — 5s lease)",
+        claimed.claim_deadline
+    );
+    // 12s of work in 2s steps, renewing the 5s lease each step: the
+    // claim never lapses, so no other worker can take the task.
+    let mut t = now;
+    while t < now + 12 {
+        t += 2;
+        let deadline = q.extend_claim("slow", t, 5).map_err(|e| e.to_string())?;
+        println!("t+{:>2}: extended, new deadline {}", t - now, deadline);
+    }
+    q.ack("slow").map_err(|e| e.to_string())?;
+    println!("acked slow after 12s of work; the claim never lapsed");
+    // Contrast: a second task claimed with the same 5s lease and
+    // never extended is claimable again once its deadline passes.
+    q.enqueue(Task::new(
+        "fast",
+        "heartbeat-demo",
+        serde_json::json!({"job": "fast"}),
+    ))
+    .map_err(|e| e.to_string())?;
+    let claimed = q.claim(now, 5).expect("task claimable");
+    println!(
+        "claimed fast (deadline {} — no heartbeat this time)",
+        claimed.claim_deadline
+    );
+    let retaken = q.claim(now + 6, 5).expect("lease lapsed, task is back");
+    println!(
+        "t+6: {} reclaimed by another worker (its lease had lapsed)",
+        retaken.task.id
+    );
     Ok(())
 }
 

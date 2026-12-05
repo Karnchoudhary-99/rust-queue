@@ -26,7 +26,7 @@ pub use client::{Client, ClientError, QueueStatus};
 pub use metrics::{Metrics, MetricsSnapshot};
 pub use persist::{Journal, PersistentQueue, Record, Replay, Snapshot};
 pub use protocol::{Request, Response};
-pub use queue::{ClaimedTask, EnqueueOutcome, Queue, QueueError};
+pub use queue::{ClaimedTask, EnqueueOutcome, Queue, QueueError, MAX_CLAIM_EXTENSION_SECS};
 pub use result::{TaskResult, MAX_STORED_RESULTS};
 pub use retry::{seed_for, RetryPolicy};
 pub use schedule::{Schedule, ScheduleError, ScheduleRegistry};

@@ -83,6 +83,9 @@ pub struct QueueStatus {
 /// A blocking client for one rust-queue server connection.
 #[derive(Debug)]
 pub struct Client {
+    /// The address this client connected to — a worker's heartbeat
+    /// thread opens its own connection to the same server.
+    addr: String,
     writer: TcpStream,
     reader: BufReader<TcpStream>,
 }
@@ -105,9 +108,17 @@ impl Client {
         stream.set_write_timeout(Some(timeout))?;
         let reader = BufReader::new(stream.try_clone()?);
         Ok(Self {
+            addr: addr.to_string(),
             writer: stream,
             reader,
         })
+    }
+
+    /// The address this client is connected to, as passed to
+    /// [`Client::connect`]. A heartbeat thread uses it to open a
+    /// second connection to the same server.
+    pub fn addr(&self) -> &str {
+        &self.addr
     }
 
     /// Send one request and read one response line. This is the raw
@@ -491,6 +502,30 @@ impl Client {
             Response::Failed { state, .. } => Ok(state),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "failed",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Renew a claimed task's visibility timeout, returning the new
+    /// claim deadline (epoch seconds). The extension is measured from
+    /// the server's clock at receipt — see
+    /// [`Request::ExtendClaim`](crate::protocol::Request::ExtendClaim).
+    pub fn extend_claim(
+        &mut self,
+        queue: &str,
+        id: &str,
+        extra_secs: u64,
+    ) -> Result<u64, ClientError> {
+        let req = Request::ExtendClaim {
+            queue: queue.to_string(),
+            id: id.to_string(),
+            extra_secs,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::ClaimExtended { claim_deadline, .. } => Ok(claim_deadline),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "claim_extended",
                 got: Box::new(other),
             }),
         }

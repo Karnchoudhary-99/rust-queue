@@ -788,3 +788,57 @@ fn old_style_journal_ack_without_result_replays_as_plain_ack() {
     assert_eq!(pq.queue().results_len(), 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn extended_claim_survives_restart_via_journal() {
+    let dir = tmpdir("pq-extend");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        let claimed = pq.claim(1_000, 30).unwrap().unwrap();
+        assert_eq!(claimed.claim_deadline, 1_030);
+        // 10s into the work, renew for 60s: the new deadline is 1070,
+        // and that is what the journal must remember.
+        assert_eq!(pq.extend_claim("t1", 1_010, 60).unwrap(), 1_070);
+    } // crash while claimed, no ack
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    // Past the original deadline but before the extended one: the
+    // task is still invisible, so the extension really was replayed.
+    assert!(pq.claim(1_040, 30).unwrap().is_none());
+    let reclaimed = pq.claim(1_071, 30).unwrap().unwrap();
+    assert_eq!(reclaimed.task.id, "t1");
+    assert_eq!(reclaimed.task.attempts, 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extended_claim_survives_checkpoint() {
+    let dir = tmpdir("pq-extend-checkpoint");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.claim(1_000, 30).unwrap().unwrap();
+        pq.extend_claim("t1", 1_010, 60).unwrap();
+        pq.checkpoint().unwrap();
+    }
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert!(pq.claim(1_040, 30).unwrap().is_none());
+    assert_eq!(pq.claim(1_071, 30).unwrap().unwrap().task.id, "t1");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejected_extension_writes_no_journal_record() {
+    let dir = tmpdir("pq-extend-rejected");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        // Never claimed: the extension is rejected, and the journal
+        // must stay exactly as it was (one Enqueued line).
+        assert!(pq.extend_claim("t1", 1_000, 30).is_err());
+        let journal = fs::read_to_string(dir.join("journal.log")).unwrap();
+        assert_eq!(journal.lines().count(), 1);
+        assert!(journal.contains("\"enqueued\""));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

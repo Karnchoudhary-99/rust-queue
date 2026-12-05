@@ -94,6 +94,15 @@ pub trait QueueStore: Send {
     /// when the caller passes one.
     fn fail_with_policy(&mut self, id: &str, now: u64) -> Result<TaskState, StoreError>;
 
+    /// Renew a claimed task's visibility timeout, returning the new
+    /// claim deadline (`now + extra_secs`). See
+    /// [`Queue::extend_claim`](crate::queue::Queue::extend_claim).
+    /// Durable backends journal the new deadline, so it survives a
+    /// restart. Fails when the task is not currently claimed (or its
+    /// claim already lapsed), or when `extra_secs` is outside
+    /// `1..=MAX_CLAIM_EXTENSION_SECS`.
+    fn extend_claim(&mut self, id: &str, now: u64, extra_secs: u64) -> Result<u64, StoreError>;
+
     /// Dead-lettered tasks, oldest first, for admin inspection.
     fn dead_tasks(&self) -> Vec<Task>;
 
@@ -212,6 +221,10 @@ impl QueueStore for Queue {
         Ok(Queue::fail_with_policy(self, id, now)?)
     }
 
+    fn extend_claim(&mut self, id: &str, now: u64, extra_secs: u64) -> Result<u64, StoreError> {
+        Ok(Queue::extend_claim(self, id, now, extra_secs)?)
+    }
+
     fn dead_tasks(&self) -> Vec<Task> {
         Queue::dead_tasks(self).to_vec()
     }
@@ -320,6 +333,10 @@ impl QueueStore for PersistentQueue {
 
     fn fail_with_policy(&mut self, id: &str, now: u64) -> Result<TaskState, StoreError> {
         Ok(PersistentQueue::fail_with_policy(self, id, now)?)
+    }
+
+    fn extend_claim(&mut self, id: &str, now: u64, extra_secs: u64) -> Result<u64, StoreError> {
+        Ok(PersistentQueue::extend_claim(self, id, now, extra_secs)?)
     }
 
     fn dead_tasks(&self) -> Vec<Task> {

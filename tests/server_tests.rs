@@ -497,15 +497,26 @@ fn schedule_fires_recurring_tasks_and_cancel_stops_it() {
     };
     assert_eq!(id, "sched-1");
 
-    // At least two firings in ~2.5s (1s ticker, 1s interval).
-    std::thread::sleep(std::time::Duration::from_millis(2600));
-    let status = client.request(&Request::Status {
-        queue: "ticks".into(),
-    });
-    let queued = match status {
-        Response::Status { queued, .. } => queued,
-        other => panic!("unexpected status: {other:?}"),
-    };
+    // At least two firings: the ticker runs every 1s and the interval
+    // is 1s, so two firings land in ~2s — but poll with a deadline
+    // instead of a fixed sleep, so a loaded runner (CI) that delays
+    // one tick does not flake the test (it did on PR #18's first CI
+    // run: 1 firing in 2.6s).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut queued = 0;
+    while std::time::Instant::now() < deadline {
+        let status = client.request(&Request::Status {
+            queue: "ticks".into(),
+        });
+        queued = match status {
+            Response::Status { queued, .. } => queued,
+            other => panic!("unexpected status: {other:?}"),
+        };
+        if queued >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     assert!(queued >= 2, "expected >= 2 fired tasks, got {queued}");
 
     // Fired tasks trace back to the schedule.
@@ -1659,4 +1670,82 @@ fn get_result_and_status_see_durable_state_after_restart() {
     ));
     assert!(!dir.join("nope").exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extend_claim_renews_lease_over_tcp() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("t1"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    let claimed = client.request(&Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    let first_deadline = match claimed {
+        Response::Claimed { task: Some(c), .. } => c.claim_deadline,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    // Renew for 60s: the new deadline must be later than the old one
+    // (measured from the server clock, not stacked — but with a 60s
+    // extension over a 30s lease it is strictly later either way).
+    let extended = client.request(&Request::ExtendClaim {
+        queue: "q".into(),
+        id: "t1".into(),
+        extra_secs: 60,
+    });
+    let new_deadline = match extended {
+        Response::ClaimExtended { claim_deadline, .. } => claim_deadline,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(new_deadline > first_deadline);
+    // Still claimed: a second claim finds nothing to take.
+    assert!(matches!(
+        client.request(&Request::Claim {
+            queue: "q".into(),
+            visibility_timeout_secs: 30,
+        }),
+        Response::Claimed { task: None, .. }
+    ));
+    // The ack still works after the extension.
+    assert!(matches!(
+        client.request(&Request::Ack {
+            queue: "q".into(),
+            id: "t1".into(),
+            result: None,
+        }),
+        Response::Acked { .. }
+    ));
+    // Unknown id and a zero extension are both errors, not new
+    // deadlines.
+    assert!(matches!(
+        client.request(&Request::ExtendClaim {
+            queue: "q".into(),
+            id: "nope".into(),
+            extra_secs: 60,
+        }),
+        Response::Error { .. }
+    ));
+    client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("t2"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    client.request(&Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(
+        client.request(&Request::ExtendClaim {
+            queue: "q".into(),
+            id: "t2".into(),
+            extra_secs: 0,
+        }),
+        Response::Error { .. }
+    ));
 }

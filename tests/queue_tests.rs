@@ -1,5 +1,6 @@
 use rust_queue::{
-    AgingConfig, EnqueueOutcome, Priority, Queue, QueueError, Task, TaskState, MAX_STORED_RESULTS,
+    AgingConfig, EnqueueOutcome, Priority, Queue, QueueError, Task, TaskState,
+    MAX_CLAIM_EXTENSION_SECS, MAX_STORED_RESULTS,
 };
 
 fn task(id: &str) -> Task {
@@ -1000,4 +1001,91 @@ fn re_enqueueing_an_id_drops_the_old_result() {
     q.ack_with_result("a", Some(serde_json::json!({"run": 2})), 1001)
         .unwrap();
     assert_eq!(q.result("a").unwrap().result, serde_json::json!({"run": 2}));
+}
+
+#[test]
+fn extend_claim_moves_deadline_from_now() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    let claimed = q.claim(1000, 30).unwrap();
+    assert_eq!(claimed.claim_deadline, 1030);
+    // 10s into the work, renew for 60s: the new deadline is measured
+    // from now, not stacked on the old one.
+    let deadline = q.extend_claim("a", 1010, 60).unwrap();
+    assert_eq!(deadline, 1070);
+    assert_eq!(q.get("a").unwrap().claim_deadline, 1070);
+    // A second extension re-anchors again instead of stacking.
+    assert_eq!(q.extend_claim("a", 1020, 60).unwrap(), 1080);
+}
+
+#[test]
+fn extend_claim_rejects_bad_extensions() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.claim(1000, 30).unwrap();
+    assert!(matches!(
+        q.extend_claim("a", 1005, 0),
+        Err(QueueError::InvalidExtension(_))
+    ));
+    assert!(matches!(
+        q.extend_claim("a", 1005, MAX_CLAIM_EXTENSION_SECS + 1),
+        Err(QueueError::InvalidExtension(_))
+    ));
+    // The max is accepted.
+    assert_eq!(
+        q.extend_claim("a", 1005, MAX_CLAIM_EXTENSION_SECS).unwrap(),
+        1005 + MAX_CLAIM_EXTENSION_SECS
+    );
+}
+
+#[test]
+fn extend_claim_requires_a_live_claim() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.enqueue(task("b")).unwrap();
+    // Unknown id.
+    assert!(matches!(
+        q.extend_claim("nope", 1000, 30),
+        Err(QueueError::NotFound(_))
+    ));
+    // Queued, never claimed.
+    assert!(matches!(
+        q.extend_claim("a", 1000, 30),
+        Err(QueueError::NotClaimed(_))
+    ));
+    // Claimed, then acked.
+    q.claim(1000, 30).unwrap();
+    q.ack("a").unwrap();
+    assert!(matches!(
+        q.extend_claim("a", 1000, 30),
+        Err(QueueError::NotFound(_))
+    ));
+    // Claimed, then lapsed: the lease is gone, so the old holder
+    // cannot resurrect it — another worker may already hold it.
+    let claimed = q.claim(1000, 30).unwrap();
+    assert_eq!(claimed.task.id, "b");
+    assert!(matches!(
+        q.extend_claim("b", 1030, 30),
+        Err(QueueError::NotClaimed(_))
+    ));
+    assert!(matches!(
+        q.extend_claim("b", 2000, 30),
+        Err(QueueError::NotClaimed(_))
+    ));
+}
+
+#[test]
+fn extend_claim_keeps_task_from_being_reclaimed() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.enqueue(task("b")).unwrap();
+    q.claim(1000, 30).unwrap();
+    // Without an extension, "a" would be claimable again at 1030.
+    // Extend at 1020 for 60s: a claim at 1050 must take "b", not "a".
+    q.extend_claim("a", 1020, 60).unwrap();
+    let next = q.claim(1050, 30).unwrap();
+    assert_eq!(next.task.id, "b");
+    // And at 1081 the extended lease has lapsed, so "a" is back.
+    let again = q.claim(1081, 30).unwrap();
+    assert_eq!(again.task.id, "a");
 }
