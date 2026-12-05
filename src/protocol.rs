@@ -114,6 +114,26 @@ pub enum Request {
     /// record). Read-only: an unknown queue answers `None` and the
     /// queue is not created.
     GetResult { queue: String, id: String },
+    /// List tasks in `queue` for inspection, oldest first. `state`
+    /// filters by lifecycle state (`None` = every task, live and
+    /// dead-lettered); `limit`/`offset` paginate (defaults 100/0).
+    /// Answered by [`Response::TaskList`] with the page and the
+    /// filtered `total`. Read-only: an unknown queue lists empty and
+    /// the queue is not created. See `docs/task-listing.md`.
+    ListTasks {
+        queue: String,
+        #[serde(default)]
+        state: Option<TaskState>,
+        #[serde(default = "default_list_limit")]
+        limit: usize,
+        #[serde(default)]
+        offset: usize,
+    },
+    /// Fetch one task by id, live or dead-lettered. Answered by
+    /// [`Response::TaskFound`] with `task: None` when the id is
+    /// unknown or was acked. Read-only: an unknown queue answers
+    /// `None` and the queue is not created.
+    GetTask { queue: String, id: String },
     /// Fail a claimed task: retry with backoff, or dead-letter it once
     /// `max_attempts` is reached. When `backoff_secs` is `None` (the
     /// default when omitted) the server uses the task's own retry
@@ -229,6 +249,10 @@ fn default_visibility_timeout() -> u64 {
     30
 }
 
+fn default_list_limit() -> usize {
+    100
+}
+
 /// One entry in a batch response's `errors`: the id that failed and
 /// the server's message for it (e.g. `task t1 not found`). The rest
 /// of the batch still landed — see [`Response::AckedMany`].
@@ -307,6 +331,20 @@ pub enum Response {
         queue: String,
         id: String,
         result: Option<TaskResult>,
+    },
+    /// One page of [`Request::ListTasks`]: the tasks in the page
+    /// (oldest first) and the filtered count before pagination.
+    TaskList {
+        queue: String,
+        tasks: Vec<Task>,
+        total: usize,
+    },
+    /// One task from [`Request::GetTask`], or `None` when the id is
+    /// unknown or was acked.
+    TaskFound {
+        queue: String,
+        id: String,
+        task: Option<Task>,
     },
     Failed {
         queue: String,
@@ -548,6 +586,22 @@ mod tests {
             Request::ListSchedules,
             Request::ListDead {
                 queue: "emails".into(),
+            },
+            Request::ListTasks {
+                queue: "emails".into(),
+                state: Some(TaskState::Queued),
+                limit: 10,
+                offset: 0,
+            },
+            Request::ListTasks {
+                queue: "emails".into(),
+                state: None,
+                limit: 100,
+                offset: 0,
+            },
+            Request::GetTask {
+                queue: "emails".into(),
+                id: "t1".into(),
             },
             Request::RequeueDead {
                 queue: "emails".into(),
