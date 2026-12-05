@@ -13,6 +13,7 @@
 
 use crate::aging::AgingConfig;
 use crate::queue::{ClaimedTask, EnqueueOutcome, Queue, QueueError};
+use crate::result::TaskResult;
 use crate::task::{Task, TaskState};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -31,8 +32,16 @@ pub enum Record {
         attempts: u32,
         claim_deadline: u64,
     },
-    /// A claimed task was acknowledged (removed).
-    Acked { id: String },
+    /// A claimed task was acknowledged (removed). `result` is the
+    /// return value the worker handed back, if any — it is stored
+    /// alongside the ack so a restart replays the same stored result.
+    /// Journal lines written before results existed carry no `result`
+    /// field; they still decode (`None`) and replay as plain acks.
+    Acked {
+        id: String,
+        #[serde(default)]
+        result: Option<TaskResult>,
+    },
     /// A claimed task failed; `state` is the state it moved to
     /// (`Queued` for a retry, `Dead` for dead-lettering) and
     /// `not_before` is its new earliest-claim time.
@@ -198,6 +207,7 @@ impl PersistentQueue {
                 snap.dead,
                 snap.max_depth,
                 snap.aging,
+                snap.results,
             ),
             None => Queue::new(name),
         };
@@ -283,8 +293,26 @@ impl PersistentQueue {
         Ok(self.queue.claim(now, visibility_timeout_secs))
     }
 
-    /// Acknowledge a claimed task, journaling the ack first.
+    /// Acknowledge a claimed task, journaling the ack first. No
+    /// result is stored — use [`PersistentQueue::ack_with_result`]
+    /// when the worker produced a return value.
     pub fn ack(&mut self, id: &str) -> Result<Task, PersistError> {
+        self.ack_with_result(id, None, 0)
+    }
+
+    /// Acknowledge a claimed task with its result, journaling the ack
+    /// (with the result) before it is applied in memory, so a crash
+    /// can never lose a stored result — and a restart replays the
+    /// same result with the same `finished_at` and `attempts`. The
+    /// journal record is written even when the queue is already at
+    /// its result cap: replay applies the same eviction, so memory
+    /// and journal agree.
+    pub fn ack_with_result(
+        &mut self,
+        id: &str,
+        result: Option<serde_json::Value>,
+        now: u64,
+    ) -> Result<Task, PersistError> {
         let task = self
             .queue
             .get(id)
@@ -292,8 +320,22 @@ impl PersistentQueue {
         if task.state != TaskState::Claimed {
             return Err(QueueError::NotClaimed(id.into()).into());
         }
-        self.journal.append(&Record::Acked { id: id.into() })?;
-        Ok(self.queue.ack(id)?)
+        let stored = result.map(|value| {
+            TaskResult::new(
+                task.id.clone(),
+                task.queue.clone(),
+                value,
+                now,
+                task.attempts,
+            )
+        });
+        self.journal.append(&Record::Acked {
+            id: id.into(),
+            result: stored.clone(),
+        })?;
+        Ok(self
+            .queue
+            .ack_with_result(id, stored.map(|r| r.result), now)?)
     }
 
     /// Fail a claimed task (retry with backoff, or dead-letter),
@@ -514,6 +556,11 @@ pub struct Snapshot {
     /// still load.
     #[serde(default)]
     pub aging: Option<AgingConfig>,
+    /// Stored task results at checkpoint time, oldest first.
+    /// Defaults to empty for snapshots written before results
+    /// existed, so old snapshots still load.
+    #[serde(default)]
+    pub results: Vec<TaskResult>,
 }
 
 impl Snapshot {
@@ -525,6 +572,7 @@ impl Snapshot {
             dead: queue.dead_tasks().to_vec(),
             max_depth: queue.max_depth(),
             aging: queue.aging(),
+            results: queue.stored_results(),
         }
     }
 

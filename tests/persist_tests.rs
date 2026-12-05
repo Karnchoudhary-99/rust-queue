@@ -40,7 +40,10 @@ fn journal_append_and_replay_round_trips_all_record_types() {
             state: TaskState::Queued,
             not_before: 1_000_060,
         },
-        Record::Acked { id: "t1".into() },
+        Record::Acked {
+            id: "t1".into(),
+            result: None,
+        },
     ];
     let mut journal = Journal::open(&path).unwrap();
     for record in &records {
@@ -122,6 +125,7 @@ fn snapshot_round_trips_queue_state_and_leaves_no_temp_file() {
         snap.dead,
         snap.max_depth,
         snap.aging,
+        snap.results,
     );
     assert_eq!(restored.len(), 2);
     let _ = fs::remove_dir_all(&dir);

@@ -8,6 +8,7 @@
 use crate::aging::AgingConfig;
 use crate::persist::{PersistError, PersistentQueue};
 use crate::queue::{ClaimedTask, EnqueueOutcome, Queue, QueueError};
+use crate::result::TaskResult;
 use crate::task::{Task, TaskState};
 
 /// Per-queue depth snapshot: `(queued, claimed, delayed, waiting, dead)`.
@@ -70,6 +71,20 @@ pub trait QueueStore: Send {
     fn expire(&mut self, now: u64) -> Result<Vec<String>, StoreError>;
 
     fn ack(&mut self, id: &str) -> Result<Task, StoreError>;
+
+    /// Acknowledge a claimed task, storing its result when one is
+    /// given (see [`Queue::ack_with_result`](crate::queue::Queue::ack_with_result)).
+    /// Durable backends journal the result, so it survives a restart.
+    fn ack_with_result(
+        &mut self,
+        id: &str,
+        result: Option<serde_json::Value>,
+        now: u64,
+    ) -> Result<Task, StoreError>;
+
+    /// The stored result for a finished task, if the task was acked
+    /// with one and the result has not been evicted or purged.
+    fn result(&self, id: &str) -> Option<TaskResult>;
 
     fn fail(&mut self, id: &str, now: u64, backoff_secs: u64) -> Result<TaskState, StoreError>;
 
@@ -176,6 +191,19 @@ impl QueueStore for Queue {
         Ok(Queue::ack(self, id)?)
     }
 
+    fn ack_with_result(
+        &mut self,
+        id: &str,
+        result: Option<serde_json::Value>,
+        now: u64,
+    ) -> Result<Task, StoreError> {
+        Ok(Queue::ack_with_result(self, id, result, now)?)
+    }
+
+    fn result(&self, id: &str) -> Option<TaskResult> {
+        Queue::result(self, id).cloned()
+    }
+
     fn fail(&mut self, id: &str, now: u64, backoff_secs: u64) -> Result<TaskState, StoreError> {
         Ok(Queue::fail(self, id, now, backoff_secs)?)
     }
@@ -271,6 +299,19 @@ impl QueueStore for PersistentQueue {
 
     fn ack(&mut self, id: &str) -> Result<Task, StoreError> {
         Ok(PersistentQueue::ack(self, id)?)
+    }
+
+    fn ack_with_result(
+        &mut self,
+        id: &str,
+        result: Option<serde_json::Value>,
+        now: u64,
+    ) -> Result<Task, StoreError> {
+        Ok(PersistentQueue::ack_with_result(self, id, result, now)?)
+    }
+
+    fn result(&self, id: &str) -> Option<TaskResult> {
+        self.queue().result(id).cloned()
     }
 
     fn fail(&mut self, id: &str, now: u64, backoff_secs: u64) -> Result<TaskState, StoreError> {

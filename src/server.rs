@@ -50,6 +50,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::ClaimMany { .. } => "claim_many",
         Request::Expire { .. } => "expire",
         Request::Ack { .. } => "ack",
+        Request::GetResult { .. } => "get_result",
         Request::Fail { .. } => "fail",
         Request::Status { .. } => "status",
         Request::Schedule { .. } => "schedule",
@@ -296,7 +297,12 @@ impl Server {
                     }
                 }
             }
-            ("ack", Response::Acked { .. }) => self.metrics.inc_acked(),
+            ("ack", Response::Acked { result_stored, .. }) => {
+                self.metrics.inc_acked();
+                if *result_stored {
+                    self.metrics.inc_results_stored();
+                }
+            }
             ("fail", Response::Failed { state, .. }) => {
                 self.metrics.inc_failed();
                 if *state == crate::task::TaskState::Dead {
@@ -469,17 +475,48 @@ impl Server {
                     message: e.to_string(),
                 },
             },
-            Request::Ack { queue, id } => match self.store(&mut stores, &queue) {
-                Ok(store) => match store.ack(&id) {
-                    Ok(task) => Response::Acked { queue, id: task.id },
-                    Err(e) => Response::Error {
-                        message: e.to_string(),
-                    },
-                },
+            Request::Ack { queue, id, result } => match self.store(&mut stores, &queue) {
+                Ok(store) => {
+                    let result_stored = result.is_some();
+                    let acked = match result {
+                        Some(value) => store.ack_with_result(&id, Some(value), now),
+                        None => store.ack(&id),
+                    };
+                    match acked {
+                        Ok(task) => Response::Acked {
+                            queue,
+                            id: task.id,
+                            result_stored,
+                        },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 Err(e) => Response::Error {
                     message: e.to_string(),
                 },
             },
+            Request::GetResult { queue, id } => {
+                if !valid_queue_name(&queue) {
+                    return Response::Error {
+                        message: format!("invalid queue name: {queue}"),
+                    };
+                }
+                // Read-only like status: it must not create the queue.
+                match stores.get(&queue) {
+                    Some(store) => Response::TaskResult {
+                        queue,
+                        id: id.clone(),
+                        result: store.result(&id),
+                    },
+                    None => Response::TaskResult {
+                        queue,
+                        id,
+                        result: None,
+                    },
+                }
+            }
             Request::Fail {
                 queue,
                 id,

@@ -24,6 +24,9 @@ pub struct Metrics {
     /// the task was claimed at an effective priority higher than the
     /// one it was enqueued with.
     aged_claims: AtomicU64,
+    /// Acks that stored a task result (see
+    /// [`TaskResult`](crate::result::TaskResult)).
+    results_stored: AtomicU64,
     errors: AtomicU64,
 }
 
@@ -74,6 +77,10 @@ impl Metrics {
     pub fn inc_aged_claims(&self) {
         self.aged_claims.fetch_add(1, Ordering::Relaxed);
     }
+    /// An ack that stored a task result.
+    pub fn inc_results_stored(&self) {
+        self.results_stored.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_errors(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -92,6 +99,7 @@ impl Metrics {
             duplicates: self.duplicates.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
             aged_claims: self.aged_claims.load(Ordering::Relaxed),
+            results_stored: self.results_stored.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
@@ -120,6 +128,8 @@ pub struct MetricsSnapshot {
     pub rejected: u64,
     /// Claims where aging lifted the task above its base priority.
     pub aged_claims: u64,
+    /// Acks that stored a task result.
+    pub results_stored: u64,
     pub errors: u64,
 }
 
@@ -177,6 +187,11 @@ impl MetricsSnapshot {
                 "rust_queue_aged_claims_total",
                 self.aged_claims,
                 "Claims where priority aging lifted the task above its base priority.",
+            ),
+            (
+                "rust_queue_results_stored_total",
+                self.results_stored,
+                "Acks that stored a task result.",
             ),
             (
                 "rust_queue_errors_total",
@@ -269,6 +284,17 @@ mod tests {
         assert!(m
             .render_prometheus()
             .contains("rust_queue_aged_claims_total 2\n"));
+    }
+
+    #[test]
+    fn results_stored_counter_renders() {
+        let m = Metrics::new();
+        m.inc_results_stored();
+        let snap = m.snapshot();
+        assert_eq!(snap.results_stored, 1);
+        assert!(m
+            .render_prometheus()
+            .contains("rust_queue_results_stored_total 1\n"));
     }
 
     #[test]

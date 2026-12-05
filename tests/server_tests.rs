@@ -100,6 +100,7 @@ fn enqueue_claim_ack_round_trip() {
     let acked = client.request(&Request::Ack {
         queue: "emails".into(),
         id: claimed_id,
+        result: None,
     });
     assert!(matches!(acked, Response::Acked { id, .. } if id == "high"));
 
@@ -135,6 +136,7 @@ fn ack_unknown_task_is_error() {
     let resp = client.request(&Request::Ack {
         queue: "q".into(),
         id: "nope".into(),
+        result: None,
     });
     assert!(matches!(resp, Response::Error { .. }));
 }
@@ -650,6 +652,7 @@ fn server_metrics_count_handled_requests() {
         server.handle(Request::Ack {
             queue: "q".into(),
             id: "t2".into(),
+            result: None,
         }),
         Response::Acked { .. }
     ));
@@ -658,6 +661,7 @@ fn server_metrics_count_handled_requests() {
         server.handle(Request::Ack {
             queue: "q".into(),
             id: "nope".into(),
+            result: None,
         }),
         Response::Error { .. }
     ));
@@ -1137,6 +1141,7 @@ fn dependency_chain_over_tcp() {
         client.request(&Request::Ack {
             queue: "q".into(),
             id: "extract".into(),
+            result: None,
         }),
         Response::Acked { .. }
     ));
@@ -1215,6 +1220,7 @@ fn enqueue_many_chain_over_tcp() {
             client.request(&Request::Ack {
                 queue: "q".into(),
                 id: expected.into(),
+                result: None,
             }),
             Response::Acked { .. }
         ));
@@ -1284,6 +1290,7 @@ fn shutdown_rejects_new_work_but_allows_ack_and_status() {
     let acked = client.request(&Request::Ack {
         queue: "emails".into(),
         id: "t1".into(),
+        result: None,
     });
     assert!(matches!(acked, Response::Acked { .. }));
     // A second shutdown is idempotent, not an error.
@@ -1346,6 +1353,7 @@ fn serve_waits_for_claimed_tasks_before_exiting() {
     client.request(&Request::Ack {
         queue: "emails".into(),
         id: "t1".into(),
+        result: None,
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !handle.is_finished() {

@@ -1,11 +1,13 @@
 //! In-memory queue store: enqueue, claim with visibility timeout,
 //! acknowledge, fail with backoff, dead-lettering, requeue of expired claims,
-//! and task dependencies (a task is claimable only once every task it
-//! depends on has finished).
+//! task dependencies (a task is claimable only once every task it
+//! depends on has finished), and task results (a finished task's
+//! return value, kept briefly for the producer to fetch).
 use crate::aging::AgingConfig;
+use crate::result::{TaskResult, MAX_STORED_RESULTS};
 use crate::task::{Priority, Task, TaskState};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
@@ -47,6 +49,13 @@ pub struct Queue {
     name: String,
     tasks: HashMap<String, Task>,
     dead: Vec<Task>,
+    /// Finished tasks' return values, by task id. Bounded: at most
+    /// [`MAX_STORED_RESULTS`] are kept, oldest evicted first (see
+    /// [`Queue::ack_with_result`]). A queue purge drops these too.
+    results: HashMap<String, TaskResult>,
+    /// Insertion order of `results` (oldest first) — the eviction
+    /// order. Kept separately because a `HashMap` has no order.
+    result_order: VecDeque<String>,
     /// Maximum live tasks (queued, claimed, or delayed) this queue
     /// will hold. `None` means unlimited. Dead-lettered tasks do not
     /// count: they already failed and are managed separately. See
@@ -64,6 +73,8 @@ impl Queue {
             name: name.into(),
             tasks: HashMap::new(),
             dead: Vec::new(),
+            results: HashMap::new(),
+            result_order: VecDeque::new(),
             max_depth: None,
             aging: None,
         }
@@ -419,8 +430,28 @@ impl Queue {
         best
     }
 
-    /// Acknowledge a claimed task: it is done and removed.
+    /// Acknowledge a claimed task: it is done and removed. No result
+    /// is stored — use [`Queue::ack_with_result`] when the worker
+    /// produced a return value.
     pub fn ack(&mut self, id: &str) -> Result<Task, QueueError> {
+        self.ack_with_result(id, None, 0)
+    }
+
+    /// Acknowledge a claimed task, storing its result when one is
+    /// given: the task is removed and its [`TaskResult`] is kept for
+    /// later retrieval with [`Queue::result`]. At most
+    /// [`MAX_STORED_RESULTS`] results are kept per queue — the 101st
+    /// stored result evicts the oldest one, so a fast queue never
+    /// grows the result store without bound. An ack without a result
+    /// stores nothing. The stored result records `finished_at` as
+    /// `now` and `attempts` as the task's final attempt count, so a
+    /// producer can tell how many tries a result cost.
+    pub fn ack_with_result(
+        &mut self,
+        id: &str,
+        result: Option<serde_json::Value>,
+        now: u64,
+    ) -> Result<Task, QueueError> {
         let task = self
             .tasks
             .get(id)
@@ -428,7 +459,56 @@ impl Queue {
         if task.state != TaskState::Claimed {
             return Err(QueueError::NotClaimed(id.into()));
         }
-        Ok(self.tasks.remove(id).unwrap())
+        let task = self.tasks.remove(id).unwrap();
+        if let Some(result) = result {
+            self.store_result(TaskResult::new(
+                task.id.clone(),
+                task.queue.clone(),
+                result,
+                now,
+                task.attempts,
+            ));
+        }
+        Ok(task)
+    }
+
+    /// Store one result, evicting the oldest stored result when the
+    /// queue already holds [`MAX_STORED_RESULTS`]. Storing a result
+    /// for an id that already has one replaces it in place — the
+    /// order keeps its first position, so eviction stays by first
+    /// storage, not by update.
+    fn store_result(&mut self, result: TaskResult) {
+        if !self.results.contains_key(&result.id) {
+            self.result_order.push_back(result.id.clone());
+        }
+        self.results.insert(result.id.clone(), result);
+        while self.result_order.len() > MAX_STORED_RESULTS {
+            if let Some(oldest) = self.result_order.pop_front() {
+                self.results.remove(&oldest);
+            }
+        }
+    }
+
+    /// The stored result for a finished task, if the task was acked
+    /// with one and the result has not been evicted (or purged).
+    /// `None` covers all three unknowns the same way: never acked
+    /// with a result, acked without one, or already evicted.
+    pub fn result(&self, id: &str) -> Option<&TaskResult> {
+        self.results.get(id)
+    }
+
+    /// How many results are currently stored.
+    pub fn results_len(&self) -> usize {
+        self.results.len()
+    }
+
+    /// Stored results, oldest first (insertion order, not id order).
+    pub fn stored_results(&self) -> Vec<TaskResult> {
+        self.result_order
+            .iter()
+            .filter_map(|id| self.results.get(id))
+            .cloned()
+            .collect()
     }
 
     /// Fail a claimed task: retry with backoff, or dead-letter it.
@@ -540,12 +620,15 @@ impl Queue {
     }
 
     /// Drop every task in the queue — queued, claimed, delayed, and
-    /// dead-lettered. Returns `(live_removed, dead_removed)`.
+    /// dead-lettered — plus every stored result. Returns
+    /// `(live_removed, dead_removed)`.
     pub fn purge(&mut self) -> (usize, usize) {
         let live = self.tasks.len();
         let dead = self.dead.len();
         self.tasks.clear();
         self.dead.clear();
+        self.results.clear();
+        self.result_order.clear();
         (live, dead)
     }
 
@@ -554,19 +637,35 @@ impl Queue {
         self.tasks.values()
     }
 
-    /// Rebuild a queue from a snapshot's tasks and dead-letter list,
-    /// restoring its cap and aging config too.
+    /// Rebuild a queue from a snapshot's tasks, dead-letter list, and
+    /// stored results, restoring its cap and aging config too.
+    /// Results arrive in storage order (oldest first), which becomes
+    /// the eviction order again.
     pub fn restore(
         name: impl Into<String>,
         tasks: Vec<Task>,
         dead: Vec<Task>,
         max_depth: Option<usize>,
         aging: Option<AgingConfig>,
+        results: Vec<TaskResult>,
     ) -> Self {
+        let mut result_order = VecDeque::new();
+        let mut result_map = HashMap::new();
+        for result in results {
+            // A snapshot never holds two results for one id, but
+            // guard anyway: the first copy wins the order, the last
+            // copy wins the value — same rule as `store_result`.
+            if !result_map.contains_key(&result.id) {
+                result_order.push_back(result.id.clone());
+            }
+            result_map.insert(result.id.clone(), result);
+        }
         Self {
             name: name.into(),
             tasks: tasks.into_iter().map(|t| (t.id.clone(), t)).collect(),
             dead,
+            results: result_map,
+            result_order,
             max_depth,
             aging,
         }
@@ -600,7 +699,7 @@ impl Queue {
                 task.claim_deadline = *claim_deadline;
                 Ok(())
             }
-            Record::Acked { id } => {
+            Record::Acked { id, result } => {
                 let task = self
                     .tasks
                     .get(id)
@@ -609,6 +708,12 @@ impl Queue {
                     return Err(QueueError::NotClaimed(id.clone()));
                 }
                 self.tasks.remove(id);
+                // A journal line written before results existed
+                // carries no `result` — the ack still replays, it
+                // just stores nothing.
+                if let Some(result) = result {
+                    self.store_result(result.clone());
+                }
                 Ok(())
             }
             Record::Failed {
@@ -671,6 +776,8 @@ impl Queue {
             Record::Purged => {
                 self.tasks.clear();
                 self.dead.clear();
+                self.results.clear();
+                self.result_order.clear();
                 Ok(())
             }
             Record::MaxDepthSet { limit } => {
