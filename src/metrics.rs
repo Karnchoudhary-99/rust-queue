@@ -27,6 +27,9 @@ pub struct Metrics {
     /// Acks that stored a task result (see
     /// [`TaskResult`](crate::result::TaskResult)).
     results_stored: AtomicU64,
+    /// Claim extensions granted (see
+    /// [`Queue::extend_claim`](crate::queue::Queue::extend_claim)).
+    claims_extended: AtomicU64,
     errors: AtomicU64,
 }
 
@@ -81,6 +84,10 @@ impl Metrics {
     pub fn inc_results_stored(&self) {
         self.results_stored.fetch_add(1, Ordering::Relaxed);
     }
+    /// A claim extension granted.
+    pub fn inc_claims_extended(&self) {
+        self.claims_extended.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_errors(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -100,6 +107,7 @@ impl Metrics {
             rejected: self.rejected.load(Ordering::Relaxed),
             aged_claims: self.aged_claims.load(Ordering::Relaxed),
             results_stored: self.results_stored.load(Ordering::Relaxed),
+            claims_extended: self.claims_extended.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
@@ -130,6 +138,8 @@ pub struct MetricsSnapshot {
     pub aged_claims: u64,
     /// Acks that stored a task result.
     pub results_stored: u64,
+    /// Claim extensions granted.
+    pub claims_extended: u64,
     pub errors: u64,
 }
 
@@ -192,6 +202,11 @@ impl MetricsSnapshot {
                 "rust_queue_results_stored_total",
                 self.results_stored,
                 "Acks that stored a task result.",
+            ),
+            (
+                "rust_queue_claims_extended_total",
+                self.claims_extended,
+                "Claim extensions granted.",
             ),
             (
                 "rust_queue_errors_total",
