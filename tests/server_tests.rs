@@ -1830,3 +1830,104 @@ fn pause_changes_are_counted_in_metrics() {
     });
     assert!(matches!(resp, Response::Status { paused: false, .. }));
 }
+
+#[test]
+fn ack_many_and_fail_many_over_the_wire() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for id in ["t1", "t2", "t3"] {
+        let enq = client.request(&Request::Enqueue {
+            queue: "emails".into(),
+            task: task(id),
+            delay_secs: 0,
+            ttl_secs: 0,
+        });
+        assert!(matches!(enq, Response::Enqueued { .. }));
+    }
+    let claimed = client.request(&Request::ClaimMany {
+        queue: "emails".into(),
+        visibility_timeout_secs: 30,
+        count: 3,
+    });
+    assert!(matches!(claimed, Response::ClaimedMany { tasks, .. } if tasks.len() == 3));
+    // Ack two, one bad id: partial success, errors listed.
+    match client.request(&Request::AckMany {
+        queue: "emails".into(),
+        ids: vec!["t1".into(), "nope".into(), "t2".into()],
+    }) {
+        Response::AckedMany {
+            acked, errors, ..
+        } => {
+            assert_eq!(acked, vec!["t1".to_string(), "t2".to_string()]);
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].id, "nope");
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // Fail the last one with a bad id mixed in: retry, not dead.
+    match client.request(&Request::FailMany {
+        queue: "emails".into(),
+        ids: vec!["t3".into(), "gone".into()],
+    }) {
+        Response::FailedMany {
+            failed, errors, ..
+        } => {
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].id, "t3");
+            assert_eq!(failed[0].state, TaskState::Queued);
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].id, "gone");
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // A batch with every id bad is a normal response, not an error.
+    assert!(matches!(
+        client.request(&Request::AckMany {
+            queue: "emails".into(),
+            ids: vec!["nope".into()],
+        }),
+        Response::AckedMany { acked, .. } if acked.is_empty()
+    ));
+}
+
+#[test]
+fn batch_ack_and_fail_stay_available_while_draining() {
+    let server = Server::in_memory();
+    server.handle(Request::Enqueue {
+        queue: "q".into(),
+        task: task("t1"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    server.handle(Request::Enqueue {
+        queue: "q".into(),
+        task: task("t2"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    server.handle(Request::ClaimMany {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+        count: 2,
+    });
+    server.handle(Request::Shutdown);
+    // New work is rejected while draining, but batch ack/fail —
+    // like single ack/fail — still work, so a worker finishing a
+    // batch during a drain can complete it.
+    assert!(matches!(
+        server.handle(Request::AckMany {
+            queue: "q".into(),
+            ids: vec!["t1".into()],
+        }),
+        Response::AckedMany { acked, .. } if acked == vec!["t1".to_string()]
+    ));
+    assert!(matches!(
+        server.handle(Request::FailMany {
+            queue: "q".into(),
+            ids: vec!["t2".into()],
+        }),
+        Response::FailedMany { failed, .. } if failed.len() == 1
+    ));
+    assert_eq!(server.metrics().snapshot().acked, 1);
+    assert_eq!(server.metrics().snapshot().failed, 1);
+}

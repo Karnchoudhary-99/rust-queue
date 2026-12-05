@@ -1154,3 +1154,51 @@ fn resume_makes_queued_tasks_claimable_again() {
     q.set_paused(false);
     assert!(!q.is_paused());
 }
+
+#[test]
+fn ack_many_acks_good_ids_and_reports_bad_ones() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.enqueue(task("b")).unwrap();
+    q.enqueue(task("c")).unwrap();
+    q.claim(1000, 30).unwrap();
+    q.claim(1000, 30).unwrap();
+    // "c" is still queued (not claimed), "nope" never existed.
+    let (acked, errors) = q.ack_many(&["a".to_string(), "c".to_string(), "nope".to_string()]);
+    assert_eq!(acked, vec!["a".to_string()]);
+    assert_eq!(errors.len(), 2);
+    assert!(errors[0].1.contains("not claimed"));
+    assert!(errors[1].1.contains("not found"));
+    assert_eq!(q.len(), 2); // b still claimed, c still queued
+}
+
+#[test]
+fn ack_many_duplicate_id_acks_once_and_errors_once() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.claim(1000, 30).unwrap();
+    let (acked, errors) = q.ack_many(&["a".to_string(), "a".to_string()]);
+    assert_eq!(acked, vec!["a".to_string()]);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].1.contains("not found"));
+}
+
+#[test]
+fn fail_many_mixes_retries_and_dead_letters() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("flaky")).unwrap();
+    q.enqueue(task("doomed").with_max_attempts(1)).unwrap();
+    q.claim(1000, 30).unwrap();
+    q.claim(1000, 30).unwrap();
+    let (failed, errors) = q.fail_many(
+        &["flaky".to_string(), "doomed".to_string(), "nope".to_string()],
+        1000,
+    );
+    assert_eq!(errors.len(), 1);
+    assert_eq!(failed.len(), 2);
+    let flaky = failed.iter().find(|(id, _)| id == "flaky").unwrap();
+    assert_eq!(flaky.1, TaskState::Queued);
+    let doomed = failed.iter().find(|(id, _)| id == "doomed").unwrap();
+    assert_eq!(doomed.1, TaskState::Dead);
+    assert_eq!(q.dead_len(), 1);
+}
