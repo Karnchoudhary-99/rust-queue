@@ -25,6 +25,8 @@ pub enum QueueError {
     QueueFull { queue: String, limit: usize },
     #[error("invalid aging config: {0}")]
     InvalidAging(String),
+    #[error("invalid claim extension: {0}")]
+    InvalidExtension(String),
 }
 
 impl From<QueueError> for String {
@@ -42,6 +44,11 @@ pub enum EnqueueOutcome {
     Enqueued,
     Duplicate(String),
 }
+
+/// The longest single claim extension: 24 hours. A worker that needs
+/// a lease longer than this is holding a task, not processing one —
+/// split the work or raise `max_attempts` instead.
+pub const MAX_CLAIM_EXTENSION_SECS: u64 = 86_400;
 
 /// A named queue plus its dead-letter queue.
 #[derive(Debug, Default)]
@@ -411,6 +418,38 @@ impl Queue {
             claim_deadline: task.claim_deadline,
             effective_priority,
         })
+    }
+
+    /// Renew a claimed task's visibility timeout: the new deadline is
+    /// `now + extra_secs`, so a worker whose handler runs longer than
+    /// the original timeout can keep its lease instead of losing the
+    /// task to another worker mid-work. The extension is relative to
+    /// `now`, not to the old deadline — extending twice in a row does
+    /// not stack. `extra_secs` must be in `1..=MAX_CLAIM_EXTENSION_SECS`
+    /// (24h); a longer lease is a caller bug, not a queue feature.
+    /// Fails with [`QueueError::NotClaimed`] when the task is not
+    /// currently claimed — including when its claim already lapsed
+    /// (`claim_deadline <= now`): by then another worker may have
+    /// claimed it, so the old holder must not be able to resurrect
+    /// its lease. Callers that persist the queue should journal the
+    /// returned deadline (see
+    /// [`Record::ClaimExtended`](crate::persist::Record::ClaimExtended))
+    /// so a restart replays the same extension.
+    pub fn extend_claim(&mut self, id: &str, now: u64, extra_secs: u64) -> Result<u64, QueueError> {
+        if extra_secs == 0 || extra_secs > MAX_CLAIM_EXTENSION_SECS {
+            return Err(QueueError::InvalidExtension(format!(
+                "extra_secs must be in 1..={MAX_CLAIM_EXTENSION_SECS}, got {extra_secs}"
+            )));
+        }
+        let task = self
+            .tasks
+            .get_mut(id)
+            .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        if task.state != TaskState::Claimed || task.claim_deadline <= now {
+            return Err(QueueError::NotClaimed(id.into()));
+        }
+        task.claim_deadline = now + extra_secs;
+        Ok(task.claim_deadline)
     }
 
     /// The task [`claim`](Self::claim) would pick right now, without
