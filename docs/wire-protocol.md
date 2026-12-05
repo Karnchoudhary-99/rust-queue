@@ -21,12 +21,12 @@ durable mode a queue is a directory.
 | `ping` | — | Liveness check. |
 | `enqueue` | `queue`, `task`, `delay_secs` (default 0), `ttl_secs` (default 0) | Enqueue `task` in `queue`. The server overwrites the task's `queue` field with the request's queue, and stamps `created_at` with the current time when the client left it at 0. Duplicate ids are rejected. A non-zero `delay_secs` sets `not_before = now + delay_secs`, so the task is unclaimable until then (see [scheduled-jobs.md](scheduled-jobs.md)). A non-zero `ttl_secs` sets `expires_at = now + ttl_secs`, after which the task is dropped by the expiry sweep (see [task-ttl.md](task-ttl.md)). When the task carries an `idempotency_key` that already exists in the queue, nothing new is stored and the answer is the original task's id with `duplicate: true` (see [idempotency.md](idempotency.md)). |
 | `enqueue_many` | `queue`, `tasks`, `delay_secs` (default 0), `ttl_secs` (default 0) | Enqueue several tasks atomically (all or none — a duplicate id anywhere rejects the whole batch). `delay_secs` / `ttl_secs` apply to every task. Answers `enqueued_many` with the ids in batch order. See [task-ttl.md](task-ttl.md). |
-| `claim` | `queue`, `visibility_timeout_secs` (default 30) | Claim the highest-priority ready task; `task: null` when nothing is claimable. The claim expires after the visibility timeout, returning the task to the queue. |
+| `claim` | `queue`, `visibility_timeout_secs` (default 30) | Claim the highest-priority ready task — highest *effective* priority when aging is on, and the claimed task reports the priority it was claimed at as `effective_priority` (see [priority-aging.md](priority-aging.md)); `task: null` when nothing is claimable. The claim expires after the visibility timeout, returning the task to the queue. |
 | `claim_many` | `queue`, `visibility_timeout_secs` (default 30), `count` | Claim up to `count` ready tasks, highest priority first. Answers `claimed_many`; the list is shorter than `count` when fewer tasks are ready. See [task-ttl.md](task-ttl.md). |
 | `expire` | `queue` | Drop every task in the queue whose TTL has passed; answers `expired` with the ids removed. The server also sweeps once a second on its own. See [task-ttl.md](task-ttl.md). |
 | `ack` | `queue`, `id` | Acknowledge a claimed task: it is done and removed. |
 | `fail` | `queue`, `id`, `backoff_secs` (optional; omitted = use the task's retry policy) | Fail a claimed task: retry with backoff, or dead-letter it once `max_attempts` is reached. An explicit `backoff_secs` overrides the task's retry policy for this one failure only. See [retry-policies.md](retry-policies.md). |
-| `status` | `queue` | Queue depth and dead-letter counts, including `delayed` (queued tasks whose `not_before` is still in the future) and `waiting` (queued tasks blocked on unfinished dependencies). Also reports `draining` (true once a shutdown was requested), `in_flight` (requests being handled, excluding the status request itself), and `max_depth` (the live-task cap, or `null` when unlimited). Read-only: it does **not** create the queue, and an unknown queue reports all zeros. See [task-dependencies.md](task-dependencies.md), [graceful-shutdown.md](graceful-shutdown.md), and [capacity.md](capacity.md). |
+| `status` | `queue` | Queue depth and dead-letter counts, including `delayed` (queued tasks whose `not_before` is still in the future) and `waiting` (queued tasks blocked on unfinished dependencies). Also reports `draining` (true once a shutdown was requested), `in_flight` (requests being handled, excluding the status request itself), `max_depth` (the live-task cap, or `null` when unlimited), and `aging` (the priority-aging config, or `null` when off). Read-only: it does **not** create the queue, and an unknown queue reports all zeros. See [task-dependencies.md](task-dependencies.md), [graceful-shutdown.md](graceful-shutdown.md), [capacity.md](capacity.md), and [priority-aging.md](priority-aging.md). |
 | `schedule` | `queue`, `payload`, `priority` (default Normal), `max_attempts` (default 3), `retry_policy` (optional; default fixed 5s), `interval_secs` | Register a recurring job: every `interval_secs` seconds the server enqueues a fresh task with `payload` into `queue`. `interval_secs` must be ≥ 1. Fired tasks carry `retry_policy` when given. See [scheduled-jobs.md](scheduled-jobs.md) and [retry-policies.md](retry-policies.md). |
 | `cancel_schedule` | `id` | Cancel a schedule; unknown ids are an error. |
 | `list_schedules` | — | List all schedules, sorted by id. |
@@ -36,6 +36,7 @@ durable mode a queue is a directory.
 | `purge_dead` | `queue` | Drop every dead-lettered task; reports how many were dropped. |
 | `purge_queue` | `queue` | Drop every task in the queue (live + dead); reports `(live, dead)` counts. |
 | `set_max_depth` | `queue`, `max_depth` (number or `null`) | Set the live-task cap for the queue (`null` = unlimited, the default); creates the queue if needed. Answers `max_depth_set` with the cap stored. In durable mode the change is journaled and survives restarts and checkpoints. Enqueues past the cap are rejected with an error; see [capacity.md](capacity.md). |
+| `set_aging` | `queue`, `aging` (object `{boost_every_secs, max_boosts}` or `null`) | Set the priority-aging config for the queue (`null` = aging off, the default); creates the queue if needed. Answers `aging_set` with the config stored. In durable mode the change is journaled and survives restarts and checkpoints. A zero `boost_every_secs` is rejected with an error. Claims order by effective priority (base + earned boosts); see [priority-aging.md](priority-aging.md). |
 | `shutdown` | — | Start a graceful shutdown: no new work is accepted (`enqueue`/`claim`/`schedule` are rejected), in-flight requests finish, then the server exits. Answers `shutting_down` with the in-flight count. See [graceful-shutdown.md](graceful-shutdown.md). |
 
 ## Responses
@@ -45,11 +46,11 @@ Every response is a JSON object with an `op` field matching the request:
 ```json
 {"op": "pong"}
 {"op": "enqueued", "queue": "emails", "id": "t1", "duplicate": false}
-{"op": "claimed", "queue": "emails", "task": {"task": {...}, "claim_deadline": 1733333333}}
+{"op": "claimed", "queue": "emails", "task": {"task": {...}, "claim_deadline": 1733333333, "effective_priority": "Normal"}}
 {"op": "claimed", "queue": "emails", "task": null}
 {"op": "acked", "queue": "emails", "id": "t1"}
 {"op": "failed", "queue": "emails", "id": "t1", "state": "Queued"}
-{"op": "status", "queue": "emails", "queued": 2, "claimed": 1, "delayed": 0, "waiting": 0, "dead": 0, "draining": false, "in_flight": 0}
+{"op": "status", "queue": "emails", "queued": 2, "claimed": 1, "delayed": 0, "waiting": 0, "dead": 0, "draining": false, "in_flight": 0, "max_depth": null, "aging": null}
 {"op": "shutting_down", "in_flight": 0}
 {"op": "scheduled", "id": "sched-1", "queue": "reports", "next_run_at": 1764787200}
 {"op": "schedule_cancelled", "id": "sched-1"}

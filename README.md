@@ -82,6 +82,19 @@ The roadmap is complete; the pace rule holds the public flip until
   task. The cap is journaled in durable mode and folded into
   checkpoints, so it survives restarts.
   See [docs/capacity.md](docs/capacity.md).
+- [x] Priority aging / anti-starvation (2026-12-05): per-queue
+  `AgingConfig` (`boost_every_secs`, `max_boosts`) — a task that
+  waits long enough climbs one priority step per interval, capped
+  at Critical, so a stream of high-priority work cannot starve
+  low-priority tasks forever. Claims order by effective priority
+  (reported on each claim), wait measured from enqueue time;
+  delayed and dependency-blocked tasks gain nothing while
+  unclaimable. Set with the `set_aging` wire op,
+  `Client::set_aging`, or `rq aging <boost_secs>:<max_boosts>|none`;
+  reported in `status` as `aging`; aged claims counted as
+  `rust_queue_aged_claims_total`. The config is journaled in
+  durable mode and folded into checkpoints, so it survives restarts.
+  See [docs/priority-aging.md](docs/priority-aging.md).
 
 ## Quick start
 
