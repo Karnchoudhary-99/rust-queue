@@ -61,6 +61,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::PurgeDead { .. } => "purge_dead",
         Request::PurgeQueue { .. } => "purge_queue",
         Request::SetMaxDepth { .. } => "set_max_depth",
+        Request::SetAging { .. } => "set_aging",
         Request::Shutdown => "shutdown",
     }
 }
@@ -276,10 +277,23 @@ impl Server {
                     self.metrics.inc_enqueued();
                 }
             }
-            ("claim", Response::Claimed { task: Some(_), .. }) => self.metrics.inc_claimed(),
+            (
+                "claim",
+                Response::Claimed {
+                    task: Some(task), ..
+                },
+            ) => {
+                self.metrics.inc_claimed();
+                if task.effective_priority > task.task.priority {
+                    self.metrics.inc_aged_claims();
+                }
+            }
             ("claim_many", Response::ClaimedMany { tasks, .. }) => {
-                for _ in tasks {
+                for task in tasks {
                     self.metrics.inc_claimed();
+                    if task.effective_priority > task.task.priority {
+                        self.metrics.inc_aged_claims();
+                    }
                 }
             }
             ("ack", Response::Acked { .. }) => self.metrics.inc_acked(),
@@ -513,6 +527,7 @@ impl Server {
                             draining: self.is_draining(),
                             in_flight,
                             max_depth: store.max_depth(),
+                            aging: store.aging(),
                         }
                     }
                     None => Response::Status {
@@ -525,6 +540,7 @@ impl Server {
                         draining: self.is_draining(),
                         in_flight,
                         max_depth: None,
+                        aging: None,
                     },
                 }
             }
@@ -655,6 +671,21 @@ impl Server {
                 match self.store(&mut stores, &queue) {
                     Ok(store) => match store.set_max_depth(max_depth) {
                         Ok(()) => Response::MaxDepthSet { queue, max_depth },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Request::SetAging { queue, aging } => {
+                // A config change is admin config, not new work: it
+                // stays available while draining, like set_max_depth.
+                match self.store(&mut stores, &queue) {
+                    Ok(store) => match store.set_aging(aging) {
+                        Ok(()) => Response::AgingSet { queue, aging },
                         Err(e) => Response::Error {
                             message: e.to_string(),
                         },

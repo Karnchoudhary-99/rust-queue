@@ -19,6 +19,7 @@
 //! Errors never close the connection (except an over-long line, see
 //! [`MAX_LINE_BYTES`]): a bad request yields
 //! `{"op":"error","message":"..."}` and the next line is read normally.
+use crate::aging::AgingConfig;
 use crate::queue::ClaimedTask;
 use crate::retry::RetryPolicy;
 use crate::schedule::Schedule;
@@ -148,6 +149,16 @@ pub enum Request {
         queue: String,
         max_depth: Option<usize>,
     },
+    /// Set the priority-aging config for `queue` (`None` = aging off,
+    /// the default). Creates the queue if needed. Answered by
+    /// [`Response::AgingSet`]. The config is durable: in durable
+    /// mode it is journaled and survives restarts and checkpoints.
+    /// A zero-interval config is rejected with an error. See
+    /// `docs/priority-aging.md`.
+    SetAging {
+        queue: String,
+        aging: Option<AgingConfig>,
+    },
     /// Start a graceful shutdown: the server stops accepting new
     /// work (enqueue/claim/schedule are rejected from now on) but
     /// keeps answering ack/fail/status/ping so in-flight tasks can
@@ -233,11 +244,21 @@ pub enum Response {
         /// responses from older servers (which had no caps).
         #[serde(default)]
         max_depth: Option<usize>,
+        /// The priority-aging config, if one is set. Defaults to
+        /// `None` for responses from older servers (which had no
+        /// aging).
+        #[serde(default)]
+        aging: Option<AgingConfig>,
     },
     /// The live-task cap for a queue was set (or cleared).
     MaxDepthSet {
         queue: String,
         max_depth: Option<usize>,
+    },
+    /// The priority-aging config for a queue was set (or cleared).
+    AgingSet {
+        queue: String,
+        aging: Option<AgingConfig>,
     },
     /// The server accepted a `shutdown` request and is draining:
     /// `in_flight` is how many requests were being handled at that
@@ -410,6 +431,14 @@ mod tests {
                 queue: "emails".into(),
                 max_depth: None,
             },
+            Request::SetAging {
+                queue: "emails".into(),
+                aging: AgingConfig::new(60, 2),
+            },
+            Request::SetAging {
+                queue: "emails".into(),
+                aging: None,
+            },
             Request::Shutdown,
         ];
         for req in requests {
@@ -522,6 +551,7 @@ mod tests {
                 task: Some(ClaimedTask {
                     task: sample_task(),
                     claim_deadline: 1234,
+                    effective_priority: Priority::High,
                 }),
             },
             Response::ClaimedMany {
@@ -529,6 +559,7 @@ mod tests {
                 tasks: vec![ClaimedTask {
                     task: sample_task(),
                     claim_deadline: 1234,
+                    effective_priority: Priority::High,
                 }],
             },
             Response::Expired {
@@ -558,6 +589,7 @@ mod tests {
                 draining: true,
                 in_flight: 3,
                 max_depth: Some(100),
+                aging: AgingConfig::new(60, 2),
             },
             Response::MaxDepthSet {
                 queue: "q".into(),
@@ -566,6 +598,14 @@ mod tests {
             Response::MaxDepthSet {
                 queue: "q".into(),
                 max_depth: None,
+            },
+            Response::AgingSet {
+                queue: "q".into(),
+                aging: AgingConfig::new(60, 2),
+            },
+            Response::AgingSet {
+                queue: "q".into(),
+                aging: None,
             },
             Response::ShuttingDown { in_flight: 2 },
             Response::Scheduled {
@@ -634,11 +674,13 @@ mod tests {
                 draining,
                 in_flight,
                 max_depth,
+                aging,
                 ..
             } => {
                 assert!(!draining);
                 assert_eq!(in_flight, 0);
                 assert_eq!(max_depth, None);
+                assert_eq!(aging, None);
             }
             other => panic!("unexpected variant: {other:?}"),
         }
@@ -660,6 +702,29 @@ mod tests {
             Request::SetMaxDepth {
                 queue,
                 max_depth: None
+            } if queue == "q"
+        ));
+    }
+
+    #[test]
+    fn set_aging_decodes_with_and_without_config() {
+        let req = decode_request(
+            r#"{"op":"set_aging","queue":"q","aging":{"boost_every_secs":60,"max_boosts":2}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            req,
+            Request::SetAging {
+                queue,
+                aging: Some(_)
+            } if queue == "q"
+        ));
+        let req = decode_request(r#"{"op":"set_aging","queue":"q","aging":null}"#).unwrap();
+        assert!(matches!(
+            req,
+            Request::SetAging {
+                queue,
+                aging: None
             } if queue == "q"
         ));
     }

@@ -16,6 +16,9 @@
 //! rq --data-dir ./data capacity     # show the live-task cap
 //! rq --data-dir ./data capacity 100 # cap the queue at 100 live tasks
 //! rq --data-dir ./data capacity none # clear the cap (unlimited)
+//! rq --data-dir ./data aging        # show the priority-aging config
+//! rq --data-dir ./data aging 60:2   # +1 priority every 60s waited, up to 2 boosts
+//! rq --data-dir ./data aging none   # turn aging off
 //! rq chain                           # in-memory demo: extract -> transform -> load
 //! rq retry exponential:5:2:300       # in-memory demo: fail one task repeatedly,
 //!                                    # printing the growing retry delay
@@ -24,7 +27,7 @@
 //!                                    # the retry returns the original id
 //!                                    # and stores nothing new
 //! ```
-use rust_queue::{PersistentQueue, Priority, Queue, QueueStore, RetryPolicy, Task};
+use rust_queue::{AgingConfig, PersistentQueue, Priority, Queue, QueueStore, RetryPolicy, Task};
 use std::env;
 use std::process::ExitCode;
 
@@ -264,6 +267,46 @@ fn run_admin(
                         .set_max_depth(Some(limit))
                         .map_err(|e| e.to_string())?;
                     println!("max depth set to {limit} live tasks");
+                    Ok(())
+                }
+            }
+        }
+        "aging" => {
+            // `rq aging` prints the config; `rq aging
+            // <boost_secs>:<max_boosts>` sets it; `rq aging none`
+            // clears it. A set config is journaled in durable mode,
+            // so it survives restarts.
+            match arg {
+                None => {
+                    match store.aging() {
+                        Some(cfg) => println!(
+                            "aging: +1 priority every {}s, up to {} boost(s)",
+                            cfg.boost_every_secs, cfg.max_boosts
+                        ),
+                        None => println!("aging: off"),
+                    }
+                    Ok(())
+                }
+                Some("none") => {
+                    store.set_aging(None).map_err(|e| e.to_string())?;
+                    println!("aging off");
+                    Ok(())
+                }
+                Some(spec) => {
+                    let (boost, max) = spec.split_once(':').ok_or_else(|| {
+                        format!("aging needs '<boost_secs>:<max_boosts>' or 'none', got {spec}")
+                    })?;
+                    let boost_secs: u64 = boost.parse().map_err(|_| {
+                        format!("aging needs '<boost_secs>:<max_boosts>', got {spec}")
+                    })?;
+                    let max_boosts: u32 = max.parse().map_err(|_| {
+                        format!("aging needs '<boost_secs>:<max_boosts>', got {spec}")
+                    })?;
+                    let cfg = AgingConfig::new(boost_secs, max_boosts).ok_or_else(|| {
+                        "aging needs boost_every_secs > 0, e.g. rq aging 60:2".to_string()
+                    })?;
+                    store.set_aging(Some(cfg)).map_err(|e| e.to_string())?;
+                    println!("aging: +1 priority every {boost_secs}s, up to {max_boosts} boost(s)");
                     Ok(())
                 }
             }

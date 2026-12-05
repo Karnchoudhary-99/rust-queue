@@ -11,6 +11,7 @@
 //!   (temp file + rename) by [`PersistentQueue::checkpoint`], after which
 //!   the journal is truncated.
 
+use crate::aging::AgingConfig;
 use crate::queue::{ClaimedTask, EnqueueOutcome, Queue, QueueError};
 use crate::task::{Task, TaskState};
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,12 @@ pub enum Record {
     /// `None` clears the cap. Replay just sets the field — a cap
     /// change never drops or resurrects tasks.
     MaxDepthSet { limit: Option<usize> },
+    /// The priority-aging config changed (see
+    /// [`Queue::set_aging`](crate::queue::Queue::set_aging)).
+    /// `None` turns aging off. Replay just sets the field — a config
+    /// change never drops or resurrects tasks, and waiting tasks
+    /// start earning boosts from their enqueue time.
+    AgingSet { aging: Option<AgingConfig> },
 }
 
 /// What can go wrong while reading or writing durable state.
@@ -185,7 +192,13 @@ impl PersistentQueue {
         let snapshot_path = dir.join("snapshot.json");
         let journal_path = dir.join("journal.log");
         let mut queue = match Snapshot::read_from(&snapshot_path)? {
-            Some(snap) => Queue::restore(snap.queue, snap.tasks, snap.dead, snap.max_depth),
+            Some(snap) => Queue::restore(
+                snap.queue,
+                snap.tasks,
+                snap.dead,
+                snap.max_depth,
+                snap.aging,
+            ),
             None => Queue::new(name),
         };
         let Replay {
@@ -457,6 +470,25 @@ impl PersistentQueue {
         Ok(())
     }
 
+    /// Set the priority-aging config, journaling the change first so
+    /// it survives a restart (and is captured by the next checkpoint's
+    /// snapshot). A zero-interval config is rejected before anything
+    /// is journaled, so a rejected change leaves no record a replay
+    /// would choke on.
+    pub fn set_aging(&mut self, aging: Option<AgingConfig>) -> Result<(), PersistError> {
+        if let Some(cfg) = aging {
+            if cfg.boost_every_secs == 0 {
+                return Err(QueueError::InvalidAging(
+                    "boost_every_secs must be greater than 0".to_string(),
+                )
+                .into());
+            }
+        }
+        self.journal.append(&Record::AgingSet { aging })?;
+        self.queue.set_aging(aging)?;
+        Ok(())
+    }
+
     /// Write a snapshot of the full queue state and truncate the journal.
     /// After a checkpoint, reopening loads the snapshot only.
     pub fn checkpoint(&mut self) -> Result<(), PersistError> {
@@ -477,6 +509,11 @@ pub struct Snapshot {
     /// still load.
     #[serde(default)]
     pub max_depth: Option<usize>,
+    /// Priority-aging config at checkpoint time. Defaults to `None`
+    /// for snapshots written before aging existed, so old snapshots
+    /// still load.
+    #[serde(default)]
+    pub aging: Option<AgingConfig>,
 }
 
 impl Snapshot {
@@ -487,6 +524,7 @@ impl Snapshot {
             tasks: queue.tasks().cloned().collect(),
             dead: queue.dead_tasks().to_vec(),
             max_depth: queue.max_depth(),
+            aging: queue.aging(),
         }
     }
 
