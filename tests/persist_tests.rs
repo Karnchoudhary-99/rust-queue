@@ -126,8 +126,10 @@ fn snapshot_round_trips_queue_state_and_leaves_no_temp_file() {
         snap.max_depth,
         snap.aging,
         snap.results,
+        snap.paused,
     );
     assert_eq!(restored.len(), 2);
+    assert!(!restored.is_paused());
     let _ = fs::remove_dir_all(&dir);
 }
 
