@@ -894,6 +894,10 @@ impl Queue {
                 self.set_aging(*aging)?;
                 Ok(())
             }
+            Record::PausedSet { paused } => {
+                self.paused = *paused;
+                Ok(())
+            }
         }
     }
 }
