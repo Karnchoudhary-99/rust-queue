@@ -1,6 +1,6 @@
 //! Persistence tests: journal replay, torn-line tolerance, snapshots.
 use rust_queue::persist::{replay, Journal, PersistentQueue, Record, Snapshot};
-use rust_queue::{EnqueueOutcome, Priority, Queue, QueueError, Task, TaskState};
+use rust_queue::{AgingConfig, EnqueueOutcome, Priority, Queue, QueueError, Task, TaskState};
 use std::fs;
 use std::path::PathBuf;
 
@@ -116,7 +116,13 @@ fn snapshot_round_trips_queue_state_and_leaves_no_temp_file() {
     assert_eq!(snap.format_version, 1);
     assert_eq!(snap.queue, "demo");
     assert_eq!(snap.tasks.len(), 2);
-    let restored = Queue::restore(snap.queue, snap.tasks, snap.dead, snap.max_depth, None);
+    let restored = Queue::restore(
+        snap.queue,
+        snap.tasks,
+        snap.dead,
+        snap.max_depth,
+        snap.aging,
+    );
     assert_eq!(restored.len(), 2);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -623,5 +629,93 @@ fn clearing_cap_is_journaled_too() {
     let q = PersistentQueue::open(&dir, "demo").unwrap();
     assert_eq!(q.queue().max_depth(), None);
     assert_eq!(q.queue().live_len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn aging_config_survives_journal_replay_and_changes_claim_order() {
+    let dir = tmpdir("pq-aging-journal");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.set_aging(AgingConfig::new(60, 2)).unwrap();
+        let mut old_low = Task::new("old-low", "demo", serde_json::json!({"job": "old"}))
+            .with_priority(Priority::Low);
+        old_low.created_at = 0;
+        pq.enqueue(old_low).unwrap();
+        let mut fresh_high = Task::new("fresh-high", "demo", serde_json::json!({"job": "fresh"}))
+            .with_priority(Priority::High);
+        fresh_high.created_at = 1000;
+        pq.enqueue(fresh_high).unwrap();
+    } // "crash": drop without checkpoint, journal only
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().aging(), AgingConfig::new(60, 2));
+    // The replayed config ages the old Low task to High, so it wins
+    // the FIFO tie-break against the fresh High task.
+    let claimed = pq.claim(1000, 30).unwrap().unwrap();
+    assert_eq!(claimed.task.id, "old-low");
+    assert_eq!(claimed.effective_priority, Priority::High);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn aging_config_survives_checkpoint_snapshot() {
+    let dir = tmpdir("pq-aging-checkpoint");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.set_aging(AgingConfig::new(120, 1)).unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.checkpoint().unwrap();
+    }
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().aging(), AgingConfig::new(120, 1));
+    assert_eq!(pq.queue().len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn aging_set_record_round_trips_through_journal_replay() {
+    let dir = tmpdir("pq-aging-record");
+    let path = dir.join("journal.log");
+    let records = vec![
+        Record::AgingSet {
+            aging: AgingConfig::new(60, 2),
+        },
+        Record::Enqueued {
+            task: demo_task("t1"),
+        },
+        Record::AgingSet { aging: None },
+    ];
+    {
+        let mut journal = Journal::open(&path).unwrap();
+        for r in &records {
+            journal.append(r).unwrap();
+        }
+    }
+    let replayed = replay(&path).unwrap();
+    assert_eq!(replayed.records.len(), 3);
+    let mut q = Queue::new("demo");
+    for record in &replayed.records {
+        q.apply_record(record).unwrap();
+    }
+    // The last record cleared aging again.
+    assert_eq!(q.aging(), None);
+    assert_eq!(q.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_without_aging_field_still_loads_as_no_aging() {
+    // Snapshots written before aging existed carry no `aging` key;
+    // the serde default must keep them loadable (aging off).
+    let dir = tmpdir("pq-aging-old-snapshot");
+    let path = dir.join("snapshot.json");
+    fs::write(
+        &path,
+        r#"{"format_version":1,"queue":"demo","tasks":[],"dead":[],"max_depth":null}"#,
+    )
+    .unwrap();
+    let snap = Snapshot::read_from(&path).unwrap().expect("snapshot");
+    assert_eq!(snap.aging, None);
+    assert_eq!(snap.max_depth, None);
     let _ = fs::remove_dir_all(&dir);
 }
