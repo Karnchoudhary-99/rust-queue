@@ -677,6 +677,10 @@ impl Queue {
                 self.max_depth = *limit;
                 Ok(())
             }
+            Record::AgingSet { aging } => {
+                self.set_aging(*aging)?;
+                Ok(())
+            }
         }
     }
 }

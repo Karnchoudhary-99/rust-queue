@@ -5,6 +5,7 @@
 //! ([`PersistentQueue`](crate::persist::PersistentQueue)). This trait is
 //! the seam: the server talks to `dyn QueueStore` and never learns which
 //! backend a queue uses.
+use crate::aging::AgingConfig;
 use crate::persist::{PersistError, PersistentQueue};
 use crate::queue::{ClaimedTask, EnqueueOutcome, Queue, QueueError};
 use crate::task::{Task, TaskState};
@@ -100,6 +101,14 @@ pub trait QueueStore: Send {
 
     /// The live-task cap, if one is set.
     fn max_depth(&self) -> Option<usize>;
+
+    /// Set (or clear, with `None`) the priority-aging config.
+    /// Durable backends journal the change, so it survives a restart.
+    /// A zero-interval config is rejected.
+    fn set_aging(&mut self, aging: Option<AgingConfig>) -> Result<(), StoreError>;
+
+    /// The priority-aging config, if one is set.
+    fn aging(&self) -> Option<AgingConfig>;
 
     /// `(queued, claimed, delayed, waiting, dead)` counts, for status
     /// reporting. `queued` is ready-to-claim tasks only; tasks whose
@@ -204,6 +213,14 @@ impl QueueStore for Queue {
         Queue::max_depth(self)
     }
 
+    fn set_aging(&mut self, aging: Option<AgingConfig>) -> Result<(), StoreError> {
+        Ok(Queue::set_aging(self, aging)?)
+    }
+
+    fn aging(&self) -> Option<AgingConfig> {
+        Queue::aging(self)
+    }
+
     fn counts(&self, now: u64) -> QueueCounts {
         count_states(self, now)
     }
@@ -290,6 +307,14 @@ impl QueueStore for PersistentQueue {
 
     fn max_depth(&self) -> Option<usize> {
         self.queue().max_depth()
+    }
+
+    fn set_aging(&mut self, aging: Option<AgingConfig>) -> Result<(), StoreError> {
+        Ok(PersistentQueue::set_aging(self, aging)?)
+    }
+
+    fn aging(&self) -> Option<AgingConfig> {
+        self.queue().aging()
     }
 
     fn counts(&self, now: u64) -> QueueCounts {
