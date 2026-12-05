@@ -21,6 +21,8 @@
 //! rq --data-dir ./data aging none   # turn aging off
 //! rq --data-dir ./data extend <id>:<extra_secs>  # renew a claimed task's lease
 //! rq --data-dir ./data result <id>  # show a finished task's stored result
+//! rq --data-dir ./data pause   # pause the queue: claims stop, enqueues still land
+//! rq --data-dir ./data resume  # resume the queue: queued tasks are claimable again
 //! rq heartbeat                       # in-memory demo: a 12s job keeps its
 //!                                    # 5s lease alive by extending it
 //! rq chain                           # in-memory demo: extract -> transform -> load
@@ -174,9 +176,14 @@ fn run() -> Result<(), String> {
                 }
                 Some("status") => {
                     println!(
-                        "status: {} queued, {} dead-lettered",
+                        "status: {} queued, {} dead-lettered{}",
                         pq.queue().len(),
-                        pq.queue().dead_len()
+                        pq.queue().dead_len(),
+                        if pq.queue().is_paused() {
+                            " (paused)"
+                        } else {
+                            ""
+                        }
                     );
                     Ok(())
                 }
@@ -240,6 +247,22 @@ fn run_admin(
         "purge" => {
             let (live, dead) = store.purge().map_err(|e| e.to_string())?;
             println!("purged {live} live and {dead} dead task(s)");
+            Ok(())
+        }
+        "pause" => {
+            // `rq pause` stops new claims: workers get nothing new,
+            // but enqueues still land and in-flight work can still
+            // finish. A set pause is journaled in durable mode, so
+            // it survives restarts.
+            store.set_paused(true).map_err(|e| e.to_string())?;
+            println!("queue paused (claims blocked, enqueues still accepted)");
+            Ok(())
+        }
+        "resume" => {
+            // `rq resume` makes the queued tasks claimable again
+            // immediately; nothing was lost while paused.
+            store.set_paused(false).map_err(|e| e.to_string())?;
+            println!("queue resumed ({} queued)", store.counts(now).0);
             Ok(())
         }
         "extend" => {
