@@ -132,6 +132,18 @@ The roadmap is complete; the pace rule holds the public flip until
   journaled in durable mode and folded into checkpoints, so a
   restart never silently resumes a queue.
   See [docs/queue-pause.md](docs/queue-pause.md).
+- [x] Batch ack / fail (2026-12-05): the wire `ack_many` /
+  `fail_many` ops ack or fail several claimed tasks in one call,
+  each id handled independently — a bad id is reported in `errors`
+  and does not stop the rest, so a partial batch is a normal
+  response, not an error. `fail_many` uses each task's own retry
+  policy and reports `(id, state)` per task; `ack_many` stores no
+  result. `Client::ack_many` / `fail_many` on the typed client,
+  `rq ack-many` / `fail-many` on the CLI, both stay available while
+  draining, and each entry counts in the acked/failed/dead
+  counters. In durable mode each entry is journaled with the
+  existing `Acked` / `Failed` records.
+  See [docs/batch-ops.md](docs/batch-ops.md).
 
 ## Quick start
 

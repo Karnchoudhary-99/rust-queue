@@ -906,3 +906,51 @@ fn paused_set_record_round_trips_through_journal_replay() {
     assert_eq!(q.len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn batch_ack_survives_journal_replay() {
+    let dir = tmpdir("pq-batch-ack-journal");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.enqueue(demo_task("t2")).unwrap();
+        pq.enqueue(demo_task("t3")).unwrap();
+        pq.claim_many(1000, 30, 3).unwrap();
+        let (acked, errors) = pq
+            .ack_many(&["t1".to_string(), "t2".to_string(), "nope".to_string()])
+            .unwrap();
+        assert_eq!(acked, vec!["t1".to_string(), "t2".to_string()]);
+        assert_eq!(errors.len(), 1);
+    } // "crash": drop without checkpoint, journal only
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    // Only t3 is left, still claimed (len counts queued tasks only).
+    assert_eq!(pq.queue().len(), 0);
+    let t3 = pq.queue().get("t3").expect("t3 survives");
+    assert_eq!(t3.state, TaskState::Claimed);
+    assert!(pq.queue().get("t1").is_none());
+    assert!(pq.queue().get("t2").is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn batch_fail_survives_journal_replay() {
+    let dir = tmpdir("pq-batch-fail-journal");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.enqueue(demo_task("t2")).unwrap();
+        pq.claim_many(1000, 30, 2).unwrap();
+        let (failed, errors) = pq
+            .fail_many(&["t1".to_string(), "t2".to_string()], 1000)
+            .unwrap();
+        assert_eq!(failed.len(), 2);
+        assert!(errors.is_empty());
+    } // "crash": drop without checkpoint, journal only
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    // Both tasks retry with the default fixed 5s backoff, so neither
+    // is claimable at 1001, but both are back at 1005.
+    assert!(pq.claim(1001, 30).unwrap().is_none());
+    let claimed = pq.claim(1005, 30).unwrap().unwrap();
+    assert!(claimed.task.id == "t1" || claimed.task.id == "t2");
+    let _ = fs::remove_dir_all(&dir);
+}

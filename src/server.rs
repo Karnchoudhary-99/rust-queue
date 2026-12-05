@@ -50,8 +50,10 @@ fn op_name(req: &Request) -> &'static str {
         Request::ClaimMany { .. } => "claim_many",
         Request::Expire { .. } => "expire",
         Request::Ack { .. } => "ack",
+        Request::AckMany { .. } => "ack_many",
         Request::GetResult { .. } => "get_result",
         Request::Fail { .. } => "fail",
+        Request::FailMany { .. } => "fail_many",
         Request::ExtendClaim { .. } => "extend_claim",
         Request::Status { .. } => "status",
         Request::Schedule { .. } => "schedule",
@@ -369,10 +371,23 @@ impl Server {
                     self.metrics.inc_results_stored();
                 }
             }
+            ("ack_many", Response::AckedMany { acked, .. }) => {
+                for _ in acked {
+                    self.metrics.inc_acked();
+                }
+            }
             ("fail", Response::Failed { state, .. }) => {
                 self.metrics.inc_failed();
                 if *state == crate::task::TaskState::Dead {
                     self.metrics.inc_dead_lettered();
+                }
+            }
+            ("fail_many", Response::FailedMany { failed, .. }) => {
+                for outcome in failed {
+                    self.metrics.inc_failed();
+                    if outcome.state == crate::task::TaskState::Dead {
+                        self.metrics.inc_dead_lettered();
+                    }
                 }
             }
             ("schedule", Response::Scheduled { .. }) => self.metrics.inc_schedules_registered(),
@@ -564,6 +579,27 @@ impl Server {
                     message: e.to_string(),
                 },
             },
+            Request::AckMany { queue, ids } => match self.store(&mut stores, &queue) {
+                // Acks are not new work: they stay available while
+                // draining, like a single ack, so a worker finishing
+                // a batch during a drain can still complete it.
+                Ok(store) => match store.ack_many(&ids) {
+                    Ok((acked, errors)) => Response::AckedMany {
+                        queue,
+                        acked,
+                        errors: errors
+                            .into_iter()
+                            .map(|(id, message)| crate::protocol::BatchError { id, message })
+                            .collect(),
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                },
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            },
             Request::GetResult { queue, id } => {
                 // Read-only like status: it must not create the queue,
                 // but a queue that exists on disk (durable mode, after
@@ -605,6 +641,30 @@ impl Server {
                         },
                     }
                 }
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            },
+            Request::FailMany { queue, ids } => match self.store(&mut stores, &queue) {
+                // Failing is not new work: it stays available while
+                // draining, like a single fail, so a worker finishing
+                // a batch during a drain can still report it.
+                Ok(store) => match store.fail_many(&ids, now) {
+                    Ok((failed, errors)) => Response::FailedMany {
+                        queue,
+                        failed: failed
+                            .into_iter()
+                            .map(|(id, state)| crate::protocol::FailedOutcome { id, state })
+                            .collect(),
+                        errors: errors
+                            .into_iter()
+                            .map(|(id, message)| crate::protocol::BatchError { id, message })
+                            .collect(),
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                },
                 Err(e) => Response::Error {
                     message: e.to_string(),
                 },

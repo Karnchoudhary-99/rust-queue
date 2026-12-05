@@ -411,7 +411,84 @@ impl PersistentQueue {
         Ok(self.queue.fail(id, now, backoff_secs)?)
     }
 
-    /// Fail a claimed task using the task's own retry policy for the
+    /// Acknowledge several claimed tasks, journaling each ack first.
+    /// Like [`PersistentQueue::claim_many`], each ack is its own
+    /// durable record: a journal failure part-way through leaves
+    /// the earlier acks applied and returns the error — the caller
+    /// sees a partial batch, not a silent loss. Bad ids (unknown,
+    /// or not claimed) are reported in `errors` and never journaled,
+    /// so a rejected ack leaves no record a replay would choke on.
+    /// No result is stored for any task.
+    pub fn ack_many(
+        &mut self,
+        ids: &[String],
+    ) -> Result<(Vec<String>, Vec<(String, String)>), PersistError> {
+        let mut acked = Vec::new();
+        let mut errors = Vec::new();
+        for id in ids {
+            let task = match self.queue.get(id) {
+                Some(task) if task.state == TaskState::Claimed => task,
+                Some(_) => {
+                    errors.push((id.clone(), QueueError::NotClaimed(id.clone()).to_string()));
+                    continue;
+                }
+                None => {
+                    errors.push((id.clone(), QueueError::NotFound(id.clone()).to_string()));
+                    continue;
+                }
+            };
+            let _ = task;
+            self.journal.append(&Record::Acked {
+                id: id.clone(),
+                result: None,
+            })?;
+            acked.push(self.queue.ack(id)?.id);
+        }
+        Ok((acked, errors))
+    }
+
+    /// Fail several claimed tasks with each task's own retry policy,
+    /// journaling each outcome first. Same partial-batch rule as
+    /// [`PersistentQueue::ack_many`]: a journal failure part-way
+    /// through leaves the earlier failures applied and returns the
+    /// error; bad ids are reported, never journaled.
+    pub fn fail_many(
+        &mut self,
+        ids: &[String],
+        now: u64,
+    ) -> Result<(Vec<(String, TaskState)>, Vec<(String, String)>), PersistError> {
+        let mut failed = Vec::new();
+        let mut errors = Vec::new();
+        for id in ids {
+            let task = match self.queue.get(id) {
+                Some(task) if task.state == TaskState::Claimed => task,
+                Some(_) => {
+                    errors.push((id.clone(), QueueError::NotClaimed(id.clone()).to_string()));
+                    continue;
+                }
+                None => {
+                    errors.push((id.clone(), QueueError::NotFound(id.clone()).to_string()));
+                    continue;
+                }
+            };
+            let backoff_secs = task
+                .retry_policy
+                .delay_for_attempt(task.attempts, crate::retry::seed_for(&task.id));
+            let (state, not_before) = if task.attempts >= task.max_attempts {
+                (TaskState::Dead, 0)
+            } else {
+                (TaskState::Queued, now + backoff_secs)
+            };
+            self.journal.append(&Record::Failed {
+                id: id.clone(),
+                state,
+                not_before,
+            })?;
+            let state = self.queue.fail_with_policy(id, now)?;
+            failed.push((id.clone(), state));
+        }
+        Ok((failed, errors))
+    }
     /// backoff, journaling the outcome first. The journaled
     /// `not_before` is the computed delay, so a replay reproduces
     /// the exact retry timing without re-evaluating the policy.

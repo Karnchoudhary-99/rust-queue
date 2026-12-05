@@ -441,6 +441,59 @@ impl Client {
         }
     }
 
+    /// Acknowledge several claimed tasks at once. Returns
+    /// `(acked, errors)`: the ids acked, in the order given, and
+    /// `(id, message)` pairs for the ones that failed (unknown, or
+    /// not claimed). A batch with every id bad returns empty `acked`
+    /// and one error per id — not a client error — so the caller can
+    /// retry just the failed ids. No result is stored for any task.
+    pub fn ack_many(
+        &mut self,
+        queue: &str,
+        ids: &[String],
+    ) -> Result<(Vec<String>, Vec<(String, String)>), ClientError> {
+        let req = Request::AckMany {
+            queue: queue.to_string(),
+            ids: ids.to_vec(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::AckedMany { acked, errors, .. } => Ok((
+                acked,
+                errors.into_iter().map(|e| (e.id, e.message)).collect(),
+            )),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "acked_many",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Fail several claimed tasks at once, each with its own retry
+    /// policy. Returns `(failed, errors)`: `(id, state)` pairs for
+    /// the tasks failed (`Queued` for a retry, `Dead` for a
+    /// dead-letter), and `(id, message)` pairs for the ones that
+    /// failed to fail.
+    pub fn fail_many(
+        &mut self,
+        queue: &str,
+        ids: &[String],
+    ) -> Result<(Vec<(String, TaskState)>, Vec<(String, String)>), ClientError> {
+        let req = Request::FailMany {
+            queue: queue.to_string(),
+            ids: ids.to_vec(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::FailedMany { failed, errors, .. } => Ok((
+                failed.into_iter().map(|o| (o.id, o.state)).collect(),
+                errors.into_iter().map(|e| (e.id, e.message)).collect(),
+            )),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "failed_many",
+                got: Box::new(other),
+            }),
+        }
+    }
+
     /// Fetch the stored result of a finished task, or `None` when the
     /// task was never acked with a result, was acked without one, or
     /// its result was already evicted. An unknown queue answers

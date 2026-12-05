@@ -900,3 +900,33 @@ fn client_pause_resume_round_trip() {
     // zero defaults.
     assert!(!client.status("never-seen").expect("status").paused);
 }
+
+#[test]
+fn client_ack_many_and_fail_many_round_trip() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    for id in ["t1", "t2", "t3"] {
+        client.enqueue("emails", task(id)).expect("enqueue");
+    }
+    let claimed = client.claim_many("emails", 30, 3).expect("claim many");
+    assert_eq!(claimed.len(), 3);
+    let (acked, errors) = client
+        .ack_many("emails", &["t1".into(), "nope".into(), "t2".into()])
+        .expect("ack many");
+    assert_eq!(acked, vec!["t1".to_string(), "t2".to_string()]);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "nope");
+    let (failed, errors) = client
+        .fail_many("emails", &["t3".into(), "gone".into()])
+        .expect("fail many");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].0, "t3");
+    assert_eq!(failed[0].1, TaskState::Queued);
+    assert_eq!(errors.len(), 1);
+    let status = client.status("emails").expect("status");
+    // t3 is retrying with the default fixed 5s backoff, so it is
+    // delayed, not queued, right after the fail.
+    assert_eq!(status.queued, 0);
+    assert_eq!(status.delayed, 1);
+    assert_eq!(status.claimed, 0);
+}
