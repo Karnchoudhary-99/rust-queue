@@ -17,7 +17,7 @@
 //! with a clean connection.
 use crate::aging::AgingConfig;
 use crate::protocol::{decode_response, encode_request, Request, Response, MAX_LINE_BYTES};
-use crate::queue::ClaimedTask;
+use crate::queue::{BatchAcked, BatchFailed, ClaimedTask};
 use crate::task::{Task, TaskState};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -447,11 +447,7 @@ impl Client {
     /// not claimed). A batch with every id bad returns empty `acked`
     /// and one error per id — not a client error — so the caller can
     /// retry just the failed ids. No result is stored for any task.
-    pub fn ack_many(
-        &mut self,
-        queue: &str,
-        ids: &[String],
-    ) -> Result<(Vec<String>, Vec<(String, String)>), ClientError> {
+    pub fn ack_many(&mut self, queue: &str, ids: &[String]) -> Result<BatchAcked, ClientError> {
         let req = Request::AckMany {
             queue: queue.to_string(),
             ids: ids.to_vec(),
@@ -473,11 +469,7 @@ impl Client {
     /// the tasks failed (`Queued` for a retry, `Dead` for a
     /// dead-letter), and `(id, message)` pairs for the ones that
     /// failed to fail.
-    pub fn fail_many(
-        &mut self,
-        queue: &str,
-        ids: &[String],
-    ) -> Result<(Vec<(String, TaskState)>, Vec<(String, String)>), ClientError> {
+    pub fn fail_many(&mut self, queue: &str, ids: &[String]) -> Result<BatchFailed, ClientError> {
         let req = Request::FailMany {
             queue: queue.to_string(),
             ids: ids.to_vec(),

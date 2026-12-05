@@ -50,6 +50,21 @@ pub enum EnqueueOutcome {
 /// split the work or raise `max_attempts` instead.
 pub const MAX_CLAIM_EXTENSION_SECS: u64 = 86_400;
 
+/// `(id, message)` pairs for the ids a batch operation failed on —
+/// the id and the server's reason (`task t1 not found`, `task t1 is
+/// not claimed`). Shared by the batch outcomes below so the nested
+/// tuple types stay readable (and under clippy's complexity limit).
+pub type BatchErrors = Vec<(String, String)>;
+
+/// The outcome of an ack batch: the ids acked (in the order given),
+/// plus the per-id errors for the ones that failed.
+pub type BatchAcked = (Vec<String>, BatchErrors);
+
+/// The outcome of a fail batch: `(id, state)` pairs for the tasks
+/// failed (`Queued` for a retry, `Dead` for a dead-letter), plus the
+/// per-id errors for the ones that failed to fail.
+pub type BatchFailed = (Vec<(String, TaskState)>, BatchErrors);
+
 /// A named queue plus its dead-letter queue.
 #[derive(Debug, Default)]
 pub struct Queue {
@@ -542,7 +557,7 @@ impl Queue {
     /// order given, and `(id, message)` pairs for the ones that
     /// failed. Duplicate ids in the input ack once and error once
     /// (the second ack finds the task already gone).
-    pub fn ack_many(&mut self, ids: &[String]) -> (Vec<String>, Vec<(String, String)>) {
+    pub fn ack_many(&mut self, ids: &[String]) -> BatchAcked {
         let mut acked = Vec::new();
         let mut errors = Vec::new();
         for id in ids {
@@ -680,11 +695,7 @@ impl Queue {
     /// tasks failed — `state` is `Queued` for a retry and `Dead`
     /// for a dead-letter — and `(id, message)` pairs for the ones
     /// that failed to fail.
-    pub fn fail_many(
-        &mut self,
-        ids: &[String],
-        now: u64,
-    ) -> (Vec<(String, TaskState)>, Vec<(String, String)>) {
+    pub fn fail_many(&mut self, ids: &[String], now: u64) -> BatchFailed {
         let mut failed = Vec::new();
         let mut errors = Vec::new();
         for id in ids {

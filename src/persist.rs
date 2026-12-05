@@ -12,7 +12,10 @@
 //!   the journal is truncated.
 
 use crate::aging::AgingConfig;
-use crate::queue::{ClaimedTask, EnqueueOutcome, Queue, QueueError, MAX_CLAIM_EXTENSION_SECS};
+use crate::queue::{
+    BatchAcked, BatchFailed, ClaimedTask, EnqueueOutcome, Queue, QueueError,
+    MAX_CLAIM_EXTENSION_SECS,
+};
 use crate::result::TaskResult;
 use crate::task::{Task, TaskState};
 use serde::{Deserialize, Serialize};
@@ -419,10 +422,7 @@ impl PersistentQueue {
     /// or not claimed) are reported in `errors` and never journaled,
     /// so a rejected ack leaves no record a replay would choke on.
     /// No result is stored for any task.
-    pub fn ack_many(
-        &mut self,
-        ids: &[String],
-    ) -> Result<(Vec<String>, Vec<(String, String)>), PersistError> {
+    pub fn ack_many(&mut self, ids: &[String]) -> Result<BatchAcked, PersistError> {
         let mut acked = Vec::new();
         let mut errors = Vec::new();
         for id in ids {
@@ -452,11 +452,7 @@ impl PersistentQueue {
     /// [`PersistentQueue::ack_many`]: a journal failure part-way
     /// through leaves the earlier failures applied and returns the
     /// error; bad ids are reported, never journaled.
-    pub fn fail_many(
-        &mut self,
-        ids: &[String],
-        now: u64,
-    ) -> Result<(Vec<(String, TaskState)>, Vec<(String, String)>), PersistError> {
+    pub fn fail_many(&mut self, ids: &[String], now: u64) -> Result<BatchFailed, PersistError> {
         let mut failed = Vec::new();
         let mut errors = Vec::new();
         for id in ids {
