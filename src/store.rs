@@ -121,6 +121,23 @@ pub trait QueueStore: Send {
     /// Dead-lettered tasks, oldest first, for admin inspection.
     fn dead_tasks(&self) -> Vec<Task>;
 
+    /// List tasks for inspection (see
+    /// [`Queue::list_tasks`](crate::queue::Queue::list_tasks)):
+    /// filtered by state, oldest first, paginated. Returns
+    /// `(page, total)` — the page and the filtered count before
+    /// pagination. Read-only: nothing is journaled, so listing is
+    /// free in durable mode too.
+    fn list_tasks(
+        &self,
+        state: Option<TaskState>,
+        limit: usize,
+        offset: usize,
+    ) -> (Vec<Task>, usize);
+
+    /// One task by id, live or dead-lettered (`None` when unknown or
+    /// acked). Read-only.
+    fn get_task(&self, id: &str) -> Option<Task>;
+
     /// Requeue a dead-lettered task with a fresh retry budget.
     fn requeue_dead(&mut self, id: &str) -> Result<Task, StoreError>;
 
@@ -261,6 +278,19 @@ impl QueueStore for Queue {
         Queue::dead_tasks(self).to_vec()
     }
 
+    fn list_tasks(
+        &self,
+        state: Option<TaskState>,
+        limit: usize,
+        offset: usize,
+    ) -> (Vec<Task>, usize) {
+        Queue::list_tasks(self, state, limit, offset)
+    }
+
+    fn get_task(&self, id: &str) -> Option<Task> {
+        Queue::get_task(self, id)
+    }
+
     fn requeue_dead(&mut self, id: &str) -> Result<Task, StoreError> {
         Ok(Queue::requeue_dead(self, id)?)
     }
@@ -390,6 +420,19 @@ impl QueueStore for PersistentQueue {
 
     fn dead_tasks(&self) -> Vec<Task> {
         self.queue().dead_tasks().to_vec()
+    }
+
+    fn list_tasks(
+        &self,
+        state: Option<TaskState>,
+        limit: usize,
+        offset: usize,
+    ) -> (Vec<Task>, usize) {
+        self.queue().list_tasks(state, limit, offset)
+    }
+
+    fn get_task(&self, id: &str) -> Option<Task> {
+        self.queue().get_task(id)
     }
 
     fn requeue_dead(&mut self, id: &str) -> Result<Task, StoreError> {

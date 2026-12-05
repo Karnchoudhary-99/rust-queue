@@ -52,6 +52,8 @@ fn op_name(req: &Request) -> &'static str {
         Request::Ack { .. } => "ack",
         Request::AckMany { .. } => "ack_many",
         Request::GetResult { .. } => "get_result",
+        Request::ListTasks { .. } => "list_tasks",
+        Request::GetTask { .. } => "get_task",
         Request::Fail { .. } => "fail",
         Request::FailMany { .. } => "fail_many",
         Request::ExtendClaim { .. } => "extend_claim",
@@ -809,6 +811,54 @@ impl Server {
                     Ok(None) => Response::DeadTasks {
                         queue,
                         tasks: vec![],
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Request::ListTasks {
+                queue,
+                state,
+                limit,
+                offset,
+            } => {
+                // Read-only like list_dead: never creates the queue,
+                // but loads one that exists on disk so the list is
+                // real. Also stays available while draining — an
+                // operator inspecting a draining queue is exactly
+                // when this is needed.
+                match self.store_if_exists(&mut stores, &queue) {
+                    Ok(Some(store)) => {
+                        let (tasks, total) = store.list_tasks(state, limit, offset);
+                        Response::TaskList {
+                            queue,
+                            tasks,
+                            total,
+                        }
+                    }
+                    Ok(None) => Response::TaskList {
+                        queue,
+                        tasks: vec![],
+                        total: 0,
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Request::GetTask { queue, id } => {
+                // Read-only like get_result: never creates the queue.
+                match self.store_if_exists(&mut stores, &queue) {
+                    Ok(Some(store)) => Response::TaskFound {
+                        queue,
+                        id: id.clone(),
+                        task: store.get_task(&id),
+                    },
+                    Ok(None) => Response::TaskFound {
+                        queue,
+                        id,
+                        task: None,
                     },
                     Err(e) => Response::Error {
                         message: e.to_string(),

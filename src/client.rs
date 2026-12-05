@@ -579,6 +579,48 @@ impl Client {
         }
     }
 
+    /// List tasks in `queue` for inspection, oldest first, filtered
+    /// by `state` (`None` = every task, live and dead-lettered) and
+    /// paginated by `limit`/`offset`. Returns `(page, total)`. An
+    /// unknown queue lists empty (the server does not create it).
+    pub fn list_tasks(
+        &mut self,
+        queue: &str,
+        state: Option<TaskState>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Task>, usize), ClientError> {
+        let req = Request::ListTasks {
+            queue: queue.to_string(),
+            state,
+            limit,
+            offset,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::TaskList { tasks, total, .. } => Ok((tasks, total)),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "task_list",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Fetch one task by id, live or dead-lettered. `None` when the id
+    /// is unknown or was acked; an unknown queue also answers `None`.
+    pub fn get_task(&mut self, queue: &str, id: &str) -> Result<Option<Task>, ClientError> {
+        let req = Request::GetTask {
+            queue: queue.to_string(),
+            id: id.to_string(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::TaskFound { task, .. } => Ok(task),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "task_found",
+                got: Box::new(other),
+            }),
+        }
+    }
+
     /// List dead-lettered tasks in `queue`, oldest first. An unknown
     /// queue lists empty (the server does not create it).
     pub fn list_dead(&mut self, queue: &str) -> Result<Vec<Task>, ClientError> {

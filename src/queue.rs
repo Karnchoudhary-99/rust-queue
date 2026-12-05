@@ -728,6 +728,42 @@ impl Queue {
         &self.dead
     }
 
+    /// List tasks for inspection, oldest first. `state` filters by
+    /// lifecycle state (`None` = every task, live and
+    /// dead-lettered); `limit`/`offset` paginate the filtered list.
+    /// Returns `(page, total)`: the page of tasks and the filtered
+    /// count before pagination, so callers can page through a big
+    /// queue. A `Done` filter always finds nothing: acked tasks leave
+    /// the queue (see [`Queue::result`] for finished tasks).
+    /// Ordering is deterministic — `(created_at, id)` — so pages are
+    /// stable while the queue is unchanged.
+    pub fn list_tasks(
+        &self,
+        state: Option<TaskState>,
+        limit: usize,
+        offset: usize,
+    ) -> (Vec<Task>, usize) {
+        let mut all: Vec<&Task> = self
+            .tasks
+            .values()
+            .chain(self.dead.iter())
+            .filter(|t| state.is_none_or(|s| t.state == s))
+            .collect();
+        all.sort_by_key(|t| (t.created_at, t.id.clone()));
+        let total = all.len();
+        let page = all.into_iter().skip(offset).take(limit).cloned().collect();
+        (page, total)
+    }
+
+    /// One task by id, live or dead-lettered. `None` when the id is
+    /// unknown — or when the task was acked and has left the queue.
+    pub fn get_task(&self, id: &str) -> Option<Task> {
+        self.tasks
+            .get(id)
+            .cloned()
+            .or_else(|| self.dead.iter().find(|t| t.id == id).cloned())
+    }
+
     /// Move a dead-lettered task back to the queue for another round
     /// of attempts. The retry budget resets (`attempts` back to 0,
     /// `max_attempts` kept), so the task gets a full fresh set of
