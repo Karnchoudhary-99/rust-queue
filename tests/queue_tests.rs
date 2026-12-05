@@ -1,4 +1,6 @@
-use rust_queue::{AgingConfig, EnqueueOutcome, Priority, Queue, QueueError, Task, TaskState};
+use rust_queue::{
+    AgingConfig, EnqueueOutcome, Priority, Queue, QueueError, Task, TaskState, MAX_STORED_RESULTS,
+};
 
 fn task(id: &str) -> Task {
     Task::new(id, "q", serde_json::json!({"n": 1}))
@@ -892,4 +894,89 @@ fn claim_many_respects_effective_priority() {
     let claimed = q.claim_many(1000, 30, 3);
     let ids: Vec<&str> = claimed.iter().map(|c| c.task.id.as_str()).collect();
     assert_eq!(ids, vec!["old-low", "mid", "fresh-high"]);
+}
+
+#[test]
+fn ack_with_result_stores_result_with_attempts_and_time() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    let claimed = q.claim(1000, 30).unwrap();
+    assert_eq!(claimed.task.attempts, 1);
+    q.ack_with_result("a", Some(serde_json::json!({"rows": 42})), 1000)
+        .unwrap();
+    assert_eq!(q.results_len(), 1);
+    let stored = q.result("a").expect("result stored");
+    assert_eq!(stored.id, "a");
+    assert_eq!(stored.queue, "q");
+    assert_eq!(stored.result, serde_json::json!({"rows": 42}));
+    assert_eq!(stored.finished_at, 1000);
+    assert_eq!(stored.attempts, 1);
+    assert!(q.get("a").is_none());
+}
+
+#[test]
+fn ack_without_result_stores_nothing() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.claim(1000, 30).unwrap();
+    q.ack("a").unwrap();
+    assert_eq!(q.results_len(), 0);
+    assert!(q.result("a").is_none());
+}
+
+#[test]
+fn ack_with_result_rejects_unclaimed_and_unknown() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    assert!(matches!(
+        q.ack_with_result("a", Some(serde_json::json!(1)), 1000),
+        Err(QueueError::NotClaimed(_))
+    ));
+    assert!(matches!(
+        q.ack_with_result("nope", Some(serde_json::json!(1)), 1000),
+        Err(QueueError::NotFound(_))
+    ));
+    assert!(q.result("nope").is_none());
+}
+
+#[test]
+fn results_evict_oldest_past_the_cap() {
+    let mut q = Queue::new("q");
+    for i in 0..=MAX_STORED_RESULTS {
+        let id = format!("t{i}");
+        q.enqueue(task(&id)).unwrap();
+        q.claim(1000, 30).unwrap();
+        q.ack_with_result(&id, Some(serde_json::json!({"i": i})), 1000)
+            .unwrap();
+    }
+    assert_eq!(q.results_len(), MAX_STORED_RESULTS);
+    // The first stored result (t0) was evicted by the 101st.
+    assert!(q.result("t0").is_none());
+    let newest = q
+        .result(&format!("t{MAX_STORED_RESULTS}"))
+        .expect("newest kept");
+    assert_eq!(newest.result, serde_json::json!({"i": MAX_STORED_RESULTS}));
+    // Stored results come back oldest first, in insertion order.
+    let ordered = q.stored_results();
+    assert_eq!(ordered.len(), MAX_STORED_RESULTS);
+    assert_eq!(ordered[0].id, "t1");
+    assert_eq!(
+        ordered[MAX_STORED_RESULTS - 1].id,
+        format!("t{MAX_STORED_RESULTS}")
+    );
+}
+
+#[test]
+fn purge_drops_stored_results_too() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.claim(1000, 30).unwrap();
+    q.ack_with_result("a", Some(serde_json::json!(true)), 1000)
+        .unwrap();
+    q.enqueue(task("b")).unwrap();
+    let (live, dead) = q.purge();
+    assert_eq!((live, dead), (1, 0));
+    assert_eq!(q.results_len(), 0);
+    assert!(q.result("a").is_none());
+    assert!(q.stored_results().is_empty());
 }
