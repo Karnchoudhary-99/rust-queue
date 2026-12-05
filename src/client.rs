@@ -459,10 +459,7 @@ impl Client {
         match Self::ok_or_server(self.request(&req)?)? {
             Response::AckedMany { acked, errors, .. } => Ok((
                 acked,
-                errors
-                    .into_iter()
-                    .map(|e| (e.id, e.message))
-                    .collect(),
+                errors.into_iter().map(|e| (e.id, e.message)).collect(),
             )),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "acked_many",
@@ -486,17 +483,9 @@ impl Client {
             ids: ids.to_vec(),
         };
         match Self::ok_or_server(self.request(&req)?)? {
-            Response::FailedMany {
-                failed, errors, ..
-            } => Ok((
-                failed
-                    .into_iter()
-                    .map(|o| (o.id, o.state))
-                    .collect(),
-                errors
-                    .into_iter()
-                    .map(|e| (e.id, e.message))
-                    .collect(),
+            Response::FailedMany { failed, errors, .. } => Ok((
+                failed.into_iter().map(|o| (o.id, o.state)).collect(),
+                errors.into_iter().map(|e| (e.id, e.message)).collect(),
             )),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "failed_many",

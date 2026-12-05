@@ -271,7 +271,8 @@ fn run_admin(
             // `rq ack-many <id1,id2,...>` acks several claimed
             // tasks at once; bad ids are reported, not fatal — the
             // rest of the batch still lands.
-            let spec = arg.ok_or("ack-many needs a comma-separated id list, e.g. rq ack-many t1,t2")?;
+            let spec =
+                arg.ok_or("ack-many needs a comma-separated id list, e.g. rq ack-many t1,t2")?;
             let ids: Vec<String> = spec.split(',').map(str::to_string).collect();
             let (acked, errors) = store.ack_many(&ids).map_err(|e| e.to_string())?;
             println!("acked {} task(s): {}", acked.len(), acked.join(", "));
@@ -283,7 +284,8 @@ fn run_admin(
         "fail-many" => {
             // `rq fail-many <id1,id2,...>` fails several claimed
             // tasks at once, each with its own retry policy.
-            let spec = arg.ok_or("fail-many needs a comma-separated id list, e.g. rq fail-many t1,t2")?;
+            let spec =
+                arg.ok_or("fail-many needs a comma-separated id list, e.g. rq fail-many t1,t2")?;
             let ids: Vec<String> = spec.split(',').map(str::to_string).collect();
             let (failed, errors) = store.fail_many(&ids, now).map_err(|e| e.to_string())?;
             for (id, state) in &failed {

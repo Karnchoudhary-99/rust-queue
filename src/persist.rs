@@ -429,10 +429,7 @@ impl PersistentQueue {
             let task = match self.queue.get(id) {
                 Some(task) if task.state == TaskState::Claimed => task,
                 Some(_) => {
-                    errors.push((
-                        id.clone(),
-                        QueueError::NotClaimed(id.clone()).to_string(),
-                    ));
+                    errors.push((id.clone(), QueueError::NotClaimed(id.clone()).to_string()));
                     continue;
                 }
                 None => {
@@ -466,10 +463,7 @@ impl PersistentQueue {
             let task = match self.queue.get(id) {
                 Some(task) if task.state == TaskState::Claimed => task,
                 Some(_) => {
-                    errors.push((
-                        id.clone(),
-                        QueueError::NotClaimed(id.clone()).to_string(),
-                    ));
+                    errors.push((id.clone(), QueueError::NotClaimed(id.clone()).to_string()));
                     continue;
                 }
                 None => {

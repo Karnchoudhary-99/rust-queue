@@ -1193,7 +1193,11 @@ fn fail_many_mixes_retries_and_dead_letters() {
     q.claim(1000, 30).unwrap();
     q.claim(1000, 30).unwrap();
     let (failed, errors) = q.fail_many(
-        &["flaky".to_string(), "doomed".to_string(), "nope".to_string()],
+        &[
+            "flaky".to_string(),
+            "doomed".to_string(),
+            "nope".to_string(),
+        ],
         1000,
     );
     assert_eq!(errors.len(), 1);

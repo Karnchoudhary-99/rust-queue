@@ -1855,9 +1855,7 @@ fn ack_many_and_fail_many_over_the_wire() {
         queue: "emails".into(),
         ids: vec!["t1".into(), "nope".into(), "t2".into()],
     }) {
-        Response::AckedMany {
-            acked, errors, ..
-        } => {
+        Response::AckedMany { acked, errors, .. } => {
             assert_eq!(acked, vec!["t1".to_string(), "t2".to_string()]);
             assert_eq!(errors.len(), 1);
             assert_eq!(errors[0].id, "nope");
@@ -1869,9 +1867,7 @@ fn ack_many_and_fail_many_over_the_wire() {
         queue: "emails".into(),
         ids: vec!["t3".into(), "gone".into()],
     }) {
-        Response::FailedMany {
-            failed, errors, ..
-        } => {
+        Response::FailedMany { failed, errors, .. } => {
             assert_eq!(failed.len(), 1);
             assert_eq!(failed[0].id, "t3");
             assert_eq!(failed[0].state, TaskState::Queued);
