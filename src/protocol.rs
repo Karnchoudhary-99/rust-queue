@@ -190,6 +190,15 @@ pub enum Request {
         queue: String,
         aging: Option<AgingConfig>,
     },
+    /// Pause (`paused: true`) or resume (`paused: false`) `queue`.
+    /// While paused no task can be claimed, but enqueues still land
+    /// and in-flight work can still be acked or failed. Creates the
+    /// queue if needed. Answered by [`Response::PausedSet`]. The
+    /// state is durable: in durable mode it is journaled and
+    /// survives restarts and checkpoints. A config change, not new
+    /// work, so it stays available while the server is draining.
+    /// See `docs/queue-pause.md`.
+    SetPaused { queue: String, paused: bool },
     /// Start a graceful shutdown: the server stops accepting new
     /// work (enqueue/claim/schedule are rejected from now on) but
     /// keeps answering ack/fail/status/ping so in-flight tasks can
@@ -299,6 +308,11 @@ pub enum Response {
         /// aging).
         #[serde(default)]
         aging: Option<AgingConfig>,
+        /// Whether the queue is paused: no task can be claimed
+        /// while paused. Defaults to `false` for responses from
+        /// older servers (which had no pause).
+        #[serde(default)]
+        paused: bool,
     },
     /// The live-task cap for a queue was set (or cleared).
     MaxDepthSet {
@@ -310,6 +324,8 @@ pub enum Response {
         queue: String,
         aging: Option<AgingConfig>,
     },
+    /// The queue was paused or resumed.
+    PausedSet { queue: String, paused: bool },
     /// The server accepted a `shutdown` request and is draining:
     /// `in_flight` is how many requests were being handled at that
     /// moment. New connections are still accepted until the drain
@@ -499,6 +515,14 @@ mod tests {
                 queue: "emails".into(),
                 aging: None,
             },
+            Request::SetPaused {
+                queue: "emails".into(),
+                paused: true,
+            },
+            Request::SetPaused {
+                queue: "emails".into(),
+                paused: false,
+            },
             Request::Shutdown,
         ];
         for req in requests {
@@ -672,6 +696,7 @@ mod tests {
                 in_flight: 3,
                 max_depth: Some(100),
                 aging: AgingConfig::new(60, 2),
+                paused: true,
             },
             Response::MaxDepthSet {
                 queue: "q".into(),
@@ -688,6 +713,14 @@ mod tests {
             Response::AgingSet {
                 queue: "q".into(),
                 aging: None,
+            },
+            Response::PausedSet {
+                queue: "q".into(),
+                paused: true,
+            },
+            Response::PausedSet {
+                queue: "q".into(),
+                paused: false,
             },
             Response::ShuttingDown { in_flight: 2 },
             Response::Scheduled {
@@ -757,12 +790,14 @@ mod tests {
                 in_flight,
                 max_depth,
                 aging,
+                paused,
                 ..
             } => {
                 assert!(!draining);
                 assert_eq!(in_flight, 0);
                 assert_eq!(max_depth, None);
                 assert_eq!(aging, None);
+                assert!(!paused);
             }
             other => panic!("unexpected variant: {other:?}"),
         }

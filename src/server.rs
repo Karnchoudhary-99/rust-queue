@@ -64,6 +64,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::PurgeQueue { .. } => "purge_queue",
         Request::SetMaxDepth { .. } => "set_max_depth",
         Request::SetAging { .. } => "set_aging",
+        Request::SetPaused { .. } => "set_paused",
         Request::Shutdown => "shutdown",
     }
 }
@@ -648,6 +649,7 @@ impl Server {
                             in_flight,
                             max_depth: store.max_depth(),
                             aging: store.aging(),
+                            paused: store.is_paused(),
                         }
                     }
                     Ok(None) => Response::Status {
@@ -661,6 +663,7 @@ impl Server {
                         in_flight,
                         max_depth: None,
                         aging: None,
+                        paused: false,
                     },
                     Err(e) => Response::Error {
                         message: e.to_string(),
@@ -809,6 +812,22 @@ impl Server {
                 match self.store(&mut stores, &queue) {
                     Ok(store) => match store.set_aging(aging) {
                         Ok(()) => Response::AgingSet { queue, aging },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Request::SetPaused { queue, paused } => {
+                // A pause change is admin config, not new work: it
+                // stays available while draining, like set_max_depth
+                // — an operator can pause a queue mid-shutdown.
+                match self.store(&mut stores, &queue) {
+                    Ok(store) => match store.set_paused(paused) {
+                        Ok(()) => Response::PausedSet { queue, paused },
                         Err(e) => Response::Error {
                             message: e.to_string(),
                         },
