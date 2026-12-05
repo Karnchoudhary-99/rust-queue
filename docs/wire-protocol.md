@@ -24,13 +24,14 @@ durable mode a queue is a directory.
 | `claim` | `queue`, `visibility_timeout_secs` (default 30) | Claim the highest-priority ready task — highest *effective* priority when aging is on, and the claimed task reports the priority it was claimed at as `effective_priority` (see [priority-aging.md](priority-aging.md)); `task: null` when nothing is claimable. The claim expires after the visibility timeout, returning the task to the queue. |
 | `claim_many` | `queue`, `visibility_timeout_secs` (default 30), `count` | Claim up to `count` ready tasks, highest priority first. Answers `claimed_many`; the list is shorter than `count` when fewer tasks are ready. See [task-ttl.md](task-ttl.md). |
 | `expire` | `queue` | Drop every task in the queue whose TTL has passed; answers `expired` with the ids removed. The server also sweeps once a second on its own. See [task-ttl.md](task-ttl.md). |
-| `ack` | `queue`, `id` | Acknowledge a claimed task: it is done and removed. |
+| `ack` | `queue`, `id`, `result` (optional) | Acknowledge a claimed task: it is done and removed. When `result` is given, the value is stored as the task's result (answers `acked` with `result_stored: true`); an ack without a result stores nothing. Fetch it later with `get_result`. See [task-results.md](task-results.md). |
+| `get_result` | `queue`, `id` | Fetch the stored result of a finished task; answers `task_result` with the result or `null` when there is none (never acked with a result, acked without one, or already evicted — the three are indistinguishable by design). Read-only: an unknown queue answers `null` and is **not** created (a queue that exists on disk is loaded first, so a result survives a server restart). See [task-results.md](task-results.md). |
 | `fail` | `queue`, `id`, `backoff_secs` (optional; omitted = use the task's retry policy) | Fail a claimed task: retry with backoff, or dead-letter it once `max_attempts` is reached. An explicit `backoff_secs` overrides the task's retry policy for this one failure only. See [retry-policies.md](retry-policies.md). |
-| `status` | `queue` | Queue depth and dead-letter counts, including `delayed` (queued tasks whose `not_before` is still in the future) and `waiting` (queued tasks blocked on unfinished dependencies). Also reports `draining` (true once a shutdown was requested), `in_flight` (requests being handled, excluding the status request itself), `max_depth` (the live-task cap, or `null` when unlimited), and `aging` (the priority-aging config, or `null` when off). Read-only: it does **not** create the queue, and an unknown queue reports all zeros. See [task-dependencies.md](task-dependencies.md), [graceful-shutdown.md](graceful-shutdown.md), [capacity.md](capacity.md), and [priority-aging.md](priority-aging.md). |
+| `status` | `queue` | Queue depth and dead-letter counts, including `delayed` (queued tasks whose `not_before` is still in the future) and `waiting` (queued tasks blocked on unfinished dependencies). Also reports `draining` (true once a shutdown was requested), `in_flight` (requests being handled, excluding the status request itself), `max_depth` (the live-task cap, or `null` when unlimited), and `aging` (the priority-aging config, or `null` when off). Read-only: it does **not** create the queue, and an unknown queue reports all zeros — but a queue that exists on disk (durable mode, after a restart) is loaded first, so the counts are real. See [task-dependencies.md](task-dependencies.md), [graceful-shutdown.md](graceful-shutdown.md), [capacity.md](capacity.md), and [priority-aging.md](priority-aging.md). |
 | `schedule` | `queue`, `payload`, `priority` (default Normal), `max_attempts` (default 3), `retry_policy` (optional; default fixed 5s), `interval_secs` | Register a recurring job: every `interval_secs` seconds the server enqueues a fresh task with `payload` into `queue`. `interval_secs` must be ≥ 1. Fired tasks carry `retry_policy` when given. See [scheduled-jobs.md](scheduled-jobs.md) and [retry-policies.md](retry-policies.md). |
 | `cancel_schedule` | `id` | Cancel a schedule; unknown ids are an error. |
 | `list_schedules` | — | List all schedules, sorted by id. |
-| `list_dead` | `queue` | List dead-lettered tasks, oldest first. Read-only: an unknown queue lists empty and is **not** created. See [dead-letter.md](dead-letter.md). |
+| `list_dead` | `queue` | List dead-lettered tasks, oldest first. Read-only: an unknown queue lists empty and is **not** created (a queue that exists on disk is loaded first). See [dead-letter.md](dead-letter.md). |
 | `requeue_dead` | `queue`, `id` | Move a dead task back to the queue with a fresh retry budget (`attempts` reset to 0). Unknown ids, or an id a live task has reused, are errors. |
 | `discard_dead` | `queue`, `id` | Drop one dead-lettered task permanently. Unknown ids are an error. |
 | `purge_dead` | `queue` | Drop every dead-lettered task; reports how many were dropped. |
@@ -48,7 +49,9 @@ Every response is a JSON object with an `op` field matching the request:
 {"op": "enqueued", "queue": "emails", "id": "t1", "duplicate": false}
 {"op": "claimed", "queue": "emails", "task": {"task": {...}, "claim_deadline": 1733333333, "effective_priority": "Normal"}}
 {"op": "claimed", "queue": "emails", "task": null}
-{"op": "acked", "queue": "emails", "id": "t1"}
+{"op": "acked", "queue": "emails", "id": "t1", "result_stored": false}
+{"op": "task_result", "queue": "emails", "id": "t1", "result": {"id": "t1", "queue": "emails", "result": {"rows": 42}, "finished_at": 1733333333, "attempts": 1}}
+{"op": "task_result", "queue": "emails", "id": "t1", "result": null}
 {"op": "failed", "queue": "emails", "id": "t1", "state": "Queued"}
 {"op": "status", "queue": "emails", "queued": 2, "claimed": 1, "delayed": 0, "waiting": 0, "dead": 0, "draining": false, "in_flight": 0, "max_depth": null, "aging": null}
 {"op": "shutting_down", "in_flight": 0}
@@ -106,8 +109,8 @@ queued task is still claimable afterwards.
   abruptly; graceful shutdown is via the `shutdown` op or
   `POST /shutdown` (see [graceful-shutdown.md](graceful-shutdown.md)).
 - **Ack/fail/claim/requeue/discard/purge on an unknown queue name
-  create that (empty) queue.** Only `status` and `list_dead` are
-  read-only. In durable mode that means a mistyped queue name leaves
+  create that (empty) queue.** Only `status`, `list_dead`, and
+  `get_result` are read-only. In durable mode that means a mistyped queue name leaves
   behind an empty directory.
 - **Thread per connection.** Connection count is bounded only by the
   OS; there is no connection limit or idle timeout yet.
