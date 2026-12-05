@@ -1394,3 +1394,94 @@ fn serve_exits_on_drain_timeout_with_claimed_task() {
     }
     handle.join().expect("serve thread");
 }
+
+#[test]
+fn set_max_depth_round_trip_and_enqueue_rejected_when_full() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let set = client.request(&Request::SetMaxDepth {
+        queue: "q".into(),
+        max_depth: Some(1),
+    });
+    assert!(matches!(
+        set,
+        Response::MaxDepthSet {
+            queue,
+            max_depth: Some(1)
+        } if queue == "q"
+    ));
+    let enq = client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("a"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    assert!(matches!(enq, Response::Enqueued { .. }));
+    // Second enqueue hits the cap: an error, and the connection
+    // stays usable for the status check right after.
+    let full = client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("b"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    match full {
+        Response::Error { message } => assert!(
+            message.contains("is full (limit 1 live tasks)"),
+            "unexpected error: {message}"
+        ),
+        other => panic!("expected queue-full error, got {other:?}"),
+    }
+    match client.request(&Request::Status { queue: "q".into() }) {
+        Response::Status {
+            queued,
+            max_depth: Some(1),
+            ..
+        } => assert_eq!(queued, 1),
+        other => panic!("unexpected status: {other:?}"),
+    }
+}
+
+#[test]
+fn set_max_depth_none_clears_cap_and_batch_rejection_counts() {
+    let server = Server::in_memory();
+    let addr = start_server(server.clone());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::SetMaxDepth {
+        queue: "q".into(),
+        max_depth: Some(1),
+    });
+    let batch = client.request(&Request::EnqueueMany {
+        queue: "q".into(),
+        tasks: vec![task("a"), task("b")],
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    assert!(matches!(batch, Response::Error { .. }));
+    // One rejection was counted (the batch is one rejected enqueue).
+    assert_eq!(server.metrics().snapshot().rejected, 1);
+    // Clearing the cap lets the same batch land.
+    let cleared = client.request(&Request::SetMaxDepth {
+        queue: "q".into(),
+        max_depth: None,
+    });
+    assert!(matches!(
+        cleared,
+        Response::MaxDepthSet {
+            max_depth: None,
+            ..
+        }
+    ));
+    let batch = client.request(&Request::EnqueueMany {
+        queue: "q".into(),
+        tasks: vec![task("a"), task("b")],
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    match batch {
+        Response::EnqueuedMany { ids, .. } => assert_eq!(ids, vec!["a", "b"]),
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // No further rejections were counted.
+    assert_eq!(server.metrics().snapshot().rejected, 1);
+}

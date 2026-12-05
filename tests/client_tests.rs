@@ -688,3 +688,24 @@ fn worker_drains_when_stop_file_appears() {
     assert!(stats.drained);
     let _ = std::fs::remove_file(&stop_file);
 }
+
+#[test]
+fn client_set_max_depth_and_status_reports_cap() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    assert_eq!(client.set_max_depth("q", Some(1)).unwrap(), Some(1));
+    let status = client.status("q").unwrap();
+    assert_eq!(status.max_depth, Some(1));
+    client.enqueue("q", task("a")).unwrap();
+    // Over the cap: a typed server error naming the queue as full.
+    let err = client.enqueue("q", task("b")).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("is full (limit 1 live tasks)"), "{msg}");
+    // The cap survives an ack freeing a slot.
+    let claimed = client.claim("q", 30).unwrap().expect("claimable");
+    client.ack("q", &claimed.task.id).unwrap();
+    client.enqueue("q", task("b")).unwrap();
+    // Clearing the cap removes it from status too.
+    assert_eq!(client.set_max_depth("q", None).unwrap(), None);
+    assert_eq!(client.status("q").unwrap().max_depth, None);
+}
