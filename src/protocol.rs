@@ -139,6 +139,15 @@ pub enum Request {
     /// Drop every task in the queue (queued, claimed, delayed, and
     /// dead-lettered). Answered by [`Response::QueuePurged`].
     PurgeQueue { queue: String },
+    /// Set the live-task cap for `queue` (`None` = unlimited, the
+    /// default). Creates the queue if needed. Answered by
+    /// [`Response::MaxDepthSet`]. The cap is durable: in durable
+    /// mode it is journaled and survives restarts and checkpoints.
+    /// See `docs/capacity.md`.
+    SetMaxDepth {
+        queue: String,
+        max_depth: Option<usize>,
+    },
     /// Start a graceful shutdown: the server stops accepting new
     /// work (enqueue/claim/schedule are rejected from now on) but
     /// keeps answering ack/fail/status/ping so in-flight tasks can
@@ -220,6 +229,15 @@ pub enum Response {
         /// servers.
         #[serde(default)]
         in_flight: usize,
+        /// The live-task cap, if one is set. Defaults to `None` for
+        /// responses from older servers (which had no caps).
+        #[serde(default)]
+        max_depth: Option<usize>,
+    },
+    /// The live-task cap for a queue was set (or cleared).
+    MaxDepthSet {
+        queue: String,
+        max_depth: Option<usize>,
     },
     /// The server accepted a `shutdown` request and is draining:
     /// `in_flight` is how many requests were being handled at that
@@ -384,6 +402,14 @@ mod tests {
             Request::PurgeQueue {
                 queue: "emails".into(),
             },
+            Request::SetMaxDepth {
+                queue: "emails".into(),
+                max_depth: Some(100),
+            },
+            Request::SetMaxDepth {
+                queue: "emails".into(),
+                max_depth: None,
+            },
             Request::Shutdown,
         ];
         for req in requests {
@@ -531,6 +557,15 @@ mod tests {
                 dead: 0,
                 draining: true,
                 in_flight: 3,
+                max_depth: Some(100),
+            },
+            Response::MaxDepthSet {
+                queue: "q".into(),
+                max_depth: Some(100),
+            },
+            Response::MaxDepthSet {
+                queue: "q".into(),
+                max_depth: None,
             },
             Response::ShuttingDown { in_flight: 2 },
             Response::Scheduled {
@@ -598,13 +633,35 @@ mod tests {
             Response::Status {
                 draining,
                 in_flight,
+                max_depth,
                 ..
             } => {
                 assert!(!draining);
                 assert_eq!(in_flight, 0);
+                assert_eq!(max_depth, None);
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn set_max_depth_decodes_with_and_without_limit() {
+        let req = decode_request(r#"{"op":"set_max_depth","queue":"q","max_depth":50}"#).unwrap();
+        assert!(matches!(
+            req,
+            Request::SetMaxDepth {
+                queue,
+                max_depth: Some(50)
+            } if queue == "q"
+        ));
+        let req = decode_request(r#"{"op":"set_max_depth","queue":"q","max_depth":null}"#).unwrap();
+        assert!(matches!(
+            req,
+            Request::SetMaxDepth {
+                queue,
+                max_depth: None
+            } if queue == "q"
+        ));
     }
 
     #[test]
