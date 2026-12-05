@@ -1,4 +1,4 @@
-use rust_queue::{EnqueueOutcome, Priority, Queue, QueueError, Task, TaskState};
+use rust_queue::{AgingConfig, EnqueueOutcome, Priority, Queue, QueueError, Task, TaskState};
 
 fn task(id: &str) -> Task {
     Task::new(id, "q", serde_json::json!({"n": 1}))
@@ -759,4 +759,137 @@ fn requeue_dead_rejected_when_queue_full() {
     q.ack(&claimed.task.id).unwrap();
     q.requeue_dead("a").unwrap();
     assert_eq!(q.live_len(), 1);
+}
+
+#[test]
+fn aging_off_by_default_strict_priority() {
+    let mut q = Queue::new("q");
+    let mut old_low = task("old-low").with_priority(Priority::Low);
+    old_low.created_at = 0;
+    q.enqueue(old_low).unwrap();
+    q.enqueue(task("fresh-high").with_priority(Priority::High))
+        .unwrap();
+    // No aging config: the old low-priority task waits, however long.
+    let claimed = q.claim(10_000, 30).unwrap();
+    assert_eq!(claimed.task.id, "fresh-high");
+    assert_eq!(claimed.effective_priority, Priority::High);
+}
+
+#[test]
+fn aged_low_priority_outranks_fresh_high() {
+    let mut q = Queue::new("q");
+    q.set_aging(AgingConfig::new(60, 2)).unwrap();
+    let mut old_low = task("old-low").with_priority(Priority::Low);
+    old_low.created_at = 0;
+    q.enqueue(old_low).unwrap();
+    let mut fresh_high = task("fresh-high").with_priority(Priority::High);
+    fresh_high.created_at = 1000;
+    q.enqueue(fresh_high).unwrap();
+    // At now=1000 the old task waited 1000s: 16 intervals, capped at
+    // 2 boosts, so Low -> High — tied with the fresh High task, and
+    // the older creation time wins the FIFO tie-break.
+    let claimed = q.claim(1000, 30).unwrap();
+    assert_eq!(claimed.task.id, "old-low");
+    assert_eq!(claimed.effective_priority, Priority::High);
+    assert_eq!(claimed.task.priority, Priority::Low);
+    let second = q.claim(1000, 30).unwrap();
+    assert_eq!(second.task.id, "fresh-high");
+}
+
+#[test]
+fn aging_caps_at_critical_and_fifo_breaks_the_tie() {
+    let mut q = Queue::new("q");
+    q.set_aging(AgingConfig::new(60, 3)).unwrap();
+    let mut old_low = task("old-low").with_priority(Priority::Low);
+    old_low.created_at = 0;
+    q.enqueue(old_low).unwrap();
+    let mut fresh_crit = task("fresh-crit").with_priority(Priority::Critical);
+    fresh_crit.created_at = 1000;
+    q.enqueue(fresh_crit).unwrap();
+    // Low + 3 boosts would overshoot Critical; the ladder tops out,
+    // so both are Critical at claim time and the older task wins.
+    let claimed = q.claim(1000, 30).unwrap();
+    assert_eq!(claimed.task.id, "old-low");
+    assert_eq!(claimed.effective_priority, Priority::Critical);
+}
+
+#[test]
+fn aging_does_not_lift_delayed_tasks() {
+    let mut q = Queue::new("q");
+    q.set_aging(AgingConfig::new(60, 3)).unwrap();
+    let mut delayed_low = task("delayed-low").with_priority(Priority::Low);
+    delayed_low.created_at = 0;
+    delayed_low.not_before = 2000;
+    q.enqueue(delayed_low).unwrap();
+    q.enqueue(task("ready-high").with_priority(Priority::High))
+        .unwrap();
+    // However old the delayed task is, it is not claimable yet.
+    let claimed = q.claim(1000, 30).unwrap();
+    assert_eq!(claimed.task.id, "ready-high");
+    // Once its delay passes it is claimable — boosted to Critical.
+    let claimed = q.claim(2000, 30).unwrap();
+    assert_eq!(claimed.task.id, "delayed-low");
+    assert_eq!(claimed.effective_priority, Priority::Critical);
+}
+
+#[test]
+fn aging_counts_from_enqueue_time_not_config_time() {
+    let mut q = Queue::new("q");
+    let mut old = task("old").with_priority(Priority::Low);
+    old.created_at = 0;
+    q.enqueue(old).unwrap();
+    // The config is only set at now=500, but the wait is measured
+    // from enqueue: 600s at a 100s interval is 6 steps, capped at 3.
+    q.set_aging(AgingConfig::new(100, 3)).unwrap();
+    assert_eq!(
+        q.effective_priority(q.get("old").unwrap(), 600),
+        Priority::Critical
+    );
+}
+
+#[test]
+fn set_aging_rejects_zero_interval_and_clearing_turns_it_off() {
+    let mut q = Queue::new("q");
+    assert!(matches!(
+        q.set_aging(Some(AgingConfig {
+            boost_every_secs: 0,
+            max_boosts: 2
+        }))
+        .unwrap_err(),
+        QueueError::InvalidAging(_)
+    ));
+    assert_eq!(q.aging(), None);
+    q.set_aging(AgingConfig::new(60, 1)).unwrap();
+    assert!(q.aging().is_some());
+    q.set_aging(None).unwrap();
+    assert_eq!(q.aging(), None);
+    let mut old = task("old").with_priority(Priority::Low);
+    old.created_at = 0;
+    q.enqueue(old).unwrap();
+    assert_eq!(
+        q.effective_priority(q.get("old").unwrap(), 10_000),
+        Priority::Low
+    );
+}
+
+#[test]
+fn claim_many_respects_effective_priority() {
+    let mut q = Queue::new("q");
+    q.set_aging(AgingConfig::new(60, 2)).unwrap();
+    let mut old_low = task("old-low").with_priority(Priority::Low);
+    old_low.created_at = 0;
+    q.enqueue(old_low).unwrap();
+    let mut mid = task("mid").with_priority(Priority::Normal);
+    mid.created_at = 900;
+    q.enqueue(mid).unwrap();
+    let mut fresh_high = task("fresh-high").with_priority(Priority::High);
+    fresh_high.created_at = 1000;
+    q.enqueue(fresh_high).unwrap();
+    // Effective priorities at now=1000: old-low High (Low + 2
+    // boosts), mid High (Normal + 1), fresh-high High (no wait).
+    // All three tie at High; FIFO by created_at decides: old-low
+    // (0), mid (900), fresh-high (1000).
+    let claimed = q.claim_many(1000, 30, 3);
+    let ids: Vec<&str> = claimed.iter().map(|c| c.task.id.as_str()).collect();
+    assert_eq!(ids, vec!["old-low", "mid", "fresh-high"]);
 }
