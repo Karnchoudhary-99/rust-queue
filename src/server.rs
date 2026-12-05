@@ -372,6 +372,7 @@ impl Server {
             ("cancel_schedule", Response::ScheduleCancelled { .. }) => {
                 self.metrics.inc_schedules_cancelled()
             }
+            ("set_paused", Response::PausedSet { .. }) => self.metrics.inc_pause_changes(),
             _ => {}
         }
     }

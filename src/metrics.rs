@@ -30,6 +30,11 @@ pub struct Metrics {
     /// Claim extensions granted (see
     /// [`Queue::extend_claim`](crate::queue::Queue::extend_claim)).
     claims_extended: AtomicU64,
+    /// Queue pause/resume changes (see
+    /// [`Queue::set_paused`](crate::queue::Queue::set_paused)).
+    /// Counts both directions — a pause and a resume are each one
+    /// change, so an operator can see how often queues are frozen.
+    pause_changes: AtomicU64,
     errors: AtomicU64,
 }
 
@@ -88,6 +93,10 @@ impl Metrics {
     pub fn inc_claims_extended(&self) {
         self.claims_extended.fetch_add(1, Ordering::Relaxed);
     }
+    /// A queue pause or resume.
+    pub fn inc_pause_changes(&self) {
+        self.pause_changes.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_errors(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -108,6 +117,7 @@ impl Metrics {
             aged_claims: self.aged_claims.load(Ordering::Relaxed),
             results_stored: self.results_stored.load(Ordering::Relaxed),
             claims_extended: self.claims_extended.load(Ordering::Relaxed),
+            pause_changes: self.pause_changes.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
@@ -140,6 +150,8 @@ pub struct MetricsSnapshot {
     pub results_stored: u64,
     /// Claim extensions granted.
     pub claims_extended: u64,
+    /// Queue pause/resume changes.
+    pub pause_changes: u64,
     pub errors: u64,
 }
 
@@ -207,6 +219,11 @@ impl MetricsSnapshot {
                 "rust_queue_claims_extended_total",
                 self.claims_extended,
                 "Claim extensions granted.",
+            ),
+            (
+                "rust_queue_pause_changes_total",
+                self.pause_changes,
+                "Queue pause/resume changes.",
             ),
             (
                 "rust_queue_errors_total",
@@ -310,6 +327,18 @@ mod tests {
         assert!(m
             .render_prometheus()
             .contains("rust_queue_results_stored_total 1\n"));
+    }
+
+    #[test]
+    fn pause_changes_counter_renders() {
+        let m = Metrics::new();
+        m.inc_pause_changes();
+        m.inc_pause_changes();
+        let snap = m.snapshot();
+        assert_eq!(snap.pause_changes, 2);
+        assert!(m
+            .render_prometheus()
+            .contains("rust_queue_pause_changes_total 2\n"));
     }
 
     #[test]
