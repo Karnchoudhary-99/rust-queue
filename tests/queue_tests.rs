@@ -1208,3 +1208,102 @@ fn fail_many_mixes_retries_and_dead_letters() {
     assert_eq!(doomed.1, TaskState::Dead);
     assert_eq!(q.dead_len(), 1);
 }
+
+#[test]
+fn list_tasks_returns_all_oldest_first() {
+    let mut q = Queue::new("q");
+    let mut a = task("a");
+    a.created_at = 30;
+    let mut b = task("b");
+    b.created_at = 10;
+    let mut c = task("c");
+    c.created_at = 20;
+    q.enqueue(a).unwrap();
+    q.enqueue(b).unwrap();
+    q.enqueue(c).unwrap();
+    let (page, total) = q.list_tasks(None, 10, 0);
+    assert_eq!(total, 3);
+    assert_eq!(
+        page.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec!["b", "c", "a"]
+    );
+}
+
+#[test]
+fn list_tasks_filters_by_state() {
+    let mut q = Queue::new("q");
+    let mut queued = task("queued");
+    queued.created_at = 20;
+    q.enqueue(queued).unwrap();
+    let mut claimed = task("claimed");
+    claimed.created_at = 10;
+    q.enqueue(claimed).unwrap();
+    q.claim(100, 30).unwrap();
+    dead_lettered(&mut q, "dead", 1);
+    let (_, total) = q.list_tasks(None, 10, 0);
+    assert_eq!(total, 3);
+    let (page, total) = q.list_tasks(Some(TaskState::Queued), 10, 0);
+    assert_eq!(total, 1);
+    assert_eq!(page[0].id, "queued");
+    let (page, total) = q.list_tasks(Some(TaskState::Claimed), 10, 0);
+    assert_eq!(total, 1);
+    assert_eq!(page[0].id, "claimed");
+    let (page, total) = q.list_tasks(Some(TaskState::Dead), 10, 0);
+    assert_eq!(total, 1);
+    assert_eq!(page[0].id, "dead");
+    // Acked tasks leave the queue, so a Done filter never matches.
+    let (_, total) = q.list_tasks(Some(TaskState::Done), 10, 0);
+    assert_eq!(total, 0);
+}
+
+#[test]
+fn list_tasks_paginates() {
+    let mut q = Queue::new("q");
+    for i in 0..5 {
+        let mut t = task(&format!("t{i}"));
+        t.created_at = 10 + i as u64;
+        q.enqueue(t).unwrap();
+    }
+    let (page, total) = q.list_tasks(None, 2, 0);
+    assert_eq!(total, 5);
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0].id, "t0");
+    assert_eq!(page[1].id, "t1");
+    let (page, total) = q.list_tasks(None, 2, 2);
+    assert_eq!(total, 5);
+    assert_eq!(
+        page.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec!["t2", "t3"]
+    );
+    let (page, _) = q.list_tasks(None, 2, 4);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, "t4");
+    let (page, total) = q.list_tasks(None, 2, 5);
+    assert_eq!(total, 5);
+    assert!(page.is_empty());
+}
+
+#[test]
+fn get_task_finds_live_and_dead_but_not_acked() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("live")).unwrap();
+    dead_lettered(&mut q, "dead", 1);
+    q.enqueue(task("done")).unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    // The claim above takes the oldest ready task; make sure the
+    // acked one is "done" by claiming it explicitly if needed.
+    if claimed.task.id != "done" {
+        q.ack(&claimed.task.id).unwrap();
+        let claimed = q.claim(100, 30).unwrap();
+        assert_eq!(claimed.task.id, "done");
+        q.ack(&claimed.task.id).unwrap();
+    } else {
+        q.ack(&claimed.task.id).unwrap();
+    }
+    let live = q.get_task("live").expect("live task found");
+    assert_eq!(live.state, TaskState::Queued);
+    let dead = q.get_task("dead").expect("dead task found");
+    assert_eq!(dead.state, TaskState::Dead);
+    assert!(q.get_task("done").is_none(), "acked tasks leave the queue");
+    assert!(q.get_task("nope").is_none());
+}
