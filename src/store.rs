@@ -28,11 +28,11 @@ impl StoreError {
     /// server uses this to count rejections separately from generic
     /// errors.
     pub fn is_queue_full(&self) -> bool {
-        match self {
-            StoreError::Queue(QueueError::QueueFull { .. }) => true,
-            StoreError::Persist(PersistError::Queue(QueueError::QueueFull { .. })) => true,
-            _ => false,
-        }
+        matches!(
+            self,
+            StoreError::Queue(QueueError::QueueFull { .. })
+                | StoreError::Persist(PersistError::Queue(QueueError::QueueFull { .. }))
+        )
     }
 }
 
