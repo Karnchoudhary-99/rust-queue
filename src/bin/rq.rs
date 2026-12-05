@@ -23,6 +23,8 @@
 //! rq --data-dir ./data result <id>  # show a finished task's stored result
 //! rq --data-dir ./data pause   # pause the queue: claims stop, enqueues still land
 //! rq --data-dir ./data resume  # resume the queue: queued tasks are claimable again
+//! rq --data-dir ./data ack-many <id1,id2>   # ack several claimed tasks at once
+//! rq --data-dir ./data fail-many <id1,id2>  # fail several claimed tasks at once
 //! rq heartbeat                       # in-memory demo: a 12s job keeps its
 //!                                    # 5s lease alive by extending it
 //! rq chain                           # in-memory demo: extract -> transform -> load
@@ -263,6 +265,33 @@ fn run_admin(
             // immediately; nothing was lost while paused.
             store.set_paused(false).map_err(|e| e.to_string())?;
             println!("queue resumed ({} queued)", store.counts(now).0);
+            Ok(())
+        }
+        "ack-many" => {
+            // `rq ack-many <id1,id2,...>` acks several claimed
+            // tasks at once; bad ids are reported, not fatal — the
+            // rest of the batch still lands.
+            let spec = arg.ok_or("ack-many needs a comma-separated id list, e.g. rq ack-many t1,t2")?;
+            let ids: Vec<String> = spec.split(',').map(str::to_string).collect();
+            let (acked, errors) = store.ack_many(&ids).map_err(|e| e.to_string())?;
+            println!("acked {} task(s): {}", acked.len(), acked.join(", "));
+            for (id, message) in &errors {
+                println!("error: {id}: {message}");
+            }
+            Ok(())
+        }
+        "fail-many" => {
+            // `rq fail-many <id1,id2,...>` fails several claimed
+            // tasks at once, each with its own retry policy.
+            let spec = arg.ok_or("fail-many needs a comma-separated id list, e.g. rq fail-many t1,t2")?;
+            let ids: Vec<String> = spec.split(',').map(str::to_string).collect();
+            let (failed, errors) = store.fail_many(&ids, now).map_err(|e| e.to_string())?;
+            for (id, state) in &failed {
+                println!("failed {id} -> {state:?}");
+            }
+            for (id, message) in &errors {
+                println!("error: {id}: {message}");
+            }
             Ok(())
         }
         "extend" => {
