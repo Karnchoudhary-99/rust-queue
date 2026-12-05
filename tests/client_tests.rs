@@ -840,3 +840,44 @@ fn client_extend_claim_round_trip() {
     );
     client.ack("q", "t1").expect("ack");
 }
+
+#[test]
+fn worker_heartbeat_keeps_slow_task_claimed() {
+    let addr = start_server(Server::in_memory());
+    let mut seeder = connect(&addr);
+    seeder.enqueue("jobs", task("slow")).expect("enqueue");
+    drop(seeder);
+
+    // A second client tries to steal the task 5s in — past the 4s
+    // visibility timeout. Without the heartbeat it would succeed;
+    // with it, the lease is still alive.
+    let addr_for_checker = addr;
+    let stolen = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(5));
+        let mut checker = connect(&addr_for_checker);
+        checker
+            .claim("jobs", 30)
+            .expect("checker claim")
+            .map(|c| c.task.id)
+    });
+
+    let config = WorkerConfig {
+        queue: "jobs".to_string(),
+        visibility_timeout_secs: 4,
+        heartbeat_secs: Some(Duration::from_secs(1)),
+        poll_interval: Duration::from_millis(10),
+        max_tasks: Some(1),
+        ..WorkerConfig::default()
+    };
+    let mut worker = Worker::new(worker_client(&addr), config);
+    let stats = worker
+        .run(|_: &Task| {
+            // Slower than the 4s visibility timeout: without the
+            // heartbeat this task would be reclaimed mid-work.
+            thread::sleep(Duration::from_secs(6));
+            Ok(())
+        })
+        .expect("worker run");
+    assert_eq!((stats.processed, stats.acked), (1, 1));
+    assert_eq!(stolen.join().expect("checker thread"), None);
+}

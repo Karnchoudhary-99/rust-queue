@@ -29,6 +29,11 @@
 //! `--stop-file <path>` for a graceful drain: `touch` the file and the
 //! worker finishes its current task, acks/fails it, then exits
 //! (removing the file before the next start).
+//!
+//! Long handlers: `--heartbeat-secs N` renews the claim every N
+//! seconds while a task runs, so a handler slower than
+//! `--visibility-timeout` keeps its lease instead of losing the task
+//! to another worker mid-work. Pick N well under the timeout.
 use rust_queue::{Client, HandlerError, Task, Worker, WorkerConfig};
 use std::env;
 use std::process::{Command, ExitCode};
@@ -44,10 +49,11 @@ struct Args {
     visibility_timeout_secs: u64,
     backoff_secs: Option<u64>,
     stop_file: Option<String>,
+    heartbeat_secs: Option<u64>,
 }
 
 fn usage() -> String {
-    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N] [--stop-file <path>]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy\n  --stop-file <path> drains the worker gracefully when the file appears (current task finishes, then it exits)".to_string()
+    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N] [--stop-file <path>] [--heartbeat-secs N]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy\n  --stop-file <path> drains the worker gracefully when the file appears (current task finishes, then it exits)\n  --heartbeat-secs N renews the claim every N seconds while a task runs, so a slow handler keeps its lease; pick N well under --visibility-timeout".to_string()
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -62,6 +68,7 @@ fn parse_args() -> Result<Args, String> {
         visibility_timeout_secs: 30,
         backoff_secs: None,
         stop_file: None,
+        heartbeat_secs: None,
     };
     let mut i = 0;
     while i < raw.len() {
@@ -105,6 +112,12 @@ fn parse_args() -> Result<Args, String> {
             "--stop-file" => {
                 i += 1;
                 args.stop_file = Some(raw.get(i).ok_or("--stop-file needs a path")?.clone());
+            }
+            "--heartbeat-secs" => {
+                i += 1;
+                let v = raw.get(i).ok_or("--heartbeat-secs needs seconds")?;
+                args.heartbeat_secs =
+                    Some(v.parse().map_err(|_| "--heartbeat-secs needs seconds")?);
             }
             "--help" | "-h" => {
                 println!("{}", usage());
@@ -156,6 +169,17 @@ fn dry_run_handler(task: &Task) -> Result<(), HandlerError> {
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
+    if let Some(hb) = args.heartbeat_secs {
+        // A heartbeat at or above the visibility timeout renews too
+        // late to help — warn instead of silently doing nothing
+        // useful. (The worker itself only logs failed extensions.)
+        if hb >= args.visibility_timeout_secs {
+            eprintln!(
+                "rq-worker: warning: --heartbeat-secs {hb} is >= --visibility-timeout {}; pick a heartbeat well under the timeout",
+                args.visibility_timeout_secs
+            );
+        }
+    }
     let client = Client::connect(&args.addr).map_err(|e| e.to_string())?;
     let config = WorkerConfig {
         queue: args.queue.clone(),
@@ -164,6 +188,7 @@ fn run() -> Result<(), String> {
         backoff_secs: args.backoff_secs,
         max_tasks: args.max_tasks,
         stop_file: args.stop_file.map(std::path::PathBuf::from),
+        heartbeat_secs: args.heartbeat_secs.map(Duration::from_secs),
         ..WorkerConfig::default()
     };
     let mode = match &args.exec {

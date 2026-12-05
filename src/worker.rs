@@ -120,6 +120,16 @@ pub struct WorkerConfig {
     /// deleted by the worker — a supervisor `touch`es it to ask for a
     /// graceful stop and removes it before the next start.
     pub stop_file: Option<PathBuf>,
+    /// Renew the claim while a handler runs: every `heartbeat_secs`
+    /// a background thread extends the task's visibility timeout by
+    /// `visibility_timeout_secs`, so a handler slower than the
+    /// timeout does not lose its task to another worker mid-work.
+    /// `None` (the default) means no heartbeat — a task whose handler
+    /// outruns its visibility timeout is reclaimed, as before.
+    /// Pick an interval well under `visibility_timeout_secs` (a third
+    /// is a good rule): an interval at or above the timeout renews
+    /// too late to help, and the extension fails (logged, not fatal).
+    pub heartbeat_secs: Option<Duration>,
 }
 
 impl WorkerConfig {
@@ -141,6 +151,7 @@ impl Default for WorkerConfig {
             max_tasks: None,
             max_consecutive_errors: 5,
             stop_file: None,
+            heartbeat_secs: None,
         }
     }
 }
@@ -231,6 +242,46 @@ impl Worker {
                 .unwrap_or(false)
     }
 
+    /// Start the claim heartbeat for task `id`, if one is configured
+    /// ([`WorkerConfig::heartbeat_secs`]). Returns the stop flag and
+    /// the thread handle: the caller sets the flag and joins the
+    /// thread once the handler returns. The thread opens its own
+    /// connection — the worker's client is a single TCP stream and
+    /// cannot be shared — and extends the claim by
+    /// `visibility_timeout_secs` every interval. A failed extension
+    /// is logged, never fatal: the worst case is the old behaviour
+    /// (the claim lapses and the task is reclaimed by another
+    /// worker). A failed heartbeat connection logs once and the
+    /// thread exits; the handler still runs to completion.
+    fn start_heartbeat(&self, id: &str) -> Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
+        let interval = self.config.heartbeat_secs?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let addr = self.client.addr().to_string();
+        let queue = self.config.queue.clone();
+        let id = id.to_string();
+        let extra = self.config.visibility_timeout_secs;
+        let handle = std::thread::spawn(move || {
+            let mut hb = match Client::connect(&addr) {
+                Ok(client) => client,
+                Err(e) => {
+                    eprintln!("rq-worker: heartbeat connect failed: {e}");
+                    return;
+                }
+            };
+            loop {
+                std::thread::sleep(interval);
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Err(e) = hb.extend_claim(&queue, &id, extra) {
+                    eprintln!("rq-worker: heartbeat extend failed for {id}: {e}");
+                }
+            }
+        });
+        Some((stop, handle))
+    }
+
     /// Run the claim/handle/ack loop until `max_tasks` is reached, a
     /// drain is requested, or the client fails
     /// `max_consecutive_errors` times in a row. A drain never cuts a
@@ -285,7 +336,16 @@ impl Worker {
                     consecutive_errors = 0;
                     self.stats.processed += 1;
                     let id = claimed.task.id.clone();
-                    match handler(&claimed.task) {
+                    // The heartbeat runs while the handler runs, then
+                    // stops before the ack/fail — the ack must not race
+                    // an extension of a task that is already done.
+                    let heartbeat = self.start_heartbeat(&id);
+                    let outcome = handler(&claimed.task);
+                    if let Some((stop, handle)) = heartbeat {
+                        stop.store(true, Ordering::SeqCst);
+                        let _ = handle.join();
+                    }
+                    match outcome {
                         Ok(result) => {
                             self.client
                                 .ack_with_result(&self.config.queue, &id, result)?;
