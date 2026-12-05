@@ -7,7 +7,7 @@
 //! backend a queue uses.
 use crate::aging::AgingConfig;
 use crate::persist::{PersistError, PersistentQueue};
-use crate::queue::{ClaimedTask, EnqueueOutcome, Queue, QueueError};
+use crate::queue::{BatchAcked, BatchFailed, ClaimedTask, EnqueueOutcome, Queue, QueueError};
 use crate::result::TaskResult;
 use crate::task::{Task, TaskState};
 
@@ -88,21 +88,14 @@ pub trait QueueStore: Send {
     /// for the ones that failed. A journal failure part-way through
     /// leaves the earlier acks applied (durable backends) and
     /// returns the error.
-    fn ack_many(
-        &mut self,
-        ids: &[String],
-    ) -> Result<(Vec<String>, Vec<(String, String)>), StoreError>;
+    fn ack_many(&mut self, ids: &[String]) -> Result<BatchAcked, StoreError>;
 
     /// Fail several claimed tasks at once, each with its own retry
     /// policy (see [`Queue::fail_many`](crate::queue::Queue::fail_many)).
     /// Returns `(failed, errors)`: `(id, state)` pairs for the
     /// tasks failed, and `(id, message)` pairs for the ones that
     /// failed to fail.
-    fn fail_many(
-        &mut self,
-        ids: &[String],
-        now: u64,
-    ) -> Result<(Vec<(String, TaskState)>, Vec<(String, String)>), StoreError>;
+    fn fail_many(&mut self, ids: &[String], now: u64) -> Result<BatchFailed, StoreError>;
 
     /// The stored result for a finished task, if the task was acked
     /// with one and the result has not been evicted or purged.
@@ -231,18 +224,11 @@ impl QueueStore for Queue {
         Ok(Queue::ack(self, id)?)
     }
 
-    fn ack_many(
-        &mut self,
-        ids: &[String],
-    ) -> Result<(Vec<String>, Vec<(String, String)>), StoreError> {
+    fn ack_many(&mut self, ids: &[String]) -> Result<BatchAcked, StoreError> {
         Ok(Queue::ack_many(self, ids))
     }
 
-    fn fail_many(
-        &mut self,
-        ids: &[String],
-        now: u64,
-    ) -> Result<(Vec<(String, TaskState)>, Vec<(String, String)>), StoreError> {
+    fn fail_many(&mut self, ids: &[String], now: u64) -> Result<BatchFailed, StoreError> {
         Ok(Queue::fail_many(self, ids, now))
     }
 
@@ -369,18 +355,11 @@ impl QueueStore for PersistentQueue {
         Ok(PersistentQueue::ack(self, id)?)
     }
 
-    fn ack_many(
-        &mut self,
-        ids: &[String],
-    ) -> Result<(Vec<String>, Vec<(String, String)>), StoreError> {
+    fn ack_many(&mut self, ids: &[String]) -> Result<BatchAcked, StoreError> {
         Ok(PersistentQueue::ack_many(self, ids)?)
     }
 
-    fn fail_many(
-        &mut self,
-        ids: &[String],
-        now: u64,
-    ) -> Result<(Vec<(String, TaskState)>, Vec<(String, String)>), StoreError> {
+    fn fail_many(&mut self, ids: &[String], now: u64) -> Result<BatchFailed, StoreError> {
         Ok(PersistentQueue::fail_many(self, ids, now)?)
     }
 
