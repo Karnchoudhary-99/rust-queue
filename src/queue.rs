@@ -758,6 +758,17 @@ impl Queue {
                 task.claim_deadline = *claim_deadline;
                 Ok(())
             }
+            Record::ClaimExtended { id, claim_deadline } => {
+                let task = self
+                    .tasks
+                    .get_mut(id)
+                    .ok_or_else(|| QueueError::NotFound(id.clone()))?;
+                if task.state != TaskState::Claimed {
+                    return Err(QueueError::NotClaimed(id.clone()));
+                }
+                task.claim_deadline = *claim_deadline;
+                Ok(())
+            }
             Record::Acked { id, result } => {
                 let task = self
                     .tasks

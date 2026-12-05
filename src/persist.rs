@@ -12,7 +12,7 @@
 //!   the journal is truncated.
 
 use crate::aging::AgingConfig;
-use crate::queue::{ClaimedTask, EnqueueOutcome, Queue, QueueError};
+use crate::queue::{ClaimedTask, EnqueueOutcome, Queue, QueueError, MAX_CLAIM_EXTENSION_SECS};
 use crate::result::TaskResult;
 use crate::task::{Task, TaskState};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,12 @@ pub enum Record {
         attempts: u32,
         claim_deadline: u64,
     },
+    /// A claimed task's visibility timeout was extended; `claim_deadline`
+    /// is the new deadline. Replay sets the deadline — the task must
+    /// still be claimed at that point in the journal (an extension
+    /// followed by an ack replays in order, so this never resurrects
+    /// a finished task).
+    ClaimExtended { id: String, claim_deadline: u64 },
     /// A claimed task was acknowledged (removed). `result` is the
     /// return value the worker handed back, if any — it is stored
     /// alongside the ack so a restart replays the same stored result.
@@ -291,6 +297,38 @@ impl PersistentQueue {
         // A journal failure must not apply the claim: the task stays queued.
         self.journal.append(&record)?;
         Ok(self.queue.claim(now, visibility_timeout_secs))
+    }
+
+    /// Extend a claimed task's visibility timeout, journaling the
+    /// new deadline first. Validation runs before anything is
+    /// journaled (mirroring [`PersistentQueue::claim`]): a rejected
+    /// extension leaves no record a replay would choke on, and a
+    /// journal failure leaves the in-memory deadline untouched.
+    pub fn extend_claim(
+        &mut self,
+        id: &str,
+        now: u64,
+        extra_secs: u64,
+    ) -> Result<u64, PersistError> {
+        if extra_secs == 0 || extra_secs > MAX_CLAIM_EXTENSION_SECS {
+            return Err(QueueError::InvalidExtension(format!(
+                "extra_secs must be in 1..={MAX_CLAIM_EXTENSION_SECS}, got {extra_secs}"
+            ))
+            .into());
+        }
+        let task = self
+            .queue
+            .get(id)
+            .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        if task.state != TaskState::Claimed || task.claim_deadline <= now {
+            return Err(QueueError::NotClaimed(id.into()).into());
+        }
+        let deadline = now + extra_secs;
+        self.journal.append(&Record::ClaimExtended {
+            id: id.into(),
+            claim_deadline: deadline,
+        })?;
+        Ok(self.queue.extend_claim(id, now, extra_secs)?)
     }
 
     /// Acknowledge a claimed task, journaling the ack first. No
