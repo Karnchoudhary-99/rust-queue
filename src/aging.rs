@@ -99,23 +99,14 @@ mod tests {
     fn zero_max_boosts_never_boosts() {
         let c = AgingConfig::new(60, 0).unwrap();
         assert_eq!(c.boosts_for(3600), 0);
-        assert_eq!(
-            c.effective_priority(Priority::Low, 3600),
-            Priority::Low
-        );
+        assert_eq!(c.effective_priority(Priority::Low, 3600), Priority::Low);
     }
 
     #[test]
     fn effective_priority_climbs_and_caps_at_critical() {
         let c = cfg();
-        assert_eq!(
-            c.effective_priority(Priority::Low, 60),
-            Priority::Normal
-        );
-        assert_eq!(
-            c.effective_priority(Priority::Low, 120),
-            Priority::High
-        );
+        assert_eq!(c.effective_priority(Priority::Low, 60), Priority::Normal);
+        assert_eq!(c.effective_priority(Priority::Low, 120), Priority::High);
         // Two steps from High would overshoot; the ladder tops out.
         assert_eq!(
             c.effective_priority(Priority::High, 120),
@@ -125,10 +116,7 @@ mod tests {
             c.effective_priority(Priority::Critical, 3600),
             Priority::Critical
         );
-        assert_eq!(
-            c.effective_priority(Priority::Normal, 0),
-            Priority::Normal
-        );
+        assert_eq!(c.effective_priority(Priority::Normal, 0), Priority::Normal);
     }
 
     #[test]

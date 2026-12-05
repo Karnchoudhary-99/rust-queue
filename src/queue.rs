@@ -2,7 +2,8 @@
 //! acknowledge, fail with backoff, dead-lettering, requeue of expired claims,
 //! and task dependencies (a task is claimable only once every task it
 //! depends on has finished).
-use crate::task::{Task, TaskState};
+use crate::aging::AgingConfig;
+use crate::task::{Priority, Task, TaskState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -20,6 +21,8 @@ pub enum QueueError {
     DependencyCycle(String),
     #[error("queue {queue} is full (limit {limit} live tasks)")]
     QueueFull { queue: String, limit: usize },
+    #[error("invalid aging config: {0}")]
+    InvalidAging(String),
 }
 
 impl From<QueueError> for String {
@@ -49,6 +52,10 @@ pub struct Queue {
     /// count: they already failed and are managed separately. See
     /// [`Queue::set_max_depth`].
     max_depth: Option<usize>,
+    /// Priority-aging config for this queue. `None` (the default)
+    /// means aging is off and claims follow strict base priority.
+    /// See [`Queue::set_aging`].
+    aging: Option<AgingConfig>,
 }
 
 impl Queue {
@@ -58,11 +65,47 @@ impl Queue {
             tasks: HashMap::new(),
             dead: Vec::new(),
             max_depth: None,
+            aging: None,
         }
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The priority-aging config, if one is set.
+    pub fn aging(&self) -> Option<AgingConfig> {
+        self.aging
+    }
+
+    /// Set (or clear, with `None`) the priority-aging config. Aging
+    /// is per queue and takes effect on the very next claim: tasks
+    /// already waiting start earning boosts from their enqueue time,
+    /// not from when the config was set. A config with
+    /// `boost_every_secs == 0` is rejected — it would divide by zero
+    /// (see [`AgingConfig::new`]); use `None` to turn aging off.
+    pub fn set_aging(&mut self, aging: Option<AgingConfig>) -> Result<(), QueueError> {
+        if let Some(cfg) = aging {
+            if cfg.boost_every_secs == 0 {
+                return Err(QueueError::InvalidAging(
+                    "boost_every_secs must be greater than 0".to_string(),
+                ));
+            }
+        }
+        self.aging = aging;
+        Ok(())
+    }
+
+    /// The priority `task` is claimed at right now: its base priority
+    /// plus every aging step it has earned by waiting since it was
+    /// enqueued, capped at Critical. With aging off this is just the
+    /// base priority. The task's stored priority never changes — the
+    /// boost is recomputed from the wait each time.
+    pub fn effective_priority(&self, task: &Task, now: u64) -> Priority {
+        match self.aging {
+            Some(cfg) => cfg.effective_priority(task.priority, now.saturating_sub(task.created_at)),
+            None => task.priority,
+        }
     }
 
     /// The live-task cap, if one is set.
@@ -320,10 +363,14 @@ impl Queue {
 
     /// Claim the highest-priority ready task (FIFO within a priority).
     /// The claim expires `visibility_timeout_secs` seconds after `now`.
+    /// Priority here is the *effective* priority: with aging on, a
+    /// long-waiting low-priority task can outrank a fresh
+    /// high-priority one (see [`Queue::effective_priority`]).
     pub fn claim(&mut self, now: u64, visibility_timeout_secs: u64) -> Option<ClaimedTask> {
         // Expired claims return to the queue first.
         self.requeue_expired(now);
         let id = self.next_claimable(now)?.id.clone();
+        let effective_priority = self.effective_priority(self.tasks.get(&id)?, now);
         let task = self.tasks.get_mut(&id)?;
         task.state = TaskState::Claimed;
         task.attempts += 1;
@@ -331,6 +378,7 @@ impl Queue {
         Some(ClaimedTask {
             task: task.clone(),
             claim_deadline: task.claim_deadline,
+            effective_priority,
         })
     }
 
@@ -350,12 +398,16 @@ impl Queue {
             let better = match best {
                 None => true,
                 Some(b) => {
-                    // Highest priority first; FIFO by creation time within a
-                    // priority; id as the final tie-break so the choice is
+                    // Highest *effective* priority first (aging can
+                    // lift a long-waiting task above a fresh one);
+                    // FIFO by creation time within a priority; id as
+                    // the final tie-break so the choice is
                     // deterministic even when created_at ties.
-                    task.priority > b.priority
-                        || (task.priority == b.priority && task.created_at < b.created_at)
-                        || (task.priority == b.priority
+                    let task_prio = self.effective_priority(task, now);
+                    let best_prio = self.effective_priority(b, now);
+                    task_prio > best_prio
+                        || (task_prio == best_prio && task.created_at < b.created_at)
+                        || (task_prio == best_prio
                             && task.created_at == b.created_at
                             && task.id < b.id)
                 }
@@ -503,18 +555,20 @@ impl Queue {
     }
 
     /// Rebuild a queue from a snapshot's tasks and dead-letter list,
-    /// restoring its cap too.
+    /// restoring its cap and aging config too.
     pub fn restore(
         name: impl Into<String>,
         tasks: Vec<Task>,
         dead: Vec<Task>,
         max_depth: Option<usize>,
+        aging: Option<AgingConfig>,
     ) -> Self {
         Self {
             name: name.into(),
             tasks: tasks.into_iter().map(|t| (t.id.clone(), t)).collect(),
             dead,
             max_depth,
+            aging,
         }
     }
 
@@ -660,4 +714,11 @@ fn check_acyclic(
 pub struct ClaimedTask {
     pub task: Task,
     pub claim_deadline: u64,
+    /// The priority the task was actually claimed at: its base
+    /// priority plus any aging steps earned by waiting (see
+    /// [`Queue::effective_priority`]). Equals the base priority when
+    /// aging is off. Defaults to `Normal` for responses from older
+    /// servers, which never aged — new servers always set it.
+    #[serde(default)]
+    pub effective_priority: Priority,
 }

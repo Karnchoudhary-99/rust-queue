@@ -185,7 +185,7 @@ impl PersistentQueue {
         let snapshot_path = dir.join("snapshot.json");
         let journal_path = dir.join("journal.log");
         let mut queue = match Snapshot::read_from(&snapshot_path)? {
-            Some(snap) => Queue::restore(snap.queue, snap.tasks, snap.dead, snap.max_depth),
+            Some(snap) => Queue::restore(snap.queue, snap.tasks, snap.dead, snap.max_depth, None),
             None => Queue::new(name),
         };
         let Replay {

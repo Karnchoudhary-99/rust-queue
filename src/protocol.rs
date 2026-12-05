@@ -522,6 +522,7 @@ mod tests {
                 task: Some(ClaimedTask {
                     task: sample_task(),
                     claim_deadline: 1234,
+                    effective_priority: Priority::High,
                 }),
             },
             Response::ClaimedMany {
@@ -529,6 +530,7 @@ mod tests {
                 tasks: vec![ClaimedTask {
                     task: sample_task(),
                     claim_deadline: 1234,
+                    effective_priority: Priority::High,
                 }],
             },
             Response::Expired {
