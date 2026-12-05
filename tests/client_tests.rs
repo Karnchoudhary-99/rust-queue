@@ -709,3 +709,42 @@ fn client_set_max_depth_and_status_reports_cap() {
     assert_eq!(client.set_max_depth("q", None).unwrap(), None);
     assert_eq!(client.status("q").unwrap().max_depth, None);
 }
+
+#[test]
+fn client_set_aging_and_status_reports_config() {
+    use rust_queue::AgingConfig;
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    assert_eq!(client.status("q").unwrap().aging, None);
+    assert_eq!(
+        client.set_aging("q", AgingConfig::new(60, 2)).unwrap(),
+        AgingConfig::new(60, 2)
+    );
+    assert_eq!(client.status("q").unwrap().aging, AgingConfig::new(60, 2));
+    assert_eq!(client.set_aging("q", None).unwrap(), None);
+    assert_eq!(client.status("q").unwrap().aging, None);
+}
+
+#[test]
+fn aged_claim_over_the_wire_uses_effective_priority() {
+    use rust_queue::AgingConfig;
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    client.set_aging("q", AgingConfig::new(60, 2)).unwrap();
+    // The server only stamps created_at when the client leaves it
+    // at 0, so an explicit past timestamp survives the enqueue.
+    let mut old_low = task("old-low").with_priority(Priority::Low);
+    old_low.created_at = now - 1000;
+    client.enqueue("q", old_low).unwrap();
+    client
+        .enqueue("q", task("fresh-high").with_priority(Priority::High))
+        .unwrap();
+    let claimed = client.claim("q", 30).unwrap().expect("claimable");
+    assert_eq!(claimed.task.id, "old-low");
+    assert_eq!(claimed.task.priority, Priority::Low);
+    assert_eq!(claimed.effective_priority, Priority::High);
+}

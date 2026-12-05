@@ -1485,3 +1485,87 @@ fn set_max_depth_none_clears_cap_and_batch_rejection_counts() {
     // No further rejections were counted.
     assert_eq!(server.metrics().snapshot().rejected, 1);
 }
+
+#[test]
+fn server_metrics_count_aged_claims() {
+    use rust_queue::AgingConfig;
+    let server = Server::in_memory();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Aging: one boost per 60s, up to 2 steps.
+    assert!(matches!(
+        server.handle(Request::SetAging {
+            queue: "q".into(),
+            aging: AgingConfig::new(60, 2),
+        }),
+        Response::AgingSet { .. }
+    ));
+    // A zero-interval config is rejected, not stored.
+    assert!(matches!(
+        server.handle(Request::SetAging {
+            queue: "q".into(),
+            aging: Some(AgingConfig {
+                boost_every_secs: 0,
+                max_boosts: 2
+            }),
+        }),
+        Response::Error { .. }
+    ));
+    // Old Low task (enqueued 1000s ago) and a fresh High task.
+    let mut old_low = task("old-low").with_priority(Priority::Low);
+    old_low.created_at = now - 1000;
+    assert!(matches!(
+        server.handle(Request::Enqueue {
+            queue: "q".into(),
+            task: old_low,
+            delay_secs: 0,
+            ttl_secs: 0,
+        }),
+        Response::Enqueued { .. }
+    ));
+    assert!(matches!(
+        server.handle(Request::Enqueue {
+            queue: "q".into(),
+            task: task("fresh-high").with_priority(Priority::High),
+            delay_secs: 0,
+            ttl_secs: 0,
+        }),
+        Response::Enqueued { .. }
+    ));
+    // The aged Low task is claimed first, at effective High.
+    let claimed = server.handle(Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    match claimed {
+        Response::Claimed { task: Some(c), .. } => {
+            assert_eq!(c.task.id, "old-low");
+            assert_eq!(c.effective_priority, Priority::High);
+        }
+        other => panic!("expected an aged claim, got {other:?}"),
+    }
+    // The fresh High claim is not aged.
+    let claimed = server.handle(Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    match claimed {
+        Response::Claimed { task: Some(c), .. } => {
+            assert_eq!(c.task.id, "fresh-high");
+            assert_eq!(c.effective_priority, Priority::High);
+        }
+        other => panic!("expected a claim, got {other:?}"),
+    }
+    let snap = server.metrics().snapshot();
+    assert_eq!(snap.claimed, 2);
+    assert_eq!(snap.aged_claims, 1);
+    // Status reports the config that produced the aging.
+    match server.handle(Request::Status { queue: "q".into() }) {
+        Response::Status { aging, .. } => {
+            assert_eq!(aging, AgingConfig::new(60, 2));
+        }
+        other => panic!("expected status, got {other:?}"),
+    }
+}
