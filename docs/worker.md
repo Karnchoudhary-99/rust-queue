@@ -76,6 +76,11 @@ println!("acked={} failed={} dead={}", stats.acked, stats.failed, stats.dead);
   is set. Killing the process still works too: a claimed-but-unacked
   task reappears when its visibility timeout expires. See
   [graceful-shutdown.md](graceful-shutdown.md).
+- Long handlers: `WorkerConfig.heartbeat_secs` (`--heartbeat-secs`
+  on the CLI) renews the claim every interval while a handler runs,
+  so a job slower than the visibility timeout keeps its lease
+  instead of being reclaimed mid-work. Pick an interval well under
+  the timeout. See [claim-heartbeat.md](claim-heartbeat.md).
 
 ## `rq-worker`: the CLI consumer
 
@@ -99,7 +104,10 @@ need shell features.
 
 Flags: `--addr` (default `127.0.0.1:7878`), `--queue` (required),
 `--poll-ms` (default 500), `--visibility-timeout` (default 30 s),
-`--backoff` (default 5 s), `--max-tasks` (default: run forever).
+`--backoff` (default 5 s), `--max-tasks` (default: run forever),
+`--stop-file` (drain when the file appears), `--heartbeat-secs`
+(renew the claim every N seconds while a task runs; pick N well
+under `--visibility-timeout`).
 
 ## Honest limitations
 

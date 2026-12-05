@@ -107,6 +107,20 @@ The roadmap is complete; the pace rule holds the public flip until
   durable mode and folded into checkpoints; counted as
   `rust_queue_results_stored_total`.
   See [docs/task-results.md](docs/task-results.md).
+- [x] Claim heartbeat / visibility-timeout extension (2026-12-05): the
+  wire `extend_claim` op renews a claimed task's lease — the new
+  deadline is `now + extra_secs` (never stacked), `extra_secs` in
+  `1..=86400`, and only a live, unexpired claim can be extended, so
+  an old holder cannot resurrect a lease another worker may have
+  taken. Extensions are journaled in durable mode and folded into
+  checkpoints, counted as `rust_queue_claims_extended_total`, and
+  allowed while the server drains. `WorkerConfig.heartbeat_secs`
+  (or `rq-worker --heartbeat-secs`) renews the claim on a background
+  thread while a handler runs, so a job slower than its visibility
+  timeout keeps its task; `rq extend <id>:<secs>` does it by hand,
+  and `rq heartbeat` demos the pattern. Try
+  `cargo run --bin rq -- heartbeat`.
+  See [docs/claim-heartbeat.md](docs/claim-heartbeat.md).
 
 ## Quick start
 
@@ -262,6 +276,24 @@ cargo run --bin rq -- idem order-42  # demo: retry returns the original id
 See [docs/idempotency.md](docs/idempotency.md) for the semantics and
 honest limitations (linear-scan lookup, keys not retained after the task
 is gone, `enqueue_many` does not deduplicate).
+
+## Claim heartbeat
+
+A claim is a lease: a handler slower than the visibility timeout
+loses its task to another worker mid-work. Renew the lease instead —
+the wire `extend_claim` op sets a new deadline (`now + extra_secs`,
+never stacked), and the worker heartbeat does it automatically:
+`WorkerConfig.heartbeat_secs`, or `rq-worker --heartbeat-secs N`
+with N well under the visibility timeout.
+
+```sh
+cargo run --bin rq -- heartbeat      # demo: a 12s job keeps its 5s lease alive
+rq-worker --queue jobs --heartbeat-secs 10 --visibility-timeout 30 --dry-run
+```
+
+See [docs/claim-heartbeat.md](docs/claim-heartbeat.md) for the rules
+and honest limitations (extensions cannot resurrect a lapsed claim;
+the ack tracks tasks, not workers).
 
 ## Benchmarks
 
