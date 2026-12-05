@@ -747,7 +747,7 @@ impl Queue {
             .tasks
             .values()
             .chain(self.dead.iter())
-            .filter(|t| state.map_or(true, |s| t.state == s))
+            .filter(|t| state.is_none_or(|s| t.state == s))
             .collect();
         all.sort_by_key(|t| (t.created_at, t.id.clone()));
         let total = all.len();
