@@ -11,7 +11,7 @@
 //! - `GET /metrics` — Prometheus text: operation counters plus one
 //!   gauge set per loaded queue.
 //! - `GET /queues` — JSON array of `{queue, queued, claimed,
-//!   delayed, dead}` for every loaded queue.
+//!   delayed, waiting, dead, paused}` for every loaded queue.
 //!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
@@ -82,6 +82,7 @@ pub fn route(method: &str, path: &str, server: &Server) -> (u16, &'static str, S
                                 "delayed": delayed,
                                 "waiting": waiting,
                                 "dead": dead,
+                                "paused": server.paused_for(name).unwrap_or(false),
                             })
                         })
                 })
@@ -258,6 +259,25 @@ mod tests {
             .expect("emails queue listed");
         assert_eq!(emails["queued"], 1);
         assert_eq!(emails["claimed"], 1);
+        assert_eq!(emails["paused"], false);
+    }
+
+    #[test]
+    fn queues_reports_paused_flag() {
+        let server = seeded_server();
+        server.handle(Request::SetPaused {
+            queue: "emails".into(),
+            paused: true,
+        });
+        let (_, _, body) = route("GET", "/queues", &server);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let emails = parsed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["queue"] == "emails")
+            .expect("emails queue listed");
+        assert_eq!(emails["paused"], true);
     }
 
     #[test]

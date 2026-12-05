@@ -318,6 +318,13 @@ impl Server {
         stores.get(queue).map(|store| store.counts(now_secs()))
     }
 
+    /// Whether one loaded queue is paused, or `None` when the queue
+    /// was never seen. Read-only: it does not create the queue.
+    pub fn paused_for(&self, queue: &str) -> Option<bool> {
+        let stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        stores.get(queue).map(|store| store.is_paused())
+    }
+
     /// Count one handled request: a successful op bumps its counter,
     /// any error response bumps `errors`.
     fn record(&self, op: &str, resp: &Response) {
