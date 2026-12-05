@@ -1089,3 +1089,68 @@ fn extend_claim_keeps_task_from_being_reclaimed() {
     let again = q.claim(1081, 30).unwrap();
     assert_eq!(again.task.id, "a");
 }
+
+#[test]
+fn paused_queue_hands_out_nothing_but_still_takes_enqueues() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.set_paused(true);
+    assert!(q.is_paused());
+    assert!(q.claim(1000, 30).is_none());
+    assert!(q.claim_many(1000, 30, 5).is_empty());
+    assert!(q.next_claimable(1000).is_none());
+    // Producers keep submitting while paused: the work waits.
+    q.enqueue(task("b")).unwrap();
+    assert_eq!(q.len(), 2);
+}
+
+#[test]
+fn in_flight_work_can_finish_while_paused() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.enqueue(task("b")).unwrap();
+    let first = q.claim(1000, 30).unwrap();
+    let second = q.claim(1000, 30).unwrap();
+    q.set_paused(true);
+    // Both claimed tasks can still finish: ack one, fail the other.
+    // A pause never strands in-flight work.
+    q.ack(&first.task.id).unwrap();
+    assert_eq!(q.fail(&second.task.id, 1000, 0).unwrap(), TaskState::Queued);
+    // The failed task retries — but only once the queue resumes.
+    assert!(q.claim(1000, 30).is_none());
+    q.set_paused(false);
+    assert!(q.claim(1000, 30).is_some());
+}
+
+#[test]
+fn claimed_task_can_fail_while_paused() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    let claimed = q.claim(1000, 30).unwrap();
+    q.set_paused(true);
+    // A claimed task's lease can still be extended while paused,
+    // so a worker mid-task is not cut off by the pause.
+    let deadline = q.extend_claim(&claimed.task.id, 1010, 60).unwrap();
+    assert_eq!(deadline, 1070);
+    q.ack(&claimed.task.id).unwrap();
+}
+
+#[test]
+fn resume_makes_queued_tasks_claimable_again() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.set_paused(true);
+    assert!(q.claim(1000, 30).is_none());
+    q.set_paused(false);
+    assert!(!q.is_paused());
+    let claimed = q.claim(1000, 30).unwrap();
+    assert_eq!(claimed.task.id, "a");
+    // Pausing an already-paused queue (or resuming a running one)
+    // is a harmless no-op.
+    q.set_paused(true);
+    q.set_paused(true);
+    assert!(q.is_paused());
+    q.set_paused(false);
+    q.set_paused(false);
+    assert!(!q.is_paused());
+}

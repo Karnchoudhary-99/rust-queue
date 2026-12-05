@@ -64,6 +64,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::PurgeQueue { .. } => "purge_queue",
         Request::SetMaxDepth { .. } => "set_max_depth",
         Request::SetAging { .. } => "set_aging",
+        Request::SetPaused { .. } => "set_paused",
         Request::Shutdown => "shutdown",
     }
 }
@@ -317,6 +318,13 @@ impl Server {
         stores.get(queue).map(|store| store.counts(now_secs()))
     }
 
+    /// Whether one loaded queue is paused, or `None` when the queue
+    /// was never seen. Read-only: it does not create the queue.
+    pub fn paused_for(&self, queue: &str) -> Option<bool> {
+        let stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        stores.get(queue).map(|store| store.is_paused())
+    }
+
     /// Count one handled request: a successful op bumps its counter,
     /// any error response bumps `errors`.
     fn record(&self, op: &str, resp: &Response) {
@@ -371,6 +379,7 @@ impl Server {
             ("cancel_schedule", Response::ScheduleCancelled { .. }) => {
                 self.metrics.inc_schedules_cancelled()
             }
+            ("set_paused", Response::PausedSet { .. }) => self.metrics.inc_pause_changes(),
             _ => {}
         }
     }
@@ -648,6 +657,7 @@ impl Server {
                             in_flight,
                             max_depth: store.max_depth(),
                             aging: store.aging(),
+                            paused: store.is_paused(),
                         }
                     }
                     Ok(None) => Response::Status {
@@ -661,6 +671,7 @@ impl Server {
                         in_flight,
                         max_depth: None,
                         aging: None,
+                        paused: false,
                     },
                     Err(e) => Response::Error {
                         message: e.to_string(),
@@ -809,6 +820,22 @@ impl Server {
                 match self.store(&mut stores, &queue) {
                     Ok(store) => match store.set_aging(aging) {
                         Ok(()) => Response::AgingSet { queue, aging },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Request::SetPaused { queue, paused } => {
+                // A pause change is admin config, not new work: it
+                // stays available while draining, like set_max_depth
+                // — an operator can pause a queue mid-shutdown.
+                match self.store(&mut stores, &queue) {
+                    Ok(store) => match store.set_paused(paused) {
+                        Ok(()) => Response::PausedSet { queue, paused },
                         Err(e) => Response::Error {
                             message: e.to_string(),
                         },

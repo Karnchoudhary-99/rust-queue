@@ -85,6 +85,12 @@ pub enum Record {
     /// change never drops or resurrects tasks, and waiting tasks
     /// start earning boosts from their enqueue time.
     AgingSet { aging: Option<AgingConfig> },
+    /// The queue was paused (`true`) or resumed (`false`) — see
+    /// [`Queue::set_paused`](crate::queue::Queue::set_paused)).
+    /// Replay just sets the flag: pausing never drops tasks and
+    /// resuming never replays claims, so the queued tasks are
+    /// claimable again exactly as they were.
+    PausedSet { paused: bool },
 }
 
 /// What can go wrong while reading or writing durable state.
@@ -214,6 +220,7 @@ impl PersistentQueue {
                 snap.max_depth,
                 snap.aging,
                 snap.results,
+                snap.paused,
             ),
             None => Queue::new(name),
         };
@@ -569,6 +576,17 @@ impl PersistentQueue {
         Ok(())
     }
 
+    /// Pause (`true`) or resume (`false`) the queue, journaling the
+    /// change first so it survives a restart (and is captured by the
+    /// next checkpoint's snapshot). Pausing is idempotent, so
+    /// replaying a duplicate `PausedSet` is harmless — the flag is
+    /// just set again.
+    pub fn set_paused(&mut self, paused: bool) -> Result<(), PersistError> {
+        self.journal.append(&Record::PausedSet { paused })?;
+        self.queue.set_paused(paused);
+        Ok(())
+    }
+
     /// Write a snapshot of the full queue state and truncate the journal.
     /// After a checkpoint, reopening loads the snapshot only.
     pub fn checkpoint(&mut self) -> Result<(), PersistError> {
@@ -599,6 +617,11 @@ pub struct Snapshot {
     /// existed, so old snapshots still load.
     #[serde(default)]
     pub results: Vec<TaskResult>,
+    /// Whether the queue was paused at checkpoint time. Defaults
+    /// to `false` for snapshots written before pause existed, so
+    /// old snapshots still load unpaused.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 impl Snapshot {
@@ -611,6 +634,7 @@ impl Snapshot {
             max_depth: queue.max_depth(),
             aging: queue.aging(),
             results: queue.stored_results(),
+            paused: queue.is_paused(),
         }
     }
 

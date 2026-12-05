@@ -78,6 +78,9 @@ pub struct QueueStatus {
     pub max_depth: Option<usize>,
     /// The priority-aging config, if one is set (`None` = aging off).
     pub aging: Option<AgingConfig>,
+    /// Whether the queue is paused: no task can be claimed while
+    /// paused.
+    pub paused: bool,
 }
 
 /// A blocking client for one rust-queue server connection.
@@ -622,6 +625,7 @@ impl Client {
                 in_flight,
                 max_depth,
                 aging,
+                paused,
                 ..
             } => Ok(QueueStatus {
                 queued,
@@ -633,6 +637,7 @@ impl Client {
                 in_flight,
                 max_depth,
                 aging,
+                paused,
             }),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "status",
@@ -682,6 +687,25 @@ impl Client {
             Response::AgingSet { aging, .. } => Ok(aging),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "aging_set",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Pause (`true`) or resume (`false`) `queue`. While paused no
+    /// task can be claimed, but enqueues still land and in-flight
+    /// work can still be acked or failed. Returns the paused state
+    /// the server stored. Creates the queue if needed; in durable
+    /// mode the change is journaled and survives restarts.
+    pub fn set_paused(&mut self, queue: &str, paused: bool) -> Result<bool, ClientError> {
+        let req = Request::SetPaused {
+            queue: queue.to_string(),
+            paused,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::PausedSet { paused, .. } => Ok(paused),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "paused_set",
                 got: Box::new(other),
             }),
         }

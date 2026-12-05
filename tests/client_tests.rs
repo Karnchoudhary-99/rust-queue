@@ -881,3 +881,22 @@ fn worker_heartbeat_keeps_slow_task_claimed() {
     assert_eq!((stats.processed, stats.acked), (1, 1));
     assert_eq!(stolen.join().expect("checker thread"), None);
 }
+
+#[test]
+fn client_pause_resume_round_trip() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client.enqueue("emails", task("t1")).expect("enqueue");
+    assert!(client.set_paused("emails", true).expect("pause"));
+    let status = client.status("emails").expect("status");
+    assert!(status.paused);
+    assert!(status.queued == 1);
+    assert!(client.claim("emails", 30).expect("claim").is_none());
+    assert!(!client.set_paused("emails", false).expect("resume"));
+    let status = client.status("emails").expect("status");
+    assert!(!status.paused);
+    assert!(client.claim("emails", 30).expect("claim").is_some());
+    // A never-seen queue reports unpaused, like all the other
+    // zero defaults.
+    assert!(!client.status("never-seen").expect("status").paused);
+}

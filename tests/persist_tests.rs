@@ -126,8 +126,10 @@ fn snapshot_round_trips_queue_state_and_leaves_no_temp_file() {
         snap.max_depth,
         snap.aging,
         snap.results,
+        snap.paused,
     );
     assert_eq!(restored.len(), 2);
+    assert!(!restored.is_paused());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -840,5 +842,67 @@ fn rejected_extension_writes_no_journal_record() {
         assert_eq!(journal.lines().count(), 1);
         assert!(journal.contains("\"enqueued\""));
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn paused_state_survives_journal_replay() {
+    let dir = tmpdir("pq-paused-journal");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.set_paused(true).unwrap();
+        // A restart must not silently resume the queue.
+    } // "crash": drop without checkpoint, journal only
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert!(pq.queue().is_paused());
+    assert!(pq.claim(1000, 30).unwrap().is_none());
+    // The task waited, unclaimed — resume and it claims fine.
+    pq.set_paused(false).unwrap();
+    assert!(pq.claim(1000, 30).unwrap().is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn paused_state_survives_checkpoint_snapshot() {
+    let dir = tmpdir("pq-paused-checkpoint");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.set_paused(true).unwrap();
+        pq.checkpoint().unwrap();
+    }
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert!(pq.queue().is_paused());
+    assert_eq!(pq.queue().len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn paused_set_record_round_trips_through_journal_replay() {
+    let dir = tmpdir("pq-paused-record");
+    let path = dir.join("journal.log");
+    let records = vec![
+        Record::PausedSet { paused: true },
+        Record::Enqueued {
+            task: demo_task("t1"),
+        },
+        Record::PausedSet { paused: false },
+    ];
+    {
+        let mut journal = Journal::open(&path).unwrap();
+        for r in &records {
+            journal.append(r).unwrap();
+        }
+    }
+    let replayed = replay(&path).unwrap();
+    assert_eq!(replayed.skipped_lines, 0);
+    assert_eq!(replayed.records.len(), 3);
+    let mut q = Queue::new("demo");
+    for record in &replayed.records {
+        q.apply_record(record).unwrap();
+    }
+    assert!(!q.is_paused());
+    assert_eq!(q.len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }

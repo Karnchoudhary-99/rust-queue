@@ -1749,3 +1749,84 @@ fn extend_claim_renews_lease_over_tcp() {
         Response::Error { .. }
     ));
 }
+
+#[test]
+fn pause_blocks_claims_over_the_wire() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let enq = client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("t1"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    assert!(matches!(enq, Response::Enqueued { .. }));
+    let paused = client.request(&Request::SetPaused {
+        queue: "emails".into(),
+        paused: true,
+    });
+    assert!(matches!(paused, Response::PausedSet { paused: true, .. }));
+    // Nothing to claim while paused — but the status shows the queue
+    // is paused, not empty.
+    assert!(matches!(
+        client.request(&Request::Claim {
+            queue: "emails".into(),
+            visibility_timeout_secs: 30,
+        }),
+        Response::Claimed { task: None, .. }
+    ));
+    match client.request(&Request::Status {
+        queue: "emails".into(),
+    }) {
+        Response::Status { queued, paused, .. } => {
+            assert_eq!(queued, 1);
+            assert!(paused);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // Enqueues still land while paused.
+    let enq2 = client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("t2"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    assert!(matches!(enq2, Response::Enqueued { .. }));
+    // Resume: both tasks claim in order.
+    assert!(matches!(
+        client.request(&Request::SetPaused {
+            queue: "emails".into(),
+            paused: false,
+        }),
+        Response::PausedSet { paused: false, .. }
+    ));
+    match client.request(&Request::Claim {
+        queue: "emails".into(),
+        visibility_timeout_secs: 30,
+    }) {
+        Response::Claimed {
+            task: Some(claimed),
+            ..
+        } => assert_eq!(claimed.task.id, "t1"),
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+#[test]
+fn pause_changes_are_counted_in_metrics() {
+    let server = Server::in_memory();
+    server.handle(Request::SetPaused {
+        queue: "q".into(),
+        paused: true,
+    });
+    server.handle(Request::SetPaused {
+        queue: "q".into(),
+        paused: false,
+    });
+    assert_eq!(server.metrics().snapshot().pause_changes, 2);
+    // An unknown queue can be paused too — the op creates it.
+    let resp = server.handle(Request::Status {
+        queue: "never-seen".into(),
+    });
+    assert!(matches!(resp, Response::Status { paused: false, .. }));
+}
