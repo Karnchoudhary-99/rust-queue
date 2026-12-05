@@ -134,6 +134,15 @@ pub trait QueueStore: Send {
     /// The priority-aging config, if one is set.
     fn aging(&self) -> Option<AgingConfig>;
 
+    /// Pause (`true`) or resume (`false`) the queue: while paused
+    /// no task can be claimed. Durable backends journal the change,
+    /// so it survives a restart. Enqueues still land and in-flight
+    /// work can still be acked or failed while paused.
+    fn set_paused(&mut self, paused: bool) -> Result<(), StoreError>;
+
+    /// Whether the queue is currently paused.
+    fn is_paused(&self) -> bool;
+
     /// `(queued, claimed, delayed, waiting, dead)` counts, for status
     /// reporting. `queued` is ready-to-claim tasks only; tasks whose
     /// `not_before` is still in the future are reported as `delayed`,
@@ -262,6 +271,15 @@ impl QueueStore for Queue {
         Queue::aging(self)
     }
 
+    fn set_paused(&mut self, paused: bool) -> Result<(), StoreError> {
+        Queue::set_paused(self, paused);
+        Ok(())
+    }
+
+    fn is_paused(&self) -> bool {
+        Queue::is_paused(self)
+    }
+
     fn counts(&self, now: u64) -> QueueCounts {
         count_states(self, now)
     }
@@ -373,6 +391,14 @@ impl QueueStore for PersistentQueue {
 
     fn aging(&self) -> Option<AgingConfig> {
         self.queue().aging()
+    }
+
+    fn set_paused(&mut self, paused: bool) -> Result<(), StoreError> {
+        Ok(PersistentQueue::set_paused(self, paused)?)
+    }
+
+    fn is_paused(&self) -> bool {
+        self.queue().is_paused()
     }
 
     fn counts(&self, now: u64) -> QueueCounts {
