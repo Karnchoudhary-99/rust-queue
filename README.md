@@ -144,6 +144,20 @@ The roadmap is complete; the pace rule holds the public flip until
   counters. In durable mode each entry is journaled with the
   existing `Acked` / `Failed` records.
   See [docs/batch-ops.md](docs/batch-ops.md).
+- [x] Task listing & inspection (2026-12-05): the wire `list_tasks`
+  / `get_task` ops — list tasks oldest first, filtered by lifecycle
+  state (`Queued` / `Claimed` / `Done` / `Dead`), paginated with
+  `limit` / `offset` and a `total` for paging, or fetch one task by
+  id (live or dead-lettered). Both are read-only: an unknown queue
+  answers empty / `null` and is never created, a queue on disk is
+  loaded first so the listing survives restarts, nothing is
+  journaled, and both stay available while the server drains. A
+  `Done` filter always finds nothing — acked tasks leave the queue;
+  finished tasks live in the results store instead.
+  `Client::list_tasks` / `get_task` on the typed client,
+  `rq tasks [state] [--limit n] [--offset n]` / `rq inspect <id>`
+  on the CLI.
+  See [docs/task-listing.md](docs/task-listing.md).
 
 ## Quick start
 
