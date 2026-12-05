@@ -365,10 +365,7 @@ impl Server {
                                 // separately so operators can alert on
                                 // a full queue without wading through
                                 // every error.
-                                if matches!(
-                                    e,
-                                    StoreError::Queue(crate::queue::QueueError::QueueFull { .. })
-                                ) {
+                                if e.is_queue_full() {
                                     self.metrics.inc_rejected();
                                 }
                                 Response::Error {
@@ -405,10 +402,7 @@ impl Server {
                     match store.enqueue_many(tasks) {
                         Ok(()) => Response::EnqueuedMany { queue, ids },
                         Err(e) => {
-                            if matches!(
-                                e,
-                                StoreError::Queue(crate::queue::QueueError::QueueFull { .. })
-                            ) {
+                            if e.is_queue_full() {
                                 self.metrics.inc_rejected();
                             }
                             Response::Error {

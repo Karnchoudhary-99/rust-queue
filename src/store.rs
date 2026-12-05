@@ -21,6 +21,21 @@ pub enum StoreError {
     Persist(#[from] PersistError),
 }
 
+impl StoreError {
+    /// True when this error is a capacity rejection — the queue was
+    /// at its cap. The durable backend wraps the queue error in a
+    /// [`PersistError`], so both shapes have to be recognised; the
+    /// server uses this to count rejections separately from generic
+    /// errors.
+    pub fn is_queue_full(&self) -> bool {
+        match self {
+            StoreError::Queue(QueueError::QueueFull { .. }) => true,
+            StoreError::Persist(PersistError::Queue(QueueError::QueueFull { .. })) => true,
+            _ => false,
+        }
+    }
+}
+
 /// A named queue that can enqueue, claim, ack, and fail tasks.
 pub trait QueueStore: Send {
     fn name(&self) -> &str;

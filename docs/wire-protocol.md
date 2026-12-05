@@ -26,7 +26,7 @@ durable mode a queue is a directory.
 | `expire` | `queue` | Drop every task in the queue whose TTL has passed; answers `expired` with the ids removed. The server also sweeps once a second on its own. See [task-ttl.md](task-ttl.md). |
 | `ack` | `queue`, `id` | Acknowledge a claimed task: it is done and removed. |
 | `fail` | `queue`, `id`, `backoff_secs` (optional; omitted = use the task's retry policy) | Fail a claimed task: retry with backoff, or dead-letter it once `max_attempts` is reached. An explicit `backoff_secs` overrides the task's retry policy for this one failure only. See [retry-policies.md](retry-policies.md). |
-| `status` | `queue` | Queue depth and dead-letter counts, including `delayed` (queued tasks whose `not_before` is still in the future) and `waiting` (queued tasks blocked on unfinished dependencies). Also reports `draining` (true once a shutdown was requested) and `in_flight` (requests being handled, excluding the status request itself). Read-only: it does **not** create the queue, and an unknown queue reports all zeros. See [task-dependencies.md](task-dependencies.md) and [graceful-shutdown.md](graceful-shutdown.md). |
+| `status` | `queue` | Queue depth and dead-letter counts, including `delayed` (queued tasks whose `not_before` is still in the future) and `waiting` (queued tasks blocked on unfinished dependencies). Also reports `draining` (true once a shutdown was requested), `in_flight` (requests being handled, excluding the status request itself), and `max_depth` (the live-task cap, or `null` when unlimited). Read-only: it does **not** create the queue, and an unknown queue reports all zeros. See [task-dependencies.md](task-dependencies.md), [graceful-shutdown.md](graceful-shutdown.md), and [capacity.md](capacity.md). |
 | `schedule` | `queue`, `payload`, `priority` (default Normal), `max_attempts` (default 3), `retry_policy` (optional; default fixed 5s), `interval_secs` | Register a recurring job: every `interval_secs` seconds the server enqueues a fresh task with `payload` into `queue`. `interval_secs` must be ≥ 1. Fired tasks carry `retry_policy` when given. See [scheduled-jobs.md](scheduled-jobs.md) and [retry-policies.md](retry-policies.md). |
 | `cancel_schedule` | `id` | Cancel a schedule; unknown ids are an error. |
 | `list_schedules` | — | List all schedules, sorted by id. |
@@ -35,6 +35,7 @@ durable mode a queue is a directory.
 | `discard_dead` | `queue`, `id` | Drop one dead-lettered task permanently. Unknown ids are an error. |
 | `purge_dead` | `queue` | Drop every dead-lettered task; reports how many were dropped. |
 | `purge_queue` | `queue` | Drop every task in the queue (live + dead); reports `(live, dead)` counts. |
+| `set_max_depth` | `queue`, `max_depth` (number or `null`) | Set the live-task cap for the queue (`null` = unlimited, the default); creates the queue if needed. Answers `max_depth_set` with the cap stored. In durable mode the change is journaled and survives restarts and checkpoints. Enqueues past the cap are rejected with an error; see [capacity.md](capacity.md). |
 | `shutdown` | — | Start a graceful shutdown: no new work is accepted (`enqueue`/`claim`/`schedule` are rejected), in-flight requests finish, then the server exits. Answers `shutting_down` with the in-flight count. See [graceful-shutdown.md](graceful-shutdown.md). |
 
 ## Responses

@@ -59,6 +59,7 @@ Counters (all `rust_queue_*_total`):
 | `schedules_cancelled` | Schedules cancelled. |
 | `schedules_fired` | Scheduled tasks fired. |
 | `duplicates` | Duplicate enqueues skipped by idempotency key (nothing stored). |
+| `rejected` | Enqueues rejected because the queue was at its capacity cap (`rust_queue_rejected_total{reason="full"}`). Direct producer enqueues only — scheduled firings lost to a full queue count as `errors`. See [capacity.md](capacity.md). |
 | `errors` | Requests answered with an `error` response. |
 
 Gauges, one set per loaded queue: `rust_queue_queued`,

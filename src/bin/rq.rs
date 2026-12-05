@@ -13,6 +13,9 @@
 //! rq --data-dir ./data purge-dead    # drop all dead-lettered tasks
 //! rq --data-dir ./data purge         # drop every task in the queue
 //! rq --data-dir ./data expire       # drop tasks whose TTL has passed
+//! rq --data-dir ./data capacity     # show the live-task cap
+//! rq --data-dir ./data capacity 100 # cap the queue at 100 live tasks
+//! rq --data-dir ./data capacity none # clear the cap (unlimited)
 //! rq chain                           # in-memory demo: extract -> transform -> load
 //! rq retry exponential:5:2:300       # in-memory demo: fail one task repeatedly,
 //!                                    # printing the growing retry delay
@@ -125,6 +128,15 @@ fn run() -> Result<(), String> {
                     Err(rust_queue::persist::PersistError::Queue(
                         rust_queue::QueueError::Duplicate(_, _),
                     )) => {}
+                    // Seeding is best-effort demo data: a queue at its
+                    // capacity cap is a valid state, not a failure —
+                    // the admin command below must still run.
+                    Err(rust_queue::persist::PersistError::Queue(
+                        rust_queue::QueueError::QueueFull { limit, .. },
+                    )) => {
+                        println!("note: queue is full (cap {limit}); demo tasks not seeded");
+                        break;
+                    }
                     Err(e) => return Err(e.to_string()),
                 }
             }
@@ -222,6 +234,39 @@ fn run_admin(
                 println!("expired {} task(s): {}", ids.len(), ids.join(", "));
             }
             Ok(())
+        }
+        "capacity" => {
+            // `rq capacity` prints the cap; `rq capacity <n>` sets
+            // it; `rq capacity none` clears it. A set cap is
+            // journaled in durable mode, so it survives restarts.
+            match arg {
+                None => {
+                    let (queued, claimed, delayed, waiting, _) = store.counts(now);
+                    match store.max_depth() {
+                        Some(limit) => println!(
+                            "max depth: {limit} live tasks ({} live now)",
+                            queued + claimed + delayed + waiting
+                        ),
+                        None => println!("max depth: unlimited"),
+                    }
+                    Ok(())
+                }
+                Some("none") => {
+                    store.set_max_depth(None).map_err(|e| e.to_string())?;
+                    println!("max depth cleared (unlimited)");
+                    Ok(())
+                }
+                Some(n) => {
+                    let limit: usize = n
+                        .parse()
+                        .map_err(|_| format!("capacity needs a number or 'none', got {n}"))?;
+                    store
+                        .set_max_depth(Some(limit))
+                        .map_err(|e| e.to_string())?;
+                    println!("max depth set to {limit} live tasks");
+                    Ok(())
+                }
+            }
         }
         other => Err(format!("unknown command: {other}")),
     }
