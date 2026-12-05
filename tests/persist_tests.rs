@@ -116,7 +116,7 @@ fn snapshot_round_trips_queue_state_and_leaves_no_temp_file() {
     assert_eq!(snap.format_version, 1);
     assert_eq!(snap.queue, "demo");
     assert_eq!(snap.tasks.len(), 2);
-    let restored = Queue::restore(snap.queue, snap.tasks, snap.dead);
+    let restored = Queue::restore(snap.queue, snap.tasks, snap.dead, snap.max_depth);
     assert_eq!(restored.len(), 2);
     let _ = fs::remove_dir_all(&dir);
 }

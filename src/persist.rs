@@ -180,7 +180,7 @@ impl PersistentQueue {
         let snapshot_path = dir.join("snapshot.json");
         let journal_path = dir.join("journal.log");
         let mut queue = match Snapshot::read_from(&snapshot_path)? {
-            Some(snap) => Queue::restore(snap.queue, snap.tasks, snap.dead),
+            Some(snap) => Queue::restore(snap.queue, snap.tasks, snap.dead, snap.max_depth),
             None => Queue::new(name),
         };
         let Replay {
@@ -446,6 +446,11 @@ pub struct Snapshot {
     pub queue: String,
     pub tasks: Vec<Task>,
     pub dead: Vec<Task>,
+    /// Live-task cap at checkpoint time. Defaults to `None` for
+    /// snapshots written before caps existed, so old snapshots
+    /// still load.
+    #[serde(default)]
+    pub max_depth: Option<usize>,
 }
 
 impl Snapshot {
@@ -455,6 +460,7 @@ impl Snapshot {
             queue: queue.name().to_string(),
             tasks: queue.tasks().cloned().collect(),
             dead: queue.dead_tasks().to_vec(),
+            max_depth: queue.max_depth(),
         }
     }
 
