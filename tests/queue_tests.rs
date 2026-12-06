@@ -1164,7 +1164,10 @@ fn ack_many_acks_good_ids_and_reports_bad_ones() {
     q.claim(1000, 30).unwrap();
     q.claim(1000, 30).unwrap();
     // "c" is still queued (not claimed), "nope" never existed.
-    let (acked, errors) = q.ack_many(&["a".to_string(), "c".to_string(), "nope".to_string()]);
+    let (acked, errors) = q.ack_many(
+        &["a".to_string(), "c".to_string(), "nope".to_string()],
+        1000,
+    );
     assert_eq!(acked, vec!["a".to_string()]);
     assert_eq!(errors.len(), 2);
     assert!(errors[0].1.contains("not claimed"));
@@ -1179,7 +1182,7 @@ fn ack_many_duplicate_id_acks_once_and_errors_once() {
     let mut q = Queue::new("q");
     q.enqueue(task("a")).unwrap();
     q.claim(1000, 30).unwrap();
-    let (acked, errors) = q.ack_many(&["a".to_string(), "a".to_string()]);
+    let (acked, errors) = q.ack_many(&["a".to_string(), "a".to_string()], 1000);
     assert_eq!(acked, vec!["a".to_string()]);
     assert_eq!(errors.len(), 1);
     assert!(errors[0].1.contains("not found"));
@@ -1306,4 +1309,216 @@ fn get_task_finds_live_and_dead_but_not_acked() {
     assert_eq!(dead.state, TaskState::Dead);
     assert!(q.get_task("done").is_none(), "acked tasks leave the queue");
     assert!(q.get_task("nope").is_none());
+}
+
+#[test]
+fn stats_count_lifetime_totals_and_live_depth() {
+    let mut q = Queue::new("q");
+    let mut a = task("a");
+    a.created_at = 100;
+    let mut b = task("b");
+    b.created_at = 110;
+    let mut c = task("c");
+    c.created_at = 120;
+    q.enqueue(a).unwrap();
+    q.enqueue(b).unwrap();
+    q.enqueue(c).unwrap();
+    // "a" is claimed at 200 (waited 100s) and acked at 215 (15s of work).
+    let claimed = q.claim(200, 30).unwrap();
+    assert_eq!(claimed.task.id, "a");
+    q.ack_with_result(&claimed.task.id, None, 215).unwrap();
+    // "b" is claimed at 220 (waited 110s) and fails into a retry.
+    let claimed = q.claim(220, 30).unwrap();
+    assert_eq!(claimed.task.id, "b");
+    q.fail(&claimed.task.id, 225, 5).unwrap();
+
+    let stats = q.stats(230);
+    assert_eq!(stats.queue, "q");
+    // Ready: "c" only — "b" is delayed until 230 (not_before 230 is
+    // claimable at 230, so it counts as queued here, not delayed).
+    assert_eq!((stats.queued, stats.claimed, stats.delayed), (2, 0, 0));
+    assert_eq!(stats.dead, 0);
+    assert_eq!(stats.total_enqueued, 3);
+    assert_eq!(stats.total_claimed, 2);
+    assert_eq!(stats.total_acked, 1);
+    assert_eq!(stats.total_failed, 1);
+    assert_eq!(stats.total_dead_lettered, 0);
+    assert_eq!(stats.total_expired, 0);
+    // Two first claims: waits 100 and 110.
+    assert_eq!(stats.wait.count, 2);
+    assert_eq!((stats.wait.min_secs, stats.wait.max_secs), (100, 110));
+    assert_eq!(stats.wait.mean_secs(), 105.0);
+    // One ack: 15s of processing.
+    assert_eq!(stats.processing.count, 1);
+    assert_eq!(stats.processing.mean_secs(), 15.0);
+    // Oldest queued is "b" (created 110) at 230: 120s.
+    assert_eq!(stats.oldest_queued_age_secs, Some(120));
+    assert_eq!(stats.oldest_claimed_age_secs, None);
+}
+
+#[test]
+fn stats_wait_samples_only_the_first_claim() {
+    let mut q = Queue::new("q");
+    let mut a = task("a");
+    a.created_at = 100;
+    q.enqueue(a).unwrap();
+    // First claim at 200 (wait 100), lease lapses, re-claim at 250.
+    let claimed = q.claim(200, 30).unwrap();
+    assert_eq!(claimed.task.id, "a");
+    // At 240 the claim has lapsed (deadline 230); the next claim
+    // re-claims the same task — attempts is now 2, no new sample.
+    let claimed = q.claim(240, 30).unwrap();
+    assert_eq!(claimed.task.id, "a");
+    assert_eq!(claimed.task.attempts, 2);
+    let stats = q.stats(240);
+    assert_eq!(stats.wait.count, 1);
+    assert_eq!(stats.wait.mean_secs(), 100.0);
+    assert_eq!(stats.total_claimed, 2);
+}
+
+#[test]
+fn stats_processing_sample_comes_from_the_ack_clock() {
+    let mut q = Queue::new("q");
+    let mut a = task("a");
+    a.created_at = 100;
+    q.enqueue(a).unwrap();
+    let claimed = q.claim(200, 30).unwrap();
+    // The plain `ack` path carries no clock (now = 0): it acks but
+    // records no processing sample rather than a bogus zero.
+    q.ack(&claimed.task.id).unwrap();
+    assert_eq!(q.stats(210).processing.count, 0);
+    assert_eq!(q.stats(210).total_acked, 1);
+
+    // The same task id re-enqueued, claimed, and acked with a clock.
+    let mut b = task("a");
+    b.created_at = 300;
+    q.enqueue(b).unwrap();
+    let claimed = q.claim(310, 30).unwrap();
+    q.ack_with_result(&claimed.task.id, None, 325).unwrap();
+    let stats = q.stats(330);
+    assert_eq!(stats.processing.count, 1);
+    assert_eq!(stats.processing.mean_secs(), 15.0);
+}
+
+#[test]
+fn stats_batch_ack_records_processing_time_too() {
+    let mut q = Queue::new("q");
+    let mut a = task("a");
+    a.created_at = 100;
+    let mut b = task("b");
+    b.created_at = 100;
+    q.enqueue(a).unwrap();
+    q.enqueue(b).unwrap();
+    q.claim(200, 30).unwrap();
+    q.claim(200, 30).unwrap();
+    let (acked, errors) = q.ack_many(&["a".to_string(), "b".to_string()], 215);
+    assert!(errors.is_empty());
+    assert_eq!(acked.len(), 2);
+    let stats = q.stats(220);
+    assert_eq!(stats.processing.count, 2);
+    assert_eq!(stats.processing.mean_secs(), 15.0);
+    assert_eq!(stats.total_acked, 2);
+}
+
+#[test]
+fn stats_dead_letter_and_expiry_totals() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("doomed").with_max_attempts(1)).unwrap();
+    let mut stale = task("stale");
+    stale.created_at = 100;
+    q.enqueue(stale.with_expires_at(150)).unwrap();
+    let claimed = q.claim(200, 30).unwrap();
+    // "stale" is expired, so the claim takes "doomed".
+    assert_eq!(claimed.task.id, "doomed");
+    q.fail(&claimed.task.id, 200, 0).unwrap();
+    assert_eq!(q.dead_len(), 1);
+    let expired = q.expire(200);
+    assert_eq!(expired, vec!["stale".to_string()]);
+
+    let stats = q.stats(200);
+    assert_eq!(stats.total_failed, 1);
+    assert_eq!(stats.total_dead_lettered, 1);
+    assert_eq!(stats.total_expired, 1);
+    assert_eq!(stats.dead, 1);
+}
+
+#[test]
+fn stats_requeue_dead_counts_as_an_enqueue_and_purge_keeps_totals() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("doomed").with_max_attempts(1)).unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    q.fail(&claimed.task.id, 100, 0).unwrap();
+    assert_eq!(q.stats(100).total_enqueued, 1);
+    q.requeue_dead("doomed").unwrap();
+    // The requeue is another entry into the live queue.
+    assert_eq!(q.stats(100).total_enqueued, 2);
+    let (live, dead) = q.purge();
+    assert_eq!((live, dead), (1, 0));
+    // Totals are history since load, not live depth: the purge
+    // does not rewrite them.
+    let stats = q.stats(100);
+    assert_eq!(stats.total_enqueued, 2);
+    assert_eq!(stats.total_dead_lettered, 1);
+    assert_eq!((stats.queued, stats.dead), (0, 0));
+}
+
+#[test]
+fn stats_oldest_claimed_age_uses_the_claim_start() {
+    let mut q = Queue::new("q");
+    let mut a = task("a");
+    a.created_at = 100;
+    let mut b = task("b");
+    b.created_at = 100;
+    q.enqueue(a).unwrap();
+    q.enqueue(b).unwrap();
+    q.claim(200, 30).unwrap();
+    q.claim(210, 30).unwrap();
+    let stats = q.stats(230);
+    // Oldest claim started at 200: 30s held at 230.
+    assert_eq!(stats.oldest_claimed_age_secs, Some(30));
+    assert_eq!(stats.claimed, 2);
+}
+
+#[test]
+fn stats_delayed_and_waiting_split_out_of_queued() {
+    let mut q = Queue::new("q");
+    let mut ready = task("ready");
+    ready.created_at = 100;
+    let mut delayed = task("delayed");
+    delayed.created_at = 100;
+    delayed.not_before = 500;
+    let mut blocker = task("blocker");
+    blocker.created_at = 100;
+    let mut waiting = task("waiting");
+    waiting.created_at = 100;
+    waiting.depends_on = vec!["blocker".to_string()];
+    q.enqueue(ready).unwrap();
+    q.enqueue(delayed).unwrap();
+    q.enqueue(blocker).unwrap();
+    q.enqueue(waiting).unwrap();
+    let stats = q.stats(200);
+    // Ready: "ready" + "blocker" (a task with no deps of its own);
+    // delayed: 1; waiting: 1.
+    assert_eq!(stats.queued, 2);
+    assert_eq!(stats.delayed, 1);
+    assert_eq!(stats.waiting, 1);
+    // Oldest queued age counts every Queued task, delayed included:
+    // all were created at 100, so 100s at 200.
+    assert_eq!(stats.oldest_queued_age_secs, Some(100));
+}
+
+#[test]
+fn stats_idempotent_duplicate_does_not_count_as_enqueue() {
+    let mut q = Queue::new("q");
+    let first = task("a").with_idempotency_key("order-42");
+    assert_eq!(
+        q.enqueue_idempotent(first).unwrap(),
+        EnqueueOutcome::Enqueued
+    );
+    let retry = task("b").with_idempotency_key("order-42");
+    assert_eq!(
+        q.enqueue_idempotent(retry).unwrap(),
+        EnqueueOutcome::Duplicate("a".to_string())
+    );
+    assert_eq!(q.stats(100).total_enqueued, 1);
 }
