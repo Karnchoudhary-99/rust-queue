@@ -49,6 +49,11 @@
 //!   `{"rate_limit": null}`).
 //! - `POST /queues/<name>/tasks/<id>/priority` — change a queued
 //!   task's priority (`{"priority": "High"}`).
+//! - `GET /queues/<name>/dead` — list dead-lettered tasks.
+//! - `POST /queues/<name>/dead/<id>/requeue` — requeue a dead task
+//!   with a fresh retry budget.
+//! - `DELETE /queues/<name>/dead/<id>` — discard one dead task.
+//! - `DELETE /queues/<name>/dead` — purge all dead-lettered tasks.
 //!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
@@ -387,6 +392,30 @@ fn rest_route(
     if segments.len() == 5 && segments[2] == "tasks" && segments[4] == "priority" {
         return Some(match method {
             "POST" => rest_set_priority(name, segments[3].as_str(), body, server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/dead` — list dead-lettered tasks (GET) or purge
+    // them all (DELETE).
+    if segments.len() == 3 && segments[2] == "dead" {
+        return Some(match method {
+            "GET" => rest_list_dead(name, server),
+            "DELETE" => rest_purge_dead(name, server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/dead/<id>/requeue` — requeue one dead task
+    // (POST).
+    if segments.len() == 5 && segments[2] == "dead" && segments[4] == "requeue" {
+        return Some(match method {
+            "POST" => rest_requeue_dead(name, segments[3].as_str(), server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/dead/<id>` — discard one dead task (DELETE).
+    if segments.len() == 4 && segments[2] == "dead" {
+        return Some(match method {
+            "DELETE" => rest_discard_dead(name, segments[3].as_str(), server),
             _ => method_not_allowed(),
         });
     }
@@ -907,6 +936,88 @@ fn rest_set_priority(
             JSON,
             error_json("unexpected response from set priority"),
         ),
+    }
+}
+
+/// `GET /queues/<name>/dead` — list dead-lettered tasks, oldest
+/// first. Answers 200 with `{"queue","tasks":[…]}`; an unknown queue
+/// lists empty.
+fn rest_list_dead(name: &str, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::ListDead {
+        queue: name.to_string(),
+    }) {
+        Response::DeadTasks { queue, tasks } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "tasks": tasks}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (500, JSON, error_json("unexpected response from list dead")),
+    }
+}
+
+/// `POST /queues/<name>/dead/<id>/requeue` — requeue a dead-lettered
+/// task with a fresh retry budget. Answers 200 with
+/// `{"queue","id"}`; an id that is not dead-lettered is 404.
+fn rest_requeue_dead(name: &str, id: &str, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::RequeueDead {
+        queue: name.to_string(),
+        id: id.to_string(),
+    }) {
+        Response::DeadRequeued { queue, id } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "id": id}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from requeue dead"),
+        ),
+    }
+}
+
+/// `DELETE /queues/<name>/dead/<id>` — discard one dead-lettered
+/// task permanently. Answers 200 with `{"queue","id"}`; an unknown
+/// id is 404.
+fn rest_discard_dead(name: &str, id: &str, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::DiscardDead {
+        queue: name.to_string(),
+        id: id.to_string(),
+    }) {
+        Response::DeadDiscarded { queue, id } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "id": id}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from discard dead"),
+        ),
+    }
+}
+
+/// `DELETE /queues/<name>/dead` — drop every dead-lettered task.
+/// Answers 200 with `{"queue","count"}`. Irreversible, like the
+/// wire `purge_dead` op.
+fn rest_purge_dead(name: &str, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::PurgeDead {
+        queue: name.to_string(),
+    }) {
+        Response::DeadPurged { queue, count } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "count": count}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (500, JSON, error_json("unexpected response from purge dead")),
     }
 }
 
@@ -1752,6 +1863,61 @@ mod tests {
         assert_eq!(status, 400);
         let (status, _, _) = route("POST", "/queues/emails/tasks/t1/priority", r#"{}"#, &server);
         assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn rest_dead_letter_endpoints() {
+        let server = Server::in_memory();
+        // Two tasks that dead-letter on first failure.
+        for id in ["d1", "d2"] {
+            let body = format!(r#"{{"id":"{id}","payload":{{}},"max_attempts":1}}"#);
+            let (status, _, _) = route("POST", "/queues/emails/tasks", &body, &server);
+            assert_eq!(status, 201);
+            let (status, _, _) = route("POST", "/queues/emails/claim", "", &server);
+            assert_eq!(status, 200);
+            let (status, _, _) = route(
+                "POST",
+                &format!("/queues/emails/tasks/{id}/fail"),
+                "",
+                &server,
+            );
+            assert_eq!(status, 200);
+        }
+        // List dead: both, oldest first.
+        let (status, _, body) = route("GET", "/queues/emails/dead", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["tasks"][0]["id"], "d1");
+        // Requeue d1: it is queued again with attempts reset.
+        let (status, _, body) = route("POST", "/queues/emails/dead/d1/requeue", "", &server);
+        assert_eq!(status, 200);
+        let (status, _, body) = route("GET", "/queues/emails/tasks/d1", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["state"], "Queued");
+        assert_eq!(parsed["attempts"], 0);
+        let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["task"]["task"]["id"], "d1");
+        // Requeueing a live task is 404; discarding d2 works.
+        let (status, _, _) = route("POST", "/queues/emails/dead/d1/requeue", "", &server);
+        assert_eq!(status, 404);
+        let (status, _, body) = route("DELETE", "/queues/emails/dead/d2", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["id"], "d2");
+        // The dead list is empty now; purging it drops 0.
+        let (status, _, body) = route("DELETE", "/queues/emails/dead", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["count"], 0);
+        // Wrong methods are 405.
+        let (status, _, _) = route("POST", "/queues/emails/dead", "", &server);
+        assert_eq!(status, 405);
+        let (status, _, _) = route("GET", "/queues/emails/dead/d1", "", &server);
+        assert_eq!(status, 405);
     }
 
     #[test]
