@@ -981,3 +981,24 @@ fn client_set_rate_limit_and_status_reports_config() {
     assert_eq!(client.status("q").unwrap().rate_limit, None);
     client.enqueue("q", task("b")).unwrap();
 }
+
+#[test]
+fn client_set_priority_round_trip() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client.enqueue("q", task("a")).expect("enqueue a");
+    client.enqueue("q", task("b")).expect("enqueue b");
+    let (old, new) = client
+        .set_priority("q", "b", Priority::Critical)
+        .expect("set priority");
+    assert_eq!(old, Priority::Normal);
+    assert_eq!(new, Priority::Critical);
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    assert_eq!(claimed.task.id, "b");
+    // A claimed task cannot move.
+    let err = client.set_priority("q", "b", Priority::Low).unwrap_err();
+    assert!(matches!(err, ClientError::Server(_)));
+    // Unknown id.
+    let err = client.set_priority("q", "nope", Priority::Low).unwrap_err();
+    assert!(matches!(err, ClientError::Server(_)));
+}

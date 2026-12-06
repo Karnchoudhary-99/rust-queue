@@ -23,6 +23,8 @@
 //! rq --data-dir ./data rate-limit 10:5   # 10 tasks/s, bursts of up to 5
 //! rq --data-dir ./data rate-limit none   # turn rate limiting off
 //! rq --data-dir ./data extend <id>:<extra_secs>  # renew a claimed task's lease
+//! rq --data-dir ./data priority <id>:<level>  # reprioritize a queued task
+//!                                    # (low | normal | high | critical)
 //! rq --data-dir ./data result <id>  # show a finished task's stored result
 //! rq --data-dir ./data pause   # pause the queue: claims stop, enqueues still land
 //! rq --data-dir ./data resume  # resume the queue: queued tasks are claimable again
@@ -34,6 +36,9 @@
 //! rq --data-dir ./data inspect <id>        # show one task as JSON
 //! rq heartbeat                       # in-memory demo: a 12s job keeps its
 //!                                    # 5s lease alive by extending it
+//! rq reprioritize                    # in-memory demo: a Normal task bumped
+//!                                    # to Critical jumps the queue — and a
+//!                                    # claimed task cannot move
 //! rq chain                           # in-memory demo: extract -> transform -> load
 //! rq retry exponential:5:2:300       # in-memory demo: fail one task repeatedly,
 //!                                    # printing the growing retry delay
@@ -144,6 +149,13 @@ fn run() -> Result<(), String> {
     // lapses.
     if command.as_deref() == Some("heartbeat") {
         return heartbeat_demo(now);
+    }
+
+    // The reprioritize demo runs on a fresh in-memory queue: three
+    // Normal tasks, then the last one is bumped to Critical and
+    // claimed first — plus the guard: a claimed task cannot move.
+    if command.as_deref() == Some("reprioritize") {
+        return reprioritize_demo(now);
     }
 
     match data_dir {
@@ -454,6 +466,25 @@ fn run_admin(
             println!("extended {id} (new deadline {deadline})");
             Ok(())
         }
+        "priority" => {
+            // `rq priority <id>:<level>` changes a queued task's
+            // priority (low | normal | high | critical). The new
+            // priority takes effect on the next claim; a claimed
+            // task cannot move. A set priority is journaled in
+            // durable mode, so it survives restarts.
+            let spec = arg.ok_or("priority needs '<id>:<level>', e.g. rq priority t2:critical")?;
+            let (id, level) = spec
+                .split_once(':')
+                .ok_or_else(|| format!("priority needs '<id>:<level>', got {spec}"))?;
+            let priority = parse_priority(level).ok_or_else(|| {
+                format!("priority needs low | normal | high | critical, got {level}")
+            })?;
+            let old = store
+                .set_priority(id, priority)
+                .map_err(|e| e.to_string())?;
+            println!("{id}: {old:?} -> {priority:?}");
+            Ok(())
+        }
         "result" => {
             let id = arg.ok_or("result needs a task id")?;
             match store.result(id) {
@@ -638,6 +669,48 @@ fn retry_demo(mut now: u64, policy: RetryPolicy) -> Result<(), String> {
             _ => break,
         }
     }
+    Ok(())
+}
+
+fn parse_priority(level: &str) -> Option<Priority> {
+    match level.to_ascii_lowercase().as_str() {
+        "low" => Some(Priority::Low),
+        "normal" => Some(Priority::Normal),
+        "high" => Some(Priority::High),
+        "critical" => Some(Priority::Critical),
+        _ => None,
+    }
+}
+
+fn reprioritize_demo(now: u64) -> Result<(), String> {
+    let mut q = Queue::new("reprioritize-demo");
+    for (i, job) in ["alpha", "beta", "gamma"].iter().enumerate() {
+        q.enqueue(Task::new(
+            format!("task-{i}"),
+            "reprioritize-demo",
+            serde_json::json!({"job": job}),
+        ))
+        .map_err(|e| e.to_string())?;
+    }
+    println!("queued task-0, task-1, task-2 — all Normal, FIFO order");
+    let old = q
+        .set_priority("task-2", Priority::Critical)
+        .map_err(|e| e.to_string())?;
+    println!("task-2: {old:?} -> Critical");
+    let claimed = q.claim(now, 30).expect("task claimable");
+    println!("claimed {} first (was last in line)", claimed.task.id);
+    // A claimed task cannot move: its order is already decided, and
+    // its worker holds the lease.
+    match q.set_priority("task-2", Priority::Low) {
+        Ok(_) => println!("task-2 moved (unexpected)"),
+        Err(e) => println!("task-2 cannot move while claimed: {e}"),
+    }
+    q.ack("task-2").map_err(|e| e.to_string())?;
+    let claimed = q.claim(now, 30).expect("task claimable");
+    println!(
+        "next claim is {} (FIFO among the remaining Normals)",
+        claimed.task.id
+    );
     Ok(())
 }
 

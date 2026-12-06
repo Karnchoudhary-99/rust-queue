@@ -18,7 +18,7 @@ use crate::queue::{
 };
 use crate::rate_limit::RateLimit;
 use crate::result::TaskResult;
-use crate::task::{Task, TaskState};
+use crate::task::{Priority, Task, TaskState};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -101,6 +101,12 @@ pub enum Record {
     /// resuming never replays claims, so the queued tasks are
     /// claimable again exactly as they were.
     PausedSet { paused: bool },
+    /// A queued task's priority changed (see
+    /// [`Queue::set_priority`](crate::queue::Queue::set_priority)).
+    /// Replay just sets the field — the task's `created_at` is
+    /// untouched, so aging boosts keep accruing from its enqueue
+    /// time, and the new priority takes effect on the next claim.
+    PriorityChanged { id: String, priority: Priority },
 }
 
 /// What can go wrong while reading or writing durable state.
@@ -687,6 +693,31 @@ impl PersistentQueue {
         self.journal.append(&Record::PausedSet { paused })?;
         self.queue.set_paused(paused);
         Ok(())
+    }
+
+    /// Change a queued task's priority, journaling the change first
+    /// so it survives a restart (and is captured by the next
+    /// checkpoint's snapshot — the priority rides on the task
+    /// itself, so no snapshot field is needed). An unknown id, or a
+    /// claimed task, is rejected before anything is journaled, so a
+    /// rejected change leaves no record a replay would choke on.
+    /// Returns the task's old priority.
+    pub fn set_priority(&mut self, id: &str, priority: Priority) -> Result<Priority, PersistError> {
+        let task = self
+            .queue
+            .get(id)
+            .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        if task.state != TaskState::Queued {
+            // A claimed task's order is already decided; a
+            // dead-lettered task is not in the live map at all, so it
+            // hit NotFound above.
+            return Err(QueueError::NotQueued(id.into()).into());
+        }
+        self.journal.append(&Record::PriorityChanged {
+            id: id.into(),
+            priority,
+        })?;
+        Ok(self.queue.set_priority(id, priority)?)
     }
 
     /// Write a snapshot of the full queue state and truncate the journal.

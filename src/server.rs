@@ -72,6 +72,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::SetAging { .. } => "set_aging",
         Request::SetRateLimit { .. } => "set_rate_limit",
         Request::SetPaused { .. } => "set_paused",
+        Request::SetPriority { .. } => "set_priority",
         Request::Shutdown => "shutdown",
     }
 }
@@ -407,6 +408,7 @@ impl Server {
                 self.metrics.inc_schedules_cancelled()
             }
             ("set_paused", Response::PausedSet { .. }) => self.metrics.inc_pause_changes(),
+            ("set_priority", Response::PrioritySet { .. }) => self.metrics.inc_priority_changes(),
             _ => {}
         }
     }
@@ -1000,6 +1002,33 @@ impl Server {
                 match self.store(&mut stores, &queue) {
                     Ok(store) => match store.set_paused(paused) {
                         Ok(()) => Response::PausedSet { queue, paused },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Request::SetPriority {
+                queue,
+                id,
+                priority,
+            } => {
+                // Reprioritizing one queued task is admin config, not
+                // new work: it stays available while draining, like
+                // set_paused — an operator can promote a task
+                // mid-shutdown. An unknown id, or a claimed task, is
+                // an error, not a queue creation.
+                match self.store(&mut stores, &queue) {
+                    Ok(store) => match store.set_priority(&id, priority) {
+                        Ok(old_priority) => Response::PrioritySet {
+                            queue,
+                            id,
+                            priority,
+                            old_priority,
+                        },
                         Err(e) => Response::Error {
                             message: e.to_string(),
                         },

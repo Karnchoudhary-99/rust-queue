@@ -1686,3 +1686,88 @@ fn stats_report_rate_limit() {
     q.set_rate_limit(RateLimit::new(10.0, 5)).unwrap();
     assert_eq!(q.stats(100).rate_limit, RateLimit::new(10.0, 5));
 }
+
+#[test]
+fn set_priority_returns_old_priority_and_reorders_claims() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.enqueue(task("b")).unwrap();
+    q.enqueue(task("c")).unwrap();
+    // All Normal: FIFO would claim "a" first.
+    assert_eq!(
+        q.set_priority("c", Priority::Critical).unwrap(),
+        Priority::Normal
+    );
+    let first = q.claim(100, 30).unwrap();
+    assert_eq!(first.task.id, "c");
+    // Dropping "a" to Low leaves "b" ahead of it.
+    assert_eq!(
+        q.set_priority("a", Priority::Low).unwrap(),
+        Priority::Normal
+    );
+    let second = q.claim(100, 30).unwrap();
+    assert_eq!(second.task.id, "b");
+    let third = q.claim(100, 30).unwrap();
+    assert_eq!(third.task.id, "a");
+}
+
+#[test]
+fn set_priority_rejects_claimed_unknown_and_dead_tasks() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.enqueue(task("b")).unwrap();
+    // Unknown id.
+    assert!(matches!(
+        q.set_priority("nope", Priority::High),
+        Err(QueueError::NotFound(_))
+    ));
+    // Claimed: its order is already decided.
+    q.claim(100, 30).unwrap();
+    assert!(matches!(
+        q.set_priority("a", Priority::High),
+        Err(QueueError::NotQueued(_))
+    ));
+    // Acked: gone from the queue.
+    q.ack("a").unwrap();
+    assert!(matches!(
+        q.set_priority("a", Priority::High),
+        Err(QueueError::NotFound(_))
+    ));
+    // Dead-lettered: not live either — requeue first.
+    let mut dead = Queue::new("q");
+    dead.enqueue(task("d").with_max_attempts(1)).unwrap();
+    dead.claim(100, 30).unwrap();
+    dead.fail("d", 100, 0).unwrap();
+    assert_eq!(dead.dead_len(), 1);
+    assert!(matches!(
+        dead.set_priority("d", Priority::High),
+        Err(QueueError::NotFound(_))
+    ));
+    // A delayed task can still move: it is Queued, just not
+    // claimable yet.
+    q.enqueue(task("late").with_delay(200)).unwrap();
+    assert_eq!(
+        q.set_priority("late", Priority::High).unwrap(),
+        Priority::Normal
+    );
+}
+
+#[test]
+fn set_priority_keeps_aging_wait_time() {
+    let mut q = Queue::new("q");
+    q.set_aging(Some(AgingConfig::new(60, 2).unwrap())).unwrap();
+    q.enqueue(task("a").with_priority(Priority::Low)).unwrap();
+    // Waited 120s: two boosts, Low -> High.
+    assert_eq!(
+        q.effective_priority(q.get("a").unwrap(), 120),
+        Priority::High
+    );
+    q.set_priority("a", Priority::Normal).unwrap();
+    // The base moved to Normal; the same two boosts still apply
+    // from the original enqueue time, so the effective priority is
+    // now Critical — the wait was not reset.
+    assert_eq!(
+        q.effective_priority(q.get("a").unwrap(), 120),
+        Priority::Critical
+    );
+}

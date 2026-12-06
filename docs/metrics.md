@@ -65,6 +65,7 @@ Counters (all `rust_queue_*_total`):
 | `results_stored` | Acks that stored a task result (`rust_queue_results_stored_total`). See [task-results.md](task-results.md). |
 | `claims_extended` | Claim extensions granted (`rust_queue_claims_extended_total`). See [claim-heartbeat.md](claim-heartbeat.md). |
 | `pause_changes` | Queue pause/resume changes (`rust_queue_pause_changes_total`). Counts both directions — a pause and a resume are each one change. See [queue-pause.md](queue-pause.md). |
+| `priority_changes` | Task reprioritizations granted (`rust_queue_priority_changes_total`). See [reprioritize.md](reprioritize.md). |
 | `errors` | Requests answered with an `error` response. |
 
 Gauges, one set per loaded queue: `rust_queue_queued`,
