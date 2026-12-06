@@ -20,7 +20,7 @@ use crate::protocol::{decode_response, encode_request, Request, Response, MAX_LI
 use crate::queue::{BatchAcked, BatchFailed, ClaimedTask};
 use crate::rate_limit::RateLimit;
 use crate::stats::QueueStats;
-use crate::task::{Task, TaskState};
+use crate::task::{Priority, Task, TaskState};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -842,6 +842,36 @@ impl Client {
             Response::PausedSet { paused, .. } => Ok(paused),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "paused_set",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Change a queued task's priority. Returns `(old_priority,
+    /// new_priority)` as the server stored them. Only a queued task
+    /// can move: an unknown id (including dead-lettered or acked)
+    /// or a claimed task is a server error. In durable mode the
+    /// change is journaled and survives restarts; the new priority
+    /// takes effect on the next claim.
+    pub fn set_priority(
+        &mut self,
+        queue: &str,
+        id: &str,
+        priority: Priority,
+    ) -> Result<(Priority, Priority), ClientError> {
+        let req = Request::SetPriority {
+            queue: queue.to_string(),
+            id: id.to_string(),
+            priority,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::PrioritySet {
+                priority,
+                old_priority,
+                ..
+            } => Ok((old_priority, priority)),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "priority_set",
                 got: Box::new(other),
             }),
         }
