@@ -221,6 +221,25 @@ The roadmap is complete; the pace rule holds the public flip until
   replace polling with waiting; `rq longpoll` demos the wire path
   (task enqueued 1.5 s later, claimed after ~1.6 s). See
   [docs/long-polling.md](docs/long-polling.md).
+- [x] Queue dump & restore (2026-12-06): the wire `dump` op exports
+  every task in a queue — live and dead-lettered, oldest first — as
+  paginated JSON (1 MiB line cap, so big queues page), and `import`
+  restores a dump into any queue. An import is deliberately *not*
+  atomic: each task is judged on its own — duplicates, expired tasks,
+  `Done` tasks, unknown dependencies, cycles, and over-cap live tasks
+  are skipped with a reason, never failing the whole restore. Claimed
+  tasks come back queued (a claim is a lease held by a worker that is
+  gone); dead tasks land back dead with attempts intact. In durable
+  mode the landing set is journaled as one `Imported` record and
+  survives restarts and checkpoints; skipped tasks journal nothing.
+  Counted as `rust_queue_imported_total` /
+  `rust_queue_import_skipped_total`; `dump` stays available while
+  draining, `import` is rejected like other new work.
+  `Client::dump` / `Client::import`; `rq dump > backup.json` and `rq
+  restore backup.json` on the CLI (live check caught a real bug: the
+  `queued: N tasks` seeding line went to stdout and broke the
+  redirected JSON — it now goes to stderr for `dump`). See
+  [docs/dump-restore.md](docs/dump-restore.md).
 
 ## Quick start
 
