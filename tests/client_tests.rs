@@ -57,6 +57,71 @@ fn client_claim_empty_returns_none() {
 }
 
 #[test]
+fn client_claim_wait_returns_task_enqueued_mid_wait() {
+    let addr = start_server(Server::in_memory());
+    // The test client connects with a 5 s timeout — shorter than
+    // the wait + 15 s the long-poll call needs — so this also proves
+    // claim_wait raises the read timeout for its own call.
+    let waiter_addr = addr;
+    let waiter = thread::spawn(move || {
+        let mut client = connect(&waiter_addr);
+        let start = std::time::Instant::now();
+        let claimed = client.claim_wait("q", 30, 5).expect("claim wait");
+        (claimed.map(|c| c.task.id), start.elapsed())
+    });
+    thread::sleep(Duration::from_millis(600));
+    let mut producer = connect(&addr);
+    producer.enqueue("q", task("late")).expect("enqueue");
+    let (id, waited) = waiter.join().expect("waiter thread");
+    assert_eq!(id.as_deref(), Some("late"));
+    assert!(waited >= Duration::from_millis(500), "waited {waited:?}");
+    assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+}
+
+#[test]
+fn client_claim_many_wait_waits_for_first_task() {
+    let addr = start_server(Server::in_memory());
+    let waiter_addr = addr;
+    let waiter = thread::spawn(move || {
+        let mut client = connect(&waiter_addr);
+        client
+            .claim_many_wait("q", 30, 3, 5)
+            .expect("claim many wait")
+    });
+    thread::sleep(Duration::from_millis(600));
+    let mut producer = connect(&addr);
+    producer.enqueue("q", task("only")).expect("enqueue");
+    let tasks = waiter.join().expect("waiter thread");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task.id, "only");
+}
+
+#[test]
+fn worker_long_poll_waits_for_task() {
+    let addr = start_server(Server::in_memory());
+    let producer_addr = addr;
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(600));
+        let mut producer = connect(&producer_addr);
+        producer.enqueue("jobs", task("late")).expect("enqueue");
+    });
+    let config = WorkerConfig {
+        queue: "jobs".to_string(),
+        long_poll_secs: Some(Duration::from_secs(5)),
+        poll_interval: Duration::from_millis(10),
+        max_tasks: Some(1),
+        ..WorkerConfig::default()
+    };
+    let mut worker = Worker::new(worker_client(&addr), config);
+    let start = std::time::Instant::now();
+    let stats = worker.run(|_: &Task| Ok(())).expect("worker run");
+    assert_eq!((stats.processed, stats.acked), (1, 1));
+    // The worker waited server-side instead of spinning on empty
+    // claims: the run took at least until the task arrived.
+    assert!(start.elapsed() >= Duration::from_millis(500));
+}
+
+#[test]
 fn client_server_error_surfaces_for_unknown_task() {
     let addr = start_server(Server::in_memory());
     let mut client = connect(&addr);

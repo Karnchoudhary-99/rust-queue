@@ -65,7 +65,12 @@ println!("acked={} failed={} dead={}", stats.acked, stats.failed, stats.dead);
   returns `Ok(Some(value))` to store `value` as the task's result
   (fetchable later with `get_result`), or `Ok(None)` to ack without
   one. See [task-results.md](task-results.md).
-- An empty queue is polled every `poll_interval` (default 500 ms).
+- An empty queue is polled every `poll_interval` (default 500 ms) —
+  or waited on instead: `WorkerConfig.long_poll_secs`
+  (`--long-poll-secs` on the CLI, max 20 s) makes an empty claim wait
+  server-side for a task to arrive, and the worker does not sleep
+  `poll_interval` after an empty long-poll. See
+  [long-polling.md](long-polling.md).
 - Handler failures never stop the loop. Transport errors sleep and
   retry; after `max_consecutive_errors` in a row the run returns
   `WorkerError::Client`.
@@ -107,7 +112,8 @@ Flags: `--addr` (default `127.0.0.1:7878`), `--queue` (required),
 `--backoff` (default 5 s), `--max-tasks` (default: run forever),
 `--stop-file` (drain when the file appears), `--heartbeat-secs`
 (renew the claim every N seconds while a task runs; pick N well
-under `--visibility-timeout`).
+under `--visibility-timeout`), `--long-poll-secs` (wait up to N
+seconds server-side for a task instead of polling; max 20).
 
 ## Honest limitations
 
