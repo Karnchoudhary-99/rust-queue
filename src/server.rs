@@ -20,7 +20,9 @@
 //! and the connection is closed.
 use crate::metrics::Metrics;
 use crate::persist::PersistentQueue;
-use crate::protocol::{decode_request, encode_response, Request, Response, MAX_LINE_BYTES};
+use crate::protocol::{
+    decode_request, encode_response, Request, Response, MAX_LINE_BYTES, MAX_WAIT_SECS,
+};
 use crate::queue::{EnqueueOutcome, Queue};
 use crate::schedule::ScheduleRegistry;
 use crate::stats::QueueStats;
@@ -40,6 +42,12 @@ fn now_secs() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+/// How often a waiting long-poll claim re-checks the queue: short
+/// enough that a task arriving mid-wait is handed out promptly, long
+/// enough not to spin the lock. The store lock is released between
+/// checks, so other requests proceed while a worker waits.
+const LONG_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The op tag of a request, for metrics counting.
 fn op_name(req: &Request) -> &'static str {
@@ -413,6 +421,94 @@ impl Server {
         }
     }
 
+    /// Long-poll claim: try once, and while nothing is claimable
+    /// and the wait budget remains, release the store lock, sleep
+    /// [`LONG_POLL_INTERVAL`], and try again. The lock is never held
+    /// while sleeping, so enqueues (and other requests) proceed while
+    /// a worker waits — a waiting claim must not stall the server.
+    /// A claim that arrives while the server starts draining answers
+    /// at once instead of waiting out its budget, so a shutdown is
+    /// never held up by a long-poll. Claims served after waiting
+    /// count as `long_poll_served`; claims that wait the whole budget
+    /// and get nothing count as `long_poll_timeouts`.
+    fn claim_with_wait(&self, req: Request) -> Response {
+        let (queue, visibility_timeout_secs, wait_secs, many, count) = match req {
+            Request::Claim {
+                queue,
+                visibility_timeout_secs,
+                wait_secs,
+            } => (queue, visibility_timeout_secs, wait_secs, false, 1),
+            Request::ClaimMany {
+                queue,
+                visibility_timeout_secs,
+                wait_secs,
+                count,
+            } => (queue, visibility_timeout_secs, wait_secs, true, count),
+            _ => unreachable!("claim_with_wait called with a non-claim request"),
+        };
+        if wait_secs > MAX_WAIT_SECS {
+            return Response::Error {
+                message: format!("wait_secs must be 0..={MAX_WAIT_SECS}"),
+            };
+        }
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        let mut waited = false;
+        loop {
+            let resp = {
+                let now = now_secs();
+                let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+                match self.store(&mut stores, &queue) {
+                    Ok(store) if many => match store.claim_many(now, visibility_timeout_secs, count)
+                    {
+                        Ok(tasks) => Response::ClaimedMany {
+                            queue: queue.clone(),
+                            tasks,
+                        },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Ok(store) => match store.claim(now, visibility_timeout_secs) {
+                        Ok(task) => Response::Claimed {
+                            queue: queue.clone(),
+                            task,
+                        },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            };
+            let served = match &resp {
+                Response::Claimed { task: Some(_), .. } => true,
+                Response::ClaimedMany { tasks, .. } => !tasks.is_empty(),
+                _ => false,
+            };
+            if served {
+                if waited {
+                    self.metrics.inc_long_poll_served();
+                }
+                return resp;
+            }
+            // A real error (bad queue name, journal failure) will not
+            // fix itself by waiting: answer at once.
+            if matches!(resp, Response::Error { .. }) {
+                return resp;
+            }
+            if self.is_draining() || Instant::now() >= deadline {
+                if !self.is_draining() {
+                    self.metrics.inc_long_poll_timeouts();
+                }
+                return resp;
+            }
+            waited = true;
+            std::thread::sleep(LONG_POLL_INTERVAL);
+        }
+    }
+
     /// The request handling itself, split out so [`handle`](Self::handle)
     /// can count every request — including ones that return early.
     fn dispatch(&self, req: Request) -> Response {
@@ -433,6 +529,18 @@ impl Server {
             return Response::Error {
                 message: "server is draining: no new work accepted".to_string(),
             };
+        }
+        // A claim that asks to wait is handled by the long-poll
+        // loop, which releases the store lock between checks — it
+        // must not run under the single lock the rest of dispatch
+        // holds for the whole request.
+        let wants_wait = match &req {
+            Request::Claim { wait_secs, .. }
+            | Request::ClaimMany { wait_secs, .. } => *wait_secs > 0,
+            _ => false,
+        };
+        if wants_wait {
+            return self.claim_with_wait(req);
         }
         let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         match req {
@@ -538,6 +646,7 @@ impl Server {
             Request::Claim {
                 queue,
                 visibility_timeout_secs,
+                ..
             } => match self.store(&mut stores, &queue) {
                 Ok(store) => match store.claim(now, visibility_timeout_secs) {
                     Ok(task) => Response::Claimed { queue, task },
@@ -553,6 +662,7 @@ impl Server {
                 queue,
                 visibility_timeout_secs,
                 count,
+                ..
             } => match self.store(&mut stores, &queue) {
                 Ok(store) => match store.claim_many(now, visibility_timeout_secs, count) {
                     Ok(tasks) => Response::ClaimedMany { queue, tasks },

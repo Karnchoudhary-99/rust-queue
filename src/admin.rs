@@ -221,6 +221,7 @@ mod tests {
         server.handle(Request::Claim {
             queue: "emails".into(),
             visibility_timeout_secs: 30,
+            wait_secs: 0,
         });
         server.handle(Request::Ack {
             queue: "nope".into(),
