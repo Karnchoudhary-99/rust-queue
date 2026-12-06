@@ -1080,9 +1080,10 @@ mod tests {
         assert_eq!(status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["state"], "Dead");
-        // A dead task cannot be failed again: it is not claimed.
+        // A dead task cannot be failed again: it left the live queue,
+        // so it is simply not found.
         let (status, _, _) = route("POST", "/queues/emails/tasks/t1/fail", "", &server);
-        assert_eq!(status, 409);
+        assert_eq!(status, 404);
         // With max_attempts 2 the first failure retries (Queued).
         let (status, _, _) = route(
             "POST",
