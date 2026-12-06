@@ -40,6 +40,23 @@
 //! - `GET /queues/<name>/tasks/<id>/result` — fetch a stored task
 //!   result (`null` when there is none).
 //!
+//! REST queue management:
+//!
+//! - `POST /queues/<name>/pause` / `/resume` — pause or resume a
+//!   queue (200 with `{"queue","paused":bool}`).
+//! - `POST /queues/<name>/rate-limit` — set or clear the intake rate
+//!   limit (`{"rate_limit": {"rate_per_sec":10,"burst":20}}` or
+//!   `{"rate_limit": null}`).
+//! - `POST /queues/<name>/tasks/<id>/priority` — change a queued
+//!   task's priority (`{"priority": "High"}`).
+//! - `GET /queues/<name>/dead` — list dead-lettered tasks.
+//! - `POST /queues/<name>/dead/<id>/requeue` — requeue a dead task
+//!   with a fresh retry budget.
+//! - `DELETE /queues/<name>/dead/<id>` — discard one dead task.
+//! - `DELETE /queues/<name>/dead` — purge all dead-lettered tasks.
+//! - `POST /queues/<name>/max-depth` — set or clear the live-task
+//!   cap (`{"max_depth": 100}` or `{"max_depth": null}`).
+//!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
 //! default) and put auth in front of it if it ever leaves the box.
@@ -353,6 +370,62 @@ fn rest_route(
     if segments.len() == 5 && segments[2] == "tasks" && segments[4] == "result" {
         return Some(match method {
             "GET" => rest_get_result(name, segments[3].as_str(), server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/pause` / `/resume` — pause or resume intake
+    // (POST).
+    if segments.len() == 3 && (segments[2] == "pause" || segments[2] == "resume") {
+        return Some(match method {
+            "POST" => rest_set_paused(name, segments[2] == "pause", server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/rate-limit` — set or clear the intake rate
+    // limit (POST).
+    if segments.len() == 3 && segments[2] == "rate-limit" {
+        return Some(match method {
+            "POST" => rest_set_rate_limit(name, body, server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/tasks/<id>/priority` — change a queued task's
+    // priority (POST).
+    if segments.len() == 5 && segments[2] == "tasks" && segments[4] == "priority" {
+        return Some(match method {
+            "POST" => rest_set_priority(name, segments[3].as_str(), body, server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/dead` — list dead-lettered tasks (GET) or purge
+    // them all (DELETE).
+    if segments.len() == 3 && segments[2] == "dead" {
+        return Some(match method {
+            "GET" => rest_list_dead(name, server),
+            "DELETE" => rest_purge_dead(name, server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/dead/<id>/requeue` — requeue one dead task
+    // (POST).
+    if segments.len() == 5 && segments[2] == "dead" && segments[4] == "requeue" {
+        return Some(match method {
+            "POST" => rest_requeue_dead(name, segments[3].as_str(), server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/dead/<id>` — discard one dead task (DELETE).
+    if segments.len() == 4 && segments[2] == "dead" {
+        return Some(match method {
+            "DELETE" => rest_discard_dead(name, segments[3].as_str(), server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/max-depth` — set or clear the live-task cap
+    // (POST).
+    if segments.len() == 3 && segments[2] == "max-depth" {
+        return Some(match method {
+            "POST" => rest_set_max_depth(name, body, server),
             _ => method_not_allowed(),
         });
     }
@@ -765,6 +838,239 @@ fn rest_enqueue_many(
             500,
             JSON,
             error_json("unexpected response from batch enqueue"),
+        ),
+    }
+}
+
+/// `POST /queues/<name>/pause` / `POST /queues/<name>/resume` —
+/// pause a queue (no task can be claimed while paused; enqueues
+/// still land) or resume it. Answers 200 with
+/// `{"queue","paused":bool}`. Pausing an unknown queue creates it
+/// (paused, empty), like the wire `set_paused` op.
+fn rest_set_paused(queue: &str, paused: bool, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::SetPaused {
+        queue: queue.to_string(),
+        paused,
+    }) {
+        Response::PausedSet { queue, paused } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "paused": paused}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (500, JSON, error_json("unexpected response from set paused")),
+    }
+}
+
+/// `POST /queues/<name>/rate-limit` — set or clear a queue's intake
+/// rate limit. Body: `{"rate_limit": {"rate_per_sec": 10.0,
+/// "burst": 20}}` to set, `{"rate_limit": null}` (or `{}`) to clear.
+/// Answers 200 with `{"queue","rate_limit": … or null}`; an invalid
+/// config (rate <= 0, non-finite, burst 0) is 400. The limit is
+/// durable in durable mode, like the wire `set_rate_limit` op.
+#[derive(Deserialize)]
+struct RateLimitBody {
+    #[serde(default)]
+    rate_limit: Option<crate::rate_limit::RateLimit>,
+}
+
+fn rest_set_rate_limit(
+    queue: &str,
+    body: Option<&serde_json::Value>,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    let limit = match body {
+        Some(b) => match serde_json::from_value::<RateLimitBody>(b.clone()) {
+            Ok(parsed) => parsed.rate_limit,
+            Err(_) => return (400, JSON, error_json("invalid rate-limit body")),
+        },
+        None => None,
+    };
+    match server.handle(Request::SetRateLimit {
+        queue: queue.to_string(),
+        rate_limit: limit,
+    }) {
+        Response::RateLimitSet { queue, rate_limit } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "rate_limit": rate_limit}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from set rate-limit"),
+        ),
+    }
+}
+
+/// `POST /queues/<name>/tasks/<id>/priority` — change a queued
+/// task's priority. Body: `{"priority": "High"}` (required, one of
+/// `Low`/`Normal`/`High`/`Critical`). Answers 200 with
+/// `{"queue","id","priority","old_priority"}`; an unknown id is 404,
+/// a claimed task is 409 (only queued tasks can be reprioritized).
+fn rest_set_priority(
+    queue: &str,
+    id: &str,
+    body: Option<&serde_json::Value>,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    let priority = body.and_then(|b| {
+        b.get("priority")
+            .and_then(|v| serde_json::from_value::<Priority>(v.clone()).ok())
+    });
+    let Some(priority) = priority else {
+        return (400, JSON, error_json("priority is required"));
+    };
+    match server.handle(Request::SetPriority {
+        queue: queue.to_string(),
+        id: id.to_string(),
+        priority,
+    }) {
+        Response::PrioritySet {
+            queue,
+            id,
+            priority,
+            old_priority,
+        } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "id": id, "priority": priority, "old_priority": old_priority}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from set priority"),
+        ),
+    }
+}
+
+/// `GET /queues/<name>/dead` — list dead-lettered tasks, oldest
+/// first. Answers 200 with `{"queue","tasks":[…]}`; an unknown queue
+/// lists empty.
+fn rest_list_dead(name: &str, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::ListDead {
+        queue: name.to_string(),
+    }) {
+        Response::DeadTasks { queue, tasks } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "tasks": tasks}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (500, JSON, error_json("unexpected response from list dead")),
+    }
+}
+
+/// `POST /queues/<name>/dead/<id>/requeue` — requeue a dead-lettered
+/// task with a fresh retry budget. Answers 200 with
+/// `{"queue","id"}`; an unknown id is 404, a live task with that id
+/// is 409 (it exists, it just is not dead-lettered).
+fn rest_requeue_dead(name: &str, id: &str, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::RequeueDead {
+        queue: name.to_string(),
+        id: id.to_string(),
+    }) {
+        Response::DeadRequeued { queue, id } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "id": id}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from requeue dead"),
+        ),
+    }
+}
+
+/// `DELETE /queues/<name>/dead/<id>` — discard one dead-lettered
+/// task permanently. Answers 200 with `{"queue","id"}`; an unknown
+/// id is 404.
+fn rest_discard_dead(name: &str, id: &str, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::DiscardDead {
+        queue: name.to_string(),
+        id: id.to_string(),
+    }) {
+        Response::DeadDiscarded { queue, id } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "id": id}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from discard dead"),
+        ),
+    }
+}
+
+/// `DELETE /queues/<name>/dead` — drop every dead-lettered task.
+/// Answers 200 with `{"queue","count"}`. Irreversible, like the
+/// wire `purge_dead` op.
+fn rest_purge_dead(name: &str, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::PurgeDead {
+        queue: name.to_string(),
+    }) {
+        Response::DeadPurged { queue, count } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "count": count}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (500, JSON, error_json("unexpected response from purge dead")),
+    }
+}
+
+/// `POST /queues/<name>/max-depth` — set or clear a queue's
+/// live-task cap. Body: `{"max_depth": 100}` to set, `{"max_depth":
+/// null}` (or `{}`) to clear. Answers 200 with
+/// `{"queue","max_depth": … or null}`. Enqueues past the cap are
+/// rejected with 429; the cap is durable in durable mode, like the
+/// wire `set_max_depth` op.
+#[derive(Deserialize)]
+struct MaxDepthBody {
+    #[serde(default)]
+    max_depth: Option<usize>,
+}
+
+fn rest_set_max_depth(
+    queue: &str,
+    body: Option<&serde_json::Value>,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    let max_depth = match body {
+        Some(b) => match serde_json::from_value::<MaxDepthBody>(b.clone()) {
+            Ok(parsed) => parsed.max_depth,
+            Err(_) => return (400, JSON, error_json("invalid max-depth body")),
+        },
+        None => None,
+    };
+    match server.handle(Request::SetMaxDepth {
+        queue: queue.to_string(),
+        max_depth,
+    }) {
+        Response::MaxDepthSet { queue, max_depth } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "max_depth": max_depth}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from set max-depth"),
         ),
     }
 }
@@ -1464,6 +1770,331 @@ mod tests {
         );
         let (status, _) = http(addr, &req);
         assert_eq!(status, 413);
+    }
+
+    #[test]
+    fn rest_pause_and_resume() {
+        let server = Server::in_memory();
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t1","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        // Pause: claims return nothing, the task stays queued.
+        let (status, _, body) = route("POST", "/queues/emails/pause", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["paused"], true);
+        let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["task"].is_null());
+        // Resume: the claim works again.
+        let (status, _, body) = route("POST", "/queues/emails/resume", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["paused"], false);
+        let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["task"]["task"]["id"], "t1");
+        // Wrong method on the pause shape is 405.
+        let (status, _, _) = route("GET", "/queues/emails/pause", "", &server);
+        assert_eq!(status, 405);
+    }
+
+    #[test]
+    fn rest_rate_limit_set_clear_and_reject() {
+        let server = Server::in_memory();
+        // Set a limit: the second enqueue in the same second is
+        // rate-limited (429) once the burst of 1 is spent.
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/rate-limit",
+            r#"{"rate_limit": {"rate_per_sec": 1.0, "burst": 1}}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["rate_limit"]["rate_per_sec"], 1.0);
+        assert_eq!(parsed["rate_limit"]["burst"], 1);
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t1","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t2","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 429);
+        assert!(body.contains("rate-limited"));
+        // Clear the limit: enqueues flow again.
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/rate-limit",
+            r#"{"rate_limit": null}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["rate_limit"].is_null());
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t2","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        // Invalid configs are 400 (zero rate, zero burst).
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/rate-limit",
+            r#"{"rate_limit": {"rate_per_sec": 0.0, "burst": 1}}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/rate-limit",
+            r#"{"rate_limit": {"rate_per_sec": 1.0, "burst": 0}}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn rest_set_priority_moves_task_to_the_front() {
+        let server = Server::in_memory();
+        for id in ["t1", "t2"] {
+            let body = format!(r#"{{"id":"{id}","payload":{{}}}}"#);
+            let (status, _, _) = route("POST", "/queues/emails/tasks", &body, &server);
+            assert_eq!(status, 201);
+        }
+        // Bump t2 to Critical: it claims first.
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/tasks/t2/priority",
+            r#"{"priority": "Critical"}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["priority"], "Critical");
+        assert_eq!(parsed["old_priority"], "Normal");
+        let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["task"]["task"]["id"], "t2");
+        // A claimed task cannot be reprioritized (409).
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks/t2/priority",
+            r#"{"priority": "Low"}"#,
+            &server,
+        );
+        assert_eq!(status, 409);
+        // Unknown id is 404; missing/invalid priority is 400.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks/nope/priority",
+            r#"{"priority": "High"}"#,
+            &server,
+        );
+        assert_eq!(status, 404);
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks/t1/priority",
+            r#"{"priority": "Urgent"}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
+        let (status, _, _) = route("POST", "/queues/emails/tasks/t1/priority", r#"{}"#, &server);
+        assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn rest_dead_letter_endpoints() {
+        let server = Server::in_memory();
+        // Two tasks that dead-letter on first failure.
+        for id in ["d1", "d2"] {
+            let body = format!(r#"{{"id":"{id}","payload":{{}},"max_attempts":1}}"#);
+            let (status, _, _) = route("POST", "/queues/emails/tasks", &body, &server);
+            assert_eq!(status, 201);
+            let (status, _, _) = route("POST", "/queues/emails/claim", "", &server);
+            assert_eq!(status, 200);
+            let (status, _, _) = route(
+                "POST",
+                &format!("/queues/emails/tasks/{id}/fail"),
+                "",
+                &server,
+            );
+            assert_eq!(status, 200);
+        }
+        // List dead: both, oldest first.
+        let (status, _, body) = route("GET", "/queues/emails/dead", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["tasks"][0]["id"], "d1");
+        // Requeue d1: it is queued again with attempts reset.
+        let (status, _, _) = route("POST", "/queues/emails/dead/d1/requeue", "", &server);
+        assert_eq!(status, 200);
+        let (status, _, body) = route("GET", "/queues/emails/tasks/d1", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["state"], "Queued");
+        assert_eq!(parsed["attempts"], 0);
+        let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["task"]["task"]["id"], "d1");
+        // Requeueing a live task is a 409: the id exists, it just is
+        // not dead-lettered. (An id that never existed is 404.)
+        let (status, _, _) = route("POST", "/queues/emails/dead/d1/requeue", "", &server);
+        assert_eq!(status, 409);
+        let (status, _, _) = route("POST", "/queues/emails/dead/nope/requeue", "", &server);
+        assert_eq!(status, 404);
+        let (status, _, body) = route("DELETE", "/queues/emails/dead/d2", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["id"], "d2");
+        // The dead list is empty now; purging it drops 0.
+        let (status, _, body) = route("DELETE", "/queues/emails/dead", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["count"], 0);
+        // Wrong methods are 405.
+        let (status, _, _) = route("POST", "/queues/emails/dead", "", &server);
+        assert_eq!(status, 405);
+        let (status, _, _) = route("GET", "/queues/emails/dead/d1", "", &server);
+        assert_eq!(status, 405);
+    }
+
+    #[test]
+    fn rest_max_depth_caps_enqueues() {
+        let server = Server::in_memory();
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/max-depth",
+            r#"{"max_depth": 1}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["max_depth"], 1);
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t1","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        // The second enqueue hits the cap: 429.
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t2","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 429);
+        assert!(body.contains("is full"));
+        // Clear the cap: enqueues flow again.
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/max-depth",
+            r#"{"max_depth": null}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["max_depth"].is_null());
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t2","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        // A non-number body is 400.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/max-depth",
+            r#"{"max_depth": "many"}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn rest_queue_mgmt_flow_over_a_real_socket() {
+        use std::io::Read;
+        let server = seeded_server();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || serve_admin(listener, server).expect("serve"));
+
+        fn http(addr: std::net::SocketAddr, req: &str) -> (u16, String) {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream.write_all(req.as_bytes()).expect("write");
+            let mut out = String::new();
+            stream.read_to_string(&mut out).expect("read");
+            let (head, body) = out.split_once("\r\n\r\n").expect("head/body split");
+            let status: u16 = head
+                .split_whitespace()
+                .nth(1)
+                .expect("status")
+                .parse()
+                .expect("status number");
+            (status, body.to_string())
+        }
+
+        fn post(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            http(addr, &req)
+        }
+
+        // Pause the seeded queue, verify claims stop, resume, verify
+        // they work — all over real HTTP.
+        let (status, _) = post(addr, "/queues/emails/pause", "");
+        assert_eq!(status, 200);
+        let (status, resp) = http(addr, "GET /queues HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(status, 200);
+        assert!(resp.contains(r#""paused":true"#));
+        let (status, resp) = post(addr, "/queues/emails/claim", "");
+        assert_eq!(status, 200);
+        assert!(resp.contains(r#""task":null"#));
+        let (status, _) = post(addr, "/queues/emails/resume", "");
+        assert_eq!(status, 200);
+        // Set a rate limit and a max depth, then clear both.
+        let (status, resp) = post(
+            addr,
+            "/queues/emails/rate-limit",
+            r#"{"rate_limit": {"rate_per_sec": 5.0, "burst": 10}}"#,
+        );
+        assert_eq!(status, 200);
+        assert!(resp.contains(r#""rate_per_sec":5.0"#));
+        let (status, resp) = post(addr, "/queues/emails/max-depth", r#"{"max_depth": 50}"#);
+        assert_eq!(status, 200);
+        assert!(resp.contains(r#""max_depth":50"#));
+        let (status, _) = post(addr, "/queues/emails/rate-limit", r#"{"rate_limit": null}"#);
+        assert_eq!(status, 200);
+        let (status, _) = post(addr, "/queues/emails/max-depth", r#"{"max_depth": null}"#);
+        assert_eq!(status, 200);
+        // Dead-letter list over HTTP is empty for the seeded queue.
+        let (status, resp) = http(addr, "GET /queues/emails/dead HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(status, 200);
+        assert!(resp.contains(r#""tasks":[]"#));
     }
 
     #[test]
