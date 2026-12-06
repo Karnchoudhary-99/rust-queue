@@ -89,6 +89,7 @@ fn enqueue_claim_ack_round_trip() {
     // High priority is claimed first even though it was enqueued second.
     let claimed = client.request(&Request::Claim {
         queue: "emails".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     let claimed_id = match claimed {
@@ -124,9 +125,142 @@ fn claim_empty_queue_returns_none() {
     let mut client = Client::connect(&addr);
     let resp = client.request(&Request::Claim {
         queue: "empty".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     assert!(matches!(resp, Response::Claimed { task: None, .. }));
+}
+
+#[test]
+fn long_poll_claim_returns_task_enqueued_mid_wait() {
+    let server = Server::in_memory();
+    let metrics = server.metrics();
+    let addr = start_server(server);
+    let start = std::time::Instant::now();
+    // The claim runs on its own connection: it blocks server-side
+    // while the producer enqueues on another connection.
+    let waiter = thread::spawn(move || {
+        let mut client = Client::connect(&addr);
+        client.request(&Request::Claim {
+            queue: "jobs".into(),
+            wait_secs: 5,
+            visibility_timeout_secs: 30,
+        })
+    });
+    thread::sleep(Duration::from_millis(600));
+    let mut producer = Client::connect(&addr);
+    assert!(matches!(
+        producer.request(&Request::Enqueue {
+            queue: "jobs".into(),
+            task: task("late"),
+            delay_secs: 0,
+            ttl_secs: 0,
+        }),
+        Response::Enqueued { .. }
+    ));
+    match waiter.join().expect("waiter thread") {
+        Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "late"),
+        other => panic!("unexpected claim response: {other:?}"),
+    }
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_millis(500), "waited {waited:?}");
+    assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+    assert_eq!(metrics.snapshot().long_poll_served, 1);
+    assert_eq!(metrics.snapshot().long_poll_timeouts, 0);
+}
+
+#[test]
+fn long_poll_claim_times_out_empty() {
+    let server = Server::in_memory();
+    let metrics = server.metrics();
+    let addr = start_server(server);
+    let mut client = Client::connect(&addr);
+    let start = std::time::Instant::now();
+    let resp = client.request(&Request::Claim {
+        queue: "empty".into(),
+        wait_secs: 2,
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(resp, Response::Claimed { task: None, .. }));
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(metrics.snapshot().long_poll_served, 0);
+    assert_eq!(metrics.snapshot().long_poll_timeouts, 1);
+}
+
+#[test]
+fn long_poll_claim_many_waits_for_first_task() {
+    let server = Server::in_memory();
+    let addr = start_server(server);
+    let waiter = thread::spawn(move || {
+        let mut client = Client::connect(&addr);
+        client.request(&Request::ClaimMany {
+            queue: "jobs".into(),
+            wait_secs: 5,
+            visibility_timeout_secs: 30,
+            count: 3,
+        })
+    });
+    thread::sleep(Duration::from_millis(600));
+    let mut producer = Client::connect(&addr);
+    assert!(matches!(
+        producer.request(&Request::Enqueue {
+            queue: "jobs".into(),
+            task: task("only"),
+            delay_secs: 0,
+            ttl_secs: 0,
+        }),
+        Response::Enqueued { .. }
+    ));
+    match waiter.join().expect("waiter thread") {
+        Response::ClaimedMany { tasks, .. } => {
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].task.id, "only");
+        }
+        other => panic!("unexpected claim response: {other:?}"),
+    }
+}
+
+#[test]
+fn long_poll_claim_returns_immediately_when_task_ready() {
+    let server = Server::in_memory();
+    let metrics = server.metrics();
+    let addr = start_server(server);
+    let mut client = Client::connect(&addr);
+    assert!(matches!(
+        client.request(&Request::Enqueue {
+            queue: "jobs".into(),
+            task: task("ready"),
+            delay_secs: 0,
+            ttl_secs: 0,
+        }),
+        Response::Enqueued { .. }
+    ));
+    let start = std::time::Instant::now();
+    let resp = client.request(&Request::Claim {
+        queue: "jobs".into(),
+        wait_secs: 5,
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(resp, Response::Claimed { task: Some(_), .. }));
+    // No waiting happened: the answer came back at once, and the
+    // served-after-waiting counter stayed at zero.
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(metrics.snapshot().long_poll_served, 0);
+}
+
+#[test]
+fn wait_secs_above_cap_is_an_error() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let resp = client.request(&Request::Claim {
+        queue: "q".into(),
+        wait_secs: 21,
+        visibility_timeout_secs: 30,
+    });
+    match resp {
+        Response::Error { message } => assert!(message.contains("wait_secs"), "{message}"),
+        other => panic!("unexpected response: {other:?}"),
+    }
 }
 
 #[test]
@@ -172,6 +306,7 @@ fn fail_retries_then_dead_letters() {
     });
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
@@ -227,6 +362,7 @@ fn queues_are_isolated() {
     });
     let claimed = client.request(&Request::Claim {
         queue: "a".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     match claimed {
@@ -378,6 +514,7 @@ fn durable_server_survives_kill_and_restart() {
         let mut client = Client::connect(&addr);
         let claimed = client.request(&Request::Claim {
             queue: "jobs".into(),
+            wait_secs: 0,
             visibility_timeout_secs: 30,
         });
         match claimed {
@@ -403,6 +540,7 @@ fn delayed_task_is_not_claimable_until_its_time() {
     });
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     assert!(matches!(claimed, Response::Claimed { task: None, .. }));
@@ -428,12 +566,14 @@ fn delayed_task_is_not_claimable_until_its_time() {
     });
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     assert!(matches!(claimed, Response::Claimed { task: None, .. }));
     std::thread::sleep(std::time::Duration::from_millis(2300));
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     match claimed {
@@ -522,6 +662,7 @@ fn schedule_fires_recurring_tasks_and_cancel_stops_it() {
     // Fired tasks trace back to the schedule.
     let claimed = client.request(&Request::Claim {
         queue: "ticks".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     match claimed {
@@ -633,6 +774,7 @@ fn server_metrics_count_handled_requests() {
     assert!(matches!(
         server.handle(Request::Claim {
             queue: "q".into(),
+            wait_secs: 0,
             visibility_timeout_secs: 30,
         }),
         Response::Claimed { task: Some(_), .. }
@@ -652,6 +794,7 @@ fn server_metrics_count_handled_requests() {
     // Claim + ack t2.
     let claimed = server.handle(Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     let claimed_id = match claimed {
@@ -800,6 +943,7 @@ fn dead_letter(client: &mut Client, id: &str) {
     });
     let claimed = client.request(&Request::Claim {
         queue: "jobs".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     let claimed_id = match claimed {
@@ -855,6 +999,7 @@ fn dead_letter_admin_over_tcp() {
     assert!(matches!(requeued, Response::DeadRequeued { id, .. } if id == "flaky"));
     let claimed = client.request(&Request::Claim {
         queue: "jobs".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
@@ -961,6 +1106,7 @@ fn enqueue_many_and_claim_many_round_trip() {
     );
     let resp = client.request(&Request::ClaimMany {
         queue: "jobs".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
         count: 2,
     });
@@ -1020,6 +1166,7 @@ fn expired_task_is_never_claimable_and_expire_drops_it() {
     });
     let resp = client.request(&Request::Claim {
         queue: "jobs".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     match resp {
@@ -1054,6 +1201,7 @@ fn ttl_secs_on_enqueue_expires_task_in_real_time() {
     // Claimable right away: the TTL has not passed yet.
     let resp = client.request(&Request::Claim {
         queue: "jobs".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     assert!(matches!(resp, Response::Claimed { task: Some(_), .. }));
@@ -1067,6 +1215,7 @@ fn ttl_secs_on_enqueue_expires_task_in_real_time() {
     std::thread::sleep(std::time::Duration::from_millis(1200));
     let resp = client.request(&Request::Claim {
         queue: "jobs".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     assert!(matches!(resp, Response::Claimed { task: None, .. }));
@@ -1133,6 +1282,7 @@ fn dependency_chain_over_tcp() {
     // Only the dependency is claimable.
     match client.request(&Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     }) {
         Response::Claimed {
@@ -1143,6 +1293,7 @@ fn dependency_chain_over_tcp() {
     }
     match client.request(&Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     }) {
         Response::Claimed { task: None, .. } => {}
@@ -1159,6 +1310,7 @@ fn dependency_chain_over_tcp() {
     // The ack unblocks the dependent.
     match client.request(&Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     }) {
         Response::Claimed {
@@ -1219,6 +1371,7 @@ fn enqueue_many_chain_over_tcp() {
     for expected in ["extract", "transform", "load"] {
         match client.request(&Request::Claim {
             queue: "q".into(),
+            wait_secs: 0,
             visibility_timeout_secs: 30,
         }) {
             Response::Claimed {
@@ -1252,6 +1405,7 @@ fn shutdown_rejects_new_work_but_allows_ack_and_status() {
     });
     let claimed = client.request(&Request::Claim {
         queue: "emails".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
@@ -1271,6 +1425,7 @@ fn shutdown_rejects_new_work_but_allows_ack_and_status() {
     assert!(matches!(rejected, Response::Error { message } if message.contains("draining")));
     let rejected = client.request(&Request::Claim {
         queue: "emails".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     assert!(matches!(rejected, Response::Error { message } if message.contains("draining")));
@@ -1351,6 +1506,7 @@ fn serve_waits_for_claimed_tasks_before_exiting() {
     });
     let claimed = client.request(&Request::Claim {
         queue: "emails".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
@@ -1399,6 +1555,7 @@ fn serve_exits_on_drain_timeout_with_claimed_task() {
     });
     let claimed = client.request(&Request::Claim {
         queue: "emails".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
@@ -1556,6 +1713,7 @@ fn server_metrics_count_aged_claims() {
     // The aged Low task is claimed first, at effective High.
     let claimed = server.handle(Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     match claimed {
@@ -1568,6 +1726,7 @@ fn server_metrics_count_aged_claims() {
     // The fresh High claim is not aged.
     let claimed = server.handle(Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     match claimed {
@@ -1606,6 +1765,7 @@ fn get_result_and_status_see_durable_state_after_restart() {
     assert!(matches!(
         server.handle(Request::Claim {
             queue: "reports".into(),
+            wait_secs: 0,
             visibility_timeout_secs: 30,
         }),
         Response::Claimed { task: Some(_), .. }
@@ -1684,6 +1844,7 @@ fn extend_claim_renews_lease_over_tcp() {
     });
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     let first_deadline = match claimed {
@@ -1707,6 +1868,7 @@ fn extend_claim_renews_lease_over_tcp() {
     assert!(matches!(
         client.request(&Request::Claim {
             queue: "q".into(),
+            wait_secs: 0,
             visibility_timeout_secs: 30,
         }),
         Response::Claimed { task: None, .. }
@@ -1738,6 +1900,7 @@ fn extend_claim_renews_lease_over_tcp() {
     });
     client.request(&Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     assert!(matches!(
@@ -1771,6 +1934,7 @@ fn pause_blocks_claims_over_the_wire() {
     assert!(matches!(
         client.request(&Request::Claim {
             queue: "emails".into(),
+            wait_secs: 0,
             visibility_timeout_secs: 30,
         }),
         Response::Claimed { task: None, .. }
@@ -1802,6 +1966,7 @@ fn pause_blocks_claims_over_the_wire() {
     ));
     match client.request(&Request::Claim {
         queue: "emails".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     }) {
         Response::Claimed {
@@ -1846,6 +2011,7 @@ fn ack_many_and_fail_many_over_the_wire() {
     }
     let claimed = client.request(&Request::ClaimMany {
         queue: "emails".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
         count: 3,
     });
@@ -1903,6 +2069,7 @@ fn batch_ack_and_fail_stay_available_while_draining() {
     });
     server.handle(Request::ClaimMany {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
         count: 2,
     });
@@ -1947,6 +2114,7 @@ fn list_tasks_over_tcp_filters_and_paginates() {
     assert!(matches!(
         client.request(&Request::Claim {
             queue: "q".into(),
+            wait_secs: 0,
             visibility_timeout_secs: 30,
         }),
         Response::Claimed { task: Some(_), .. }
@@ -2033,6 +2201,7 @@ fn get_task_over_tcp_finds_live_and_dead_but_not_acked() {
     assert!(matches!(
         client.request(&Request::Claim {
             queue: "q".into(),
+            wait_secs: 0,
             visibility_timeout_secs: 30,
         }),
         Response::Claimed { task: Some(_), .. }
@@ -2085,6 +2254,7 @@ fn get_task_over_tcp_finds_live_and_dead_but_not_acked() {
     loop {
         let claimed = match client.request(&Request::Claim {
             queue: "q".into(),
+            wait_secs: 0,
             visibility_timeout_secs: 30,
         }) {
             Response::Claimed { task: Some(c), .. } => c.task.id,
@@ -2206,6 +2376,7 @@ fn queue_stats_over_tcp_reports_depth_totals_and_timing() {
     // Claim t1 and ack it: one wait sample and one processing sample.
     let claimed = match client.request(&Request::Claim {
         queue: "jobs".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     }) {
         Response::Claimed {
@@ -2474,6 +2645,7 @@ fn schedule_firings_are_rate_limited_and_stamped() {
     // The fired task carries a real firing time, not 0.
     let claimed = client.request(&Request::Claim {
         queue: "ticks".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     match claimed {
@@ -2517,6 +2689,7 @@ fn set_priority_reorders_claims_over_tcp() {
     }
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
+        wait_secs: 0,
         visibility_timeout_secs: 30,
     });
     let claimed_id = match claimed {
