@@ -17,7 +17,7 @@
 //! with a clean connection.
 use crate::aging::AgingConfig;
 use crate::protocol::{decode_response, encode_request, Request, Response, MAX_LINE_BYTES};
-use crate::queue::{BatchAcked, BatchFailed, ClaimedTask};
+use crate::queue::{BatchAcked, BatchFailed, BatchImported, ClaimedTask};
 use crate::rate_limit::RateLimit;
 use crate::stats::QueueStats;
 use crate::task::{Priority, Task, TaskState};
@@ -655,6 +655,57 @@ impl Client {
             Response::TaskList { tasks, total, .. } => Ok((tasks, total)),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "task_list",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Export `queue` for backup or migration: every task, live and
+    /// dead-lettered, oldest first, paginated by `limit`/`offset`.
+    /// Returns `(page, total)`. An unknown queue dumps empty (the
+    /// server does not create it). Concatenate the pages to get the
+    /// whole dump — a JSON array of tasks, which is exactly what
+    /// [`Client::import`] reads back.
+    pub fn dump(
+        &mut self,
+        queue: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Task>, usize), ClientError> {
+        let req = Request::Dump {
+            queue: queue.to_string(),
+            limit,
+            offset,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Dumped { tasks, total, .. } => Ok((tasks, total)),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "dumped",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Restore tasks previously exported by [`Client::dump`] (or
+    /// built the same way) into `queue`, creating it if needed.
+    /// Returns `(imported, skipped)`: the ids that landed, in input
+    /// order, and the ids skipped with the server's reason for each.
+    /// A batch with every task skipped is a normal response with an
+    /// empty `imported`, not an error.
+    pub fn import(&mut self, queue: &str, tasks: Vec<Task>) -> Result<BatchImported, ClientError> {
+        let req = Request::Import {
+            queue: queue.to_string(),
+            tasks,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Imported {
+                imported, skipped, ..
+            } => Ok((
+                imported,
+                skipped.into_iter().map(|e| (e.id, e.message)).collect(),
+            )),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "imported",
                 got: Box::new(other),
             }),
         }

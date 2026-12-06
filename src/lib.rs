@@ -29,8 +29,8 @@ pub use metrics::{Metrics, MetricsSnapshot};
 pub use persist::{Journal, PersistentQueue, Record, Replay, Snapshot};
 pub use protocol::{BatchError, FailedOutcome, Request, Response, MAX_WAIT_SECS};
 pub use queue::{
-    BatchAcked, BatchErrors, BatchFailed, ClaimedTask, EnqueueOutcome, Queue, QueueError,
-    MAX_CLAIM_EXTENSION_SECS,
+    BatchAcked, BatchErrors, BatchFailed, BatchImported, ClaimedTask, EnqueueOutcome,
+    ImportOutcome, Queue, QueueError, MAX_CLAIM_EXTENSION_SECS,
 };
 pub use rate_limit::{RateLimit, RateLimiter};
 pub use result::{TaskResult, MAX_STORED_RESULTS};

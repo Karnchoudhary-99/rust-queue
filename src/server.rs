@@ -55,6 +55,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::Ping => "ping",
         Request::Enqueue { .. } => "enqueue",
         Request::EnqueueMany { .. } => "enqueue_many",
+        Request::Import { .. } => "import",
         Request::Claim { .. } => "claim",
         Request::ClaimMany { .. } => "claim_many",
         Request::Expire { .. } => "expire",
@@ -64,6 +65,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::ListTasks { .. } => "list_tasks",
         Request::GetTask { .. } => "get_task",
         Request::QueueStats { .. } => "queue_stats",
+        Request::Dump { .. } => "dump",
         Request::Fail { .. } => "fail",
         Request::FailMany { .. } => "fail_many",
         Request::ExtendClaim { .. } => "extend_claim",
@@ -522,6 +524,7 @@ impl Server {
                 req,
                 Request::Enqueue { .. }
                     | Request::EnqueueMany { .. }
+                    | Request::Import { .. }
                     | Request::Claim { .. }
                     | Request::ClaimMany { .. }
                     | Request::Schedule { .. }
@@ -639,6 +642,46 @@ impl Server {
                                 message: e.to_string(),
                             }
                         }
+                    }
+                }
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            },
+            Request::Import { queue, mut tasks } => match self.store(&mut stores, &queue) {
+                Ok(store) => {
+                    // Like a fresh enqueue, the server stamps the
+                    // creation time when the client left it unset —
+                    // a dump from a queue with no clock must not
+                    // come back looking infinitely old to aging.
+                    // The queue field is re-stamped by the import
+                    // itself, so tasks keep their original ids.
+                    for task in &mut tasks {
+                        if task.created_at == 0 {
+                            task.created_at = now;
+                        }
+                    }
+                    match store.import_tasks(tasks, now) {
+                        Ok(outcome) => {
+                            self.metrics.add_imported(outcome.imported.len() as u64);
+                            self.metrics
+                                .add_import_skipped(outcome.skipped.len() as u64);
+                            Response::Imported {
+                                queue,
+                                imported: outcome.imported,
+                                skipped: outcome
+                                    .skipped
+                                    .into_iter()
+                                    .map(|(id, message)| crate::protocol::BatchError {
+                                        id,
+                                        message,
+                                    })
+                                    .collect(),
+                            }
+                        }
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
                     }
                 }
                 Err(e) => Response::Error {
@@ -1010,6 +1053,38 @@ impl Server {
                     Ok(None) => Response::QueueStats {
                         queue: queue.clone(),
                         stats: QueueStats::empty(&queue),
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Request::Dump {
+                queue,
+                limit,
+                offset,
+            } => {
+                // Read-only like list_tasks: never creates the queue,
+                // but loads one that exists on disk so the dump is
+                // real, and stays available while draining — an
+                // operator backing up a draining queue is exactly
+                // when this is needed. Pagination is list_tasks with
+                // no state filter: same oldest-first order, same
+                // total, so the pages concatenate into the full
+                // dump.
+                match self.store_if_exists(&mut stores, &queue) {
+                    Ok(Some(store)) => {
+                        let (tasks, total) = store.list_tasks(None, limit, offset);
+                        Response::Dumped {
+                            queue,
+                            tasks,
+                            total,
+                        }
+                    }
+                    Ok(None) => Response::Dumped {
+                        queue,
+                        tasks: vec![],
+                        total: 0,
                     },
                     Err(e) => Response::Error {
                         message: e.to_string(),

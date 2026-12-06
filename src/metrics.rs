@@ -49,6 +49,13 @@ pub struct Metrics {
     /// Long-poll claims that waited the full `wait_secs` and got
     /// nothing.
     long_poll_timeouts: AtomicU64,
+    /// Tasks restored by a dump import (see
+    /// [`Queue::import_tasks`](crate::queue::Queue::import_tasks)).
+    imported: AtomicU64,
+    /// Tasks skipped by a dump import (duplicates, expired tasks,
+    /// unknown dependencies, cycles, over-cap — see
+    /// [`Queue::import_tasks`](crate::queue::Queue::import_tasks)).
+    import_skipped: AtomicU64,
     errors: AtomicU64,
 }
 
@@ -132,6 +139,16 @@ impl Metrics {
     pub fn inc_long_poll_timeouts(&self) {
         self.long_poll_timeouts.fetch_add(1, Ordering::Relaxed);
     }
+    /// Tasks restored by a dump import. Counts tasks, not import
+    /// calls — one import of 50 tasks adds 50.
+    pub fn add_imported(&self, n: u64) {
+        self.imported.fetch_add(n, Ordering::Relaxed);
+    }
+    /// Tasks skipped by a dump import. Counts tasks, not import
+    /// calls, like [`Metrics::add_imported`].
+    pub fn add_import_skipped(&self, n: u64) {
+        self.import_skipped.fetch_add(n, Ordering::Relaxed);
+    }
     pub fn inc_errors(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -157,6 +174,8 @@ impl Metrics {
             priority_changes: self.priority_changes.load(Ordering::Relaxed),
             long_poll_served: self.long_poll_served.load(Ordering::Relaxed),
             long_poll_timeouts: self.long_poll_timeouts.load(Ordering::Relaxed),
+            imported: self.imported.load(Ordering::Relaxed),
+            import_skipped: self.import_skipped.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
@@ -200,6 +219,10 @@ pub struct MetricsSnapshot {
     /// Long-poll claims that waited the full `wait_secs` and got
     /// nothing.
     pub long_poll_timeouts: u64,
+    /// Tasks restored by a dump import.
+    pub imported: u64,
+    /// Tasks skipped by a dump import.
+    pub import_skipped: u64,
     pub errors: u64,
 }
 
@@ -287,6 +310,16 @@ impl MetricsSnapshot {
                 "rust_queue_long_poll_timeouts_total",
                 self.long_poll_timeouts,
                 "Long-poll claims that waited the full wait_secs and got nothing.",
+            ),
+            (
+                "rust_queue_imported_total",
+                self.imported,
+                "Tasks restored by a dump import.",
+            ),
+            (
+                "rust_queue_import_skipped_total",
+                self.import_skipped,
+                "Tasks skipped by a dump import.",
             ),
             (
                 "rust_queue_errors_total",

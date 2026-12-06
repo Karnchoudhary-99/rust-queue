@@ -68,6 +68,8 @@ Counters (all `rust_queue_*_total`):
 | `priority_changes` | Task reprioritizations granted (`rust_queue_priority_changes_total`). See [reprioritize.md](reprioritize.md). |
 | `long_poll_served` | Long-poll claims that waited and were served a task (`rust_queue_long_poll_served_total`). A claim that finds a task on the first try does not count. See [long-polling.md](long-polling.md). |
 | `long_poll_timeouts` | Long-poll claims that waited the full `wait_secs` and got nothing (`rust_queue_long_poll_timeouts_total`). See [long-polling.md](long-polling.md). |
+| `imported` | Tasks restored by a dump import (`rust_queue_imported_total`). Counts tasks, not import calls — one import of 50 tasks adds 50. See [dump-restore.md](dump-restore.md). |
+| `import_skipped` | Tasks skipped by a dump import (`rust_queue_import_skipped_total`). Counts tasks, not import calls, like `imported`. See [dump-restore.md](dump-restore.md). |
 | `errors` | Requests answered with an `error` response. |
 
 Gauges, one set per loaded queue: `rust_queue_queued`,

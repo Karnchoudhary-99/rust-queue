@@ -154,6 +154,23 @@ pub trait QueueStore: Send {
     /// acked). Read-only.
     fn get_task(&self, id: &str) -> Option<Task>;
 
+    /// Export every task in the queue — live and dead-lettered,
+    /// oldest first (see [`Queue::dump`](crate::queue::Queue::dump)).
+    /// Read-only: nothing is journaled, so dumping is free in
+    /// durable mode too.
+    fn dump(&self) -> Vec<Task>;
+
+    /// Restore tasks from a dump (see
+    /// [`Queue::import_tasks`](crate::queue::Queue::import_tasks)):
+    /// the ids that landed and the ids skipped with a reason.
+    /// Durable backends journal the landing set, so it survives a
+    /// restart. New work, so the server rejects it while draining.
+    fn import_tasks(
+        &mut self,
+        tasks: Vec<Task>,
+        now: u64,
+    ) -> Result<crate::queue::ImportOutcome, StoreError>;
+
     /// Point-in-time statistics for the queue (see
     /// [`Queue::stats`](crate::queue::Queue::stats)): live depth,
     /// lifetime totals, and wait / processing timing. Read-only.
@@ -327,6 +344,18 @@ impl QueueStore for Queue {
         Queue::get_task(self, id)
     }
 
+    fn dump(&self) -> Vec<Task> {
+        Queue::dump(self)
+    }
+
+    fn import_tasks(
+        &mut self,
+        tasks: Vec<Task>,
+        now: u64,
+    ) -> Result<crate::queue::ImportOutcome, StoreError> {
+        Ok(Queue::import_tasks(self, tasks, now))
+    }
+
     fn stats(&self, now: u64) -> QueueStats {
         Queue::stats(self, now)
     }
@@ -485,6 +514,18 @@ impl QueueStore for PersistentQueue {
 
     fn get_task(&self, id: &str) -> Option<Task> {
         self.queue().get_task(id)
+    }
+
+    fn dump(&self) -> Vec<Task> {
+        self.queue().dump()
+    }
+
+    fn import_tasks(
+        &mut self,
+        tasks: Vec<Task>,
+        now: u64,
+    ) -> Result<crate::queue::ImportOutcome, StoreError> {
+        Ok(PersistentQueue::import_tasks(self, tasks, now)?)
     }
 
     fn stats(&self, now: u64) -> QueueStats {

@@ -1067,3 +1067,60 @@ fn client_set_priority_round_trip() {
     let err = client.set_priority("q", "nope", Priority::Low).unwrap_err();
     assert!(matches!(err, ClientError::Server(_)));
 }
+
+#[test]
+fn client_dump_import_round_trip() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client
+        .enqueue("src", task("a").with_priority(Priority::High))
+        .unwrap();
+    client.enqueue("src", task("b")).unwrap();
+    // Dead-letter "c": Critical so the claim picks it, one attempt
+    // so the first fail dead-letters it.
+    client
+        .enqueue(
+            "src",
+            task("c")
+                .with_priority(Priority::Critical)
+                .with_max_attempts(1),
+        )
+        .unwrap();
+    let claimed = client.claim("src", 30).unwrap().expect("claim c");
+    assert_eq!(claimed.task.id, "c");
+    assert_eq!(client.fail("src", "c", 30).unwrap(), TaskState::Dead);
+
+    let (dumped, total) = client.dump("src", 100, 0).unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(dumped.len(), 3);
+
+    let (imported, skipped) = client.import("dst", dumped).unwrap();
+    assert_eq!(imported, vec!["a", "b", "c"]);
+    assert!(skipped.is_empty());
+    // The restored queue claims in priority order, and the dead
+    // task is back in the dead-letter list.
+    let claimed = client.claim("dst", 30).unwrap().expect("claim a");
+    assert_eq!(claimed.task.id, "a");
+    assert_eq!(client.list_dead("dst").unwrap().len(), 1);
+}
+
+#[test]
+fn client_dump_unknown_queue_is_empty() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    let (dumped, total) = client.dump("ghost", 100, 0).unwrap();
+    assert!(dumped.is_empty());
+    assert_eq!(total, 0);
+}
+
+#[test]
+fn client_import_reports_skips() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client.enqueue("q", task("a")).unwrap();
+    let (imported, skipped) = client.import("q", vec![task("a"), task("b")]).unwrap();
+    assert_eq!(imported, vec!["b"]);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].0, "a");
+    assert!(skipped[0].1.contains("already exists"), "{}", skipped[0].1);
+}

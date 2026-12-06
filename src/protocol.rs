@@ -75,6 +75,17 @@ pub enum Request {
         #[serde(default)]
         ttl_secs: u64,
     },
+    /// Restore tasks previously exported by [`Request::Dump`] (or
+    /// built the same way) into `queue`, creating it if needed.
+    /// Unlike [`Request::EnqueueMany`] the batch is *not* atomic:
+    /// each task is judged on its own (see
+    /// [`Queue::import_tasks`](crate::queue::Queue::import_tasks)),
+    /// and the answer is [`Response::Imported`] with the ids that
+    /// landed and the ids skipped with a reason. A task whose
+    /// `created_at` is 0 is stamped with the server's current time,
+    /// like a fresh enqueue. New work, so it is rejected while the
+    /// server is draining. See `docs/dump-restore.md`.
+    Import { queue: String, tasks: Vec<Task> },
     /// Claim the highest-priority ready task. `None` when the queue is
     /// empty or every task is claimed/delayed. When `wait_secs` is
     /// non-zero the server waits up to that many seconds for a task
@@ -158,6 +169,24 @@ pub enum Request {
     /// answers all-zero stats and the queue is not created.
     /// See `docs/queue-stats.md`.
     QueueStats { queue: String },
+    /// Export `queue` for backup or migration: every task, live
+    /// (queued, claimed, delayed) and dead-lettered, oldest first.
+    /// Answered by [`Response::Dumped`] with the page and the total
+    /// before pagination — page through it with `limit`/`offset`
+    /// (defaults 100/0) and concatenate the pages to get the whole
+    /// dump. The 1 MiB line cap ([`MAX_LINE_BYTES`]) bounds each
+    /// page, so a dump of a big queue must be paged, not fetched in
+    /// one call. Read-only: an unknown queue dumps empty and the
+    /// queue is not created. The page serializes as a JSON array of
+    /// tasks, which is exactly what [`Request::Import`] reads back.
+    /// See `docs/dump-restore.md`.
+    Dump {
+        queue: String,
+        #[serde(default = "default_list_limit")]
+        limit: usize,
+        #[serde(default)]
+        offset: usize,
+    },
     /// Fail a claimed task: retry with backoff, or dead-letter it once
     /// `max_attempts` is reached. When `backoff_secs` is `None` (the
     /// default when omitted) the server uses the task's own retry
@@ -337,6 +366,18 @@ pub enum Response {
         queue: String,
         ids: Vec<String>,
     },
+    /// The outcome of an `import` restore: the ids that landed, in
+    /// input order, and the ids skipped with the server's reason for
+    /// each (`task … already exists`, `task is expired`, `task …
+    /// depends on unknown task …`, `dependency cycle: …`, `queue …
+    /// is full`). A batch with every task skipped is a normal
+    /// response with an empty `imported`, not an error — partial
+    /// success is the point of an import.
+    Imported {
+        queue: String,
+        imported: Vec<String>,
+        skipped: Vec<BatchError>,
+    },
     Claimed {
         queue: String,
         task: Option<ClaimedTask>,
@@ -399,6 +440,14 @@ pub enum Response {
     QueueStats {
         queue: String,
         stats: QueueStats,
+    },
+    /// One page of [`Request::Dump`]: the tasks in the page
+    /// (oldest first, live and dead-lettered) and the total before
+    /// pagination.
+    Dumped {
+        queue: String,
+        tasks: Vec<Task>,
+        total: usize,
     },
     Failed {
         queue: String,
@@ -593,6 +642,10 @@ mod tests {
                 delay_secs: 0,
                 ttl_secs: 0,
             },
+            Request::Import {
+                queue: "emails".into(),
+                tasks: vec![sample_task()],
+            },
             Request::Claim {
                 queue: "emails".into(),
                 visibility_timeout_secs: 60,
@@ -679,6 +732,11 @@ mod tests {
             },
             Request::QueueStats {
                 queue: "emails".into(),
+            },
+            Request::Dump {
+                queue: "emails".into(),
+                limit: 100,
+                offset: 0,
             },
             Request::RequeueDead {
                 queue: "emails".into(),
@@ -848,6 +906,14 @@ mod tests {
                 queue: "q".into(),
                 ids: vec!["t1".into()],
             },
+            Response::Imported {
+                queue: "q".into(),
+                imported: vec!["t1".into()],
+                skipped: vec![BatchError {
+                    id: "t2".into(),
+                    message: "task t2 already exists in queue q".into(),
+                }],
+            },
             Response::Claimed {
                 queue: "q".into(),
                 task: Some(ClaimedTask {
@@ -909,6 +975,11 @@ mod tests {
             Response::QueueStats {
                 queue: "q".into(),
                 stats: QueueStats::empty("q"),
+            },
+            Response::Dumped {
+                queue: "q".into(),
+                tasks: vec![sample_task()],
+                total: 1,
             },
             Response::Failed {
                 queue: "q".into(),
@@ -1187,6 +1258,45 @@ mod tests {
                 assert_eq!(id, "t1");
                 assert_eq!(priority, crate::task::Priority::Critical);
                 assert_eq!(old_priority, crate::task::Priority::Normal);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dump_decodes_with_defaults_and_import_round_trips() {
+        // `limit`/`offset` default to 100/0 when omitted, like
+        // `list_tasks` — a bare dump request still pages sanely.
+        let req = decode_request(r#"{"op":"dump","queue":"q"}"#).unwrap();
+        assert!(matches!(
+            req,
+            Request::Dump {
+                queue,
+                limit: 100,
+                offset: 0
+            } if queue == "q"
+        ));
+        let req = decode_request(
+            r#"{"op":"import","queue":"q","tasks":[{"id":"t1","queue":"q","payload":null,"priority":"Normal","state":"Queued","not_before":0,"attempts":0,"max_attempts":3,"claim_deadline":0,"expires_at":0,"created_at":0}]}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(req, Request::Import { queue, tasks } if queue == "q" && tasks.len() == 1)
+        );
+        let resp = decode_response(
+            r#"{"op":"imported","queue":"q","imported":["t1"],"skipped":[{"id":"t2","message":"task t2 already exists in queue q"}]}"#,
+        )
+        .unwrap();
+        match resp {
+            Response::Imported {
+                queue,
+                imported,
+                skipped,
+            } => {
+                assert_eq!(queue, "q");
+                assert_eq!(imported, vec!["t1"]);
+                assert_eq!(skipped.len(), 1);
+                assert_eq!(skipped[0].id, "t2");
             }
             other => panic!("unexpected variant: {other:?}"),
         }

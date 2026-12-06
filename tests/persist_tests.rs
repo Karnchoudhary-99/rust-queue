@@ -1101,3 +1101,78 @@ fn snapshot_without_rate_limit_field_still_loads_as_unlimited() {
     assert_eq!(snap.rate_limit, None);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn import_survives_journal_replay() {
+    let dir = tmpdir("pq-import-journal");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("existing")).unwrap();
+        // A dump from another queue: one live task, one dead one,
+        // one duplicate of the task already here (skipped).
+        let mut live = demo_task("imported-live");
+        live.created_at = 10;
+        let mut dead = demo_task("imported-dead");
+        dead.state = TaskState::Dead;
+        dead.attempts = 3;
+        let outcome = pq
+            .import_tasks(vec![live, dead, demo_task("existing")], 100)
+            .unwrap();
+        assert_eq!(outcome.imported, vec!["imported-live", "imported-dead"]);
+        assert_eq!(outcome.skipped.len(), 1);
+        assert_eq!(outcome.skipped[0].0, "existing");
+    } // "crash": drop without checkpoint, journal only
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(
+        pq.queue().get("imported-live").unwrap().state,
+        TaskState::Queued
+    );
+    let dead = pq.queue().get_task("imported-dead").unwrap();
+    assert_eq!(dead.state, TaskState::Dead);
+    assert_eq!(dead.attempts, 3);
+    assert_eq!(pq.queue().len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_survives_checkpoint_snapshot() {
+    let dir = tmpdir("pq-import-checkpoint");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        let mut dead = demo_task("imported-dead");
+        dead.state = TaskState::Dead;
+        dead.attempts = 2;
+        let outcome = pq
+            .import_tasks(vec![demo_task("imported-live"), dead], 100)
+            .unwrap();
+        assert_eq!(outcome.imported.len(), 2);
+        pq.checkpoint().unwrap();
+    }
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert!(pq.queue().get("imported-live").is_some());
+    assert_eq!(
+        pq.queue().get_task("imported-dead").unwrap().state,
+        TaskState::Dead
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_of_nothing_journals_nothing() {
+    let dir = tmpdir("pq-import-empty");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        // Every task is a duplicate: nothing lands, so the journal
+        // gains no Imported record — a restart replays exactly the
+        // same state.
+        let outcome = pq.import_tasks(vec![demo_task("t1")], 100).unwrap();
+        assert!(outcome.imported.is_empty());
+        assert_eq!(outcome.skipped.len(), 1);
+        let journal = fs::read_to_string(dir.join("journal.log")).unwrap();
+        assert!(!journal.contains("\"imported\""), "{journal}");
+    }
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
