@@ -18,6 +18,8 @@ pub enum QueueError {
     NotFound(String),
     #[error("task {0} is not claimed")]
     NotClaimed(String),
+    #[error("task {0} is not queued")]
+    NotQueued(String),
     #[error("task {0} already exists in queue {1}")]
     Duplicate(String, String),
     #[error("task {0} depends on unknown task {1}")]
@@ -688,6 +690,36 @@ impl Queue {
         Ok(task.claim_deadline)
     }
 
+    /// Change a queued task's priority, returning its old priority.
+    /// The new priority takes effect on the very next claim: claims
+    /// order by *effective* priority (see [`Queue::effective_priority`]),
+    /// so a task bumped to Critical jumps ahead of everything still
+    /// waiting, and one dropped to Low waits behind the rest. With
+    /// aging on, the boost still accrues from `created_at` — the
+    /// reprioritize changes the base priority only, never the wait.
+    /// Only a task in state `Queued` can be reprioritized: a claimed
+    /// task's order is already decided (its worker holds the lease),
+    /// and a dead-lettered task is not in the live queue at all —
+    /// requeue it first, then reprioritize. Fails with
+    /// [`QueueError::NotFound`] for an unknown id (including a
+    /// dead-lettered or acked one) and [`QueueError::NotQueued`] for
+    /// a claimed task. Callers that persist the queue should journal
+    /// the change (see
+    /// [`Record::PriorityChanged`](crate::persist::Record::PriorityChanged))
+    /// so a restart replays the same priority.
+    pub fn set_priority(&mut self, id: &str, priority: Priority) -> Result<Priority, QueueError> {
+        let task = self
+            .tasks
+            .get_mut(id)
+            .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        if task.state != TaskState::Queued {
+            return Err(QueueError::NotQueued(id.into()));
+        }
+        let old = task.priority;
+        task.priority = priority;
+        Ok(old)
+    }
+
     /// The task [`claim`](Self::claim) would pick right now, without
     /// mutating anything. Used to journal a claim before applying it.
     /// A paused queue has no claimable task, however many are queued
@@ -1140,6 +1172,19 @@ impl Queue {
                     return Err(QueueError::NotClaimed(id.clone()));
                 }
                 task.claim_deadline = *claim_deadline;
+                Ok(())
+            }
+            Record::PriorityChanged { id, priority } => {
+                // Replay just sets the field: at this point in the
+                // journal the task was queued (a reprioritize is
+                // rejected for claimed tasks), and the priority is
+                // data, not order — setting it even if the task has
+                // since been claimed can never resurrect work.
+                let task = self
+                    .tasks
+                    .get_mut(id)
+                    .ok_or_else(|| QueueError::NotFound(id.clone()))?;
+                task.priority = *priority;
                 Ok(())
             }
             Record::Acked { id, result } => {
