@@ -206,6 +206,21 @@ The roadmap is complete; the pace rule holds the public flip until
   `(old, new)`; `rq priority <id>:<level>` on the CLI, `rq
   reprioritize` demos the jump. See
   [docs/reprioritize.md](docs/reprioritize.md).
+- [x] Long-poll claims (2026-12-06): `wait_secs` on the wire
+  `claim` / `claim_many` ops — the server waits up to that many
+  seconds (max 20) for a task to become claimable before answering
+  empty, re-checking every 100 ms with the store lock released
+  between checks, so enqueues proceed while a worker waits. A claim
+  that arrives while draining answers at once; over-cap waits and
+  real errors answer at once too. `claim_many` waits for the first
+  task and answers with whatever is ready then. Counted as
+  `rust_queue_long_poll_served_total` /
+  `rust_queue_long_poll_timeouts_total`. `Client::claim_wait` /
+  `claim_many_wait` raise the read timeout for the one call;
+  `WorkerConfig.long_poll_secs` / `rq-worker --long-poll-secs N`
+  replace polling with waiting; `rq longpoll` demos the wire path
+  (task enqueued 1.5 s later, claimed after ~1.6 s). See
+  [docs/long-polling.md](docs/long-polling.md).
 
 ## Quick start
 
@@ -379,6 +394,27 @@ rq-worker --queue jobs --heartbeat-secs 10 --visibility-timeout 30 --dry-run
 See [docs/claim-heartbeat.md](docs/claim-heartbeat.md) for the rules
 and honest limitations (extensions cannot resurrect a lapsed claim;
 the ack tracks tasks, not workers).
+
+## Long-poll claims
+
+An idle worker polling an empty queue burns a request every
+`poll_interval` for nothing. Long-poll instead: the claim waits
+server-side for a task to arrive.
+
+```sh
+cargo run --bin rq -- longpoll    # demo: a task enqueued 1.5s later is claimed after ~1.6s
+rq-worker --queue jobs --dry-run --long-poll-secs 10
+```
+
+`wait_secs` (max 20) rides on the wire `claim` / `claim_many` ops;
+the server re-checks every 100 ms with the store lock released, so
+enqueues proceed while a worker waits. `claim_many` waits for the
+first task and answers with whatever is ready then. Served and timed
+out waits count as `rust_queue_long_poll_served_total` /
+`rust_queue_long_poll_timeouts_total`. See
+[docs/long-polling.md](docs/long-polling.md) for the rules and honest
+limitations (100 ms poll granularity, one waiter per connection,
+no fairness between waiters).
 
 ## Benchmarks
 

@@ -35,6 +35,12 @@ use serde::{Deserialize, Serialize};
 /// an unbounded buffer for one line.
 pub const MAX_LINE_BYTES: usize = 1_048_576;
 
+/// Longest a claim may wait for a task to arrive (`wait_secs` on
+/// `claim` / `claim_many`). Twenty seconds keeps a long-poll well
+/// inside the client's 30 s default read timeout, so a worker using
+/// the typed client never has to raise its timeout to long-poll.
+pub const MAX_WAIT_SECS: u64 = 20;
+
 /// A client request: one JSON object per line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -70,19 +76,29 @@ pub enum Request {
         ttl_secs: u64,
     },
     /// Claim the highest-priority ready task. `None` when the queue is
-    /// empty or every task is claimed/delayed.
+    /// empty or every task is claimed/delayed. When `wait_secs` is
+    /// non-zero the server waits up to that many seconds for a task
+    /// to become claimable before answering `None` (long-polling —
+    /// see `docs/long-polling.md`); `wait_secs` above
+    /// [`MAX_WAIT_SECS`] is rejected.
     Claim {
         queue: String,
         #[serde(default = "default_visibility_timeout")]
         visibility_timeout_secs: u64,
+        #[serde(default)]
+        wait_secs: u64,
     },
     /// Claim up to `count` ready tasks, highest priority first.
     /// Answered by [`Response::ClaimedMany`]; the list is shorter
-    /// than `count` when fewer tasks are ready.
+    /// than `count` when fewer tasks are ready. `wait_secs` works
+    /// like on [`Request::Claim`]: the server waits for the *first*
+    /// task and answers with whatever is ready then.
     ClaimMany {
         queue: String,
         #[serde(default = "default_visibility_timeout")]
         visibility_timeout_secs: u64,
+        #[serde(default)]
+        wait_secs: u64,
         count: usize,
     },
     /// Drop every task in `queue` whose TTL has passed. Answered by
@@ -580,10 +596,12 @@ mod tests {
             Request::Claim {
                 queue: "emails".into(),
                 visibility_timeout_secs: 60,
+                wait_secs: 0,
             },
             Request::ClaimMany {
                 queue: "emails".into(),
                 visibility_timeout_secs: 60,
+                wait_secs: 0,
                 count: 5,
             },
             Request::Expire {
@@ -749,6 +767,21 @@ mod tests {
                 assert_eq!(visibility_timeout_secs, 30);
                 assert_eq!(count, 3);
             }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn claim_wait_secs_defaults_to_zero_and_parses_when_given() {
+        let req = decode_request(r#"{"op":"claim","queue":"q"}"#).unwrap();
+        match req {
+            Request::Claim { wait_secs, .. } => assert_eq!(wait_secs, 0),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        let req =
+            decode_request(r#"{"op":"claim_many","queue":"q","count":2,"wait_secs":10}"#).unwrap();
+        match req {
+            Request::ClaimMany { wait_secs, .. } => assert_eq!(wait_secs, 10),
             other => panic!("unexpected variant: {other:?}"),
         }
     }

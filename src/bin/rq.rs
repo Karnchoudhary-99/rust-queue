@@ -36,6 +36,10 @@
 //! rq --data-dir ./data inspect <id>        # show one task as JSON
 //! rq heartbeat                       # in-memory demo: a 12s job keeps its
 //!                                    # 5s lease alive by extending it
+//! rq longpoll                        # wire demo: claim with wait_secs=10 on
+//!                                    # an empty queue; a producer enqueues a
+//!                                    # task 1.5s later and the claim returns
+//!                                    # it instead of answering empty
 //! rq reprioritize                    # in-memory demo: a Normal task bumped
 //!                                    # to Critical jumps the queue — and a
 //!                                    # claimed task cannot move
@@ -149,6 +153,14 @@ fn run() -> Result<(), String> {
     // lapses.
     if command.as_deref() == Some("heartbeat") {
         return heartbeat_demo(now);
+    }
+
+    // The long-poll demo runs against a real server on an ephemeral
+    // port: the claim waits server-side, and a producer thread
+    // enqueues one task 1.5s later — the claim returns it instead of
+    // answering empty.
+    if command.as_deref() == Some("longpoll") {
+        return longpoll_demo();
     }
 
     // The reprioritize demo runs on a fresh in-memory queue: three
@@ -711,6 +723,56 @@ fn reprioritize_demo(now: u64) -> Result<(), String> {
         "next claim is {} (FIFO among the remaining Normals)",
         claimed.task.id
     );
+    Ok(())
+}
+
+fn longpoll_demo() -> Result<(), String> {
+    // The waiting happens in Server::handle, so the demo runs a real
+    // server on an ephemeral port and talks to it over the wire —
+    // an in-memory queue alone could not show the wait.
+    let server = rust_queue::Server::in_memory();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = server.serve(listener);
+    });
+    // A producer enqueues one task 1.5s from now, on its own
+    // connection: the waiting claim must not block it.
+    let producer_addr = addr;
+    let producer = std::thread::spawn(move || -> Result<(), String> {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let mut client =
+            rust_queue::Client::connect(&producer_addr.to_string()).map_err(|e| e.to_string())?;
+        client
+            .enqueue(
+                "longpoll-demo",
+                Task::new(
+                    "late-task",
+                    "longpoll-demo",
+                    serde_json::json!({"job": "late"}),
+                ),
+            )
+            .map_err(|e| e.to_string())?;
+        println!("producer: enqueued late-task at +1.5s");
+        Ok(())
+    });
+    let mut client = rust_queue::Client::connect(&addr.to_string()).map_err(|e| e.to_string())?;
+    println!("claiming with wait_secs=10 on an empty queue ...");
+    let start = std::time::Instant::now();
+    let claimed = client
+        .claim_wait("longpoll-demo", 30, 10)
+        .map_err(|e| e.to_string())?;
+    match claimed {
+        Some(c) => println!(
+            "claimed {} after {:.1}s — the server waited for it instead of answering empty",
+            c.task.id,
+            start.elapsed().as_secs_f32()
+        ),
+        None => println!("nothing arrived in 10s (unexpected in this demo)"),
+    }
+    producer
+        .join()
+        .map_err(|e| format!("producer thread panicked: {e:?}"))??;
     Ok(())
 }
 

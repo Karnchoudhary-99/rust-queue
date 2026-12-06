@@ -134,6 +134,23 @@ impl Client {
     /// form of every typed method below: it returns the response
     /// as-is, including [`Response::Error`], so callers can inspect
     /// server errors themselves.
+    /// One request/response round-trip with an explicit read timeout
+    /// for this call only. The timeout is restored to
+    /// [`DEFAULT_TIMEOUT`] afterwards, whatever the outcome — a
+    /// long-poll claim must not leave later calls waiting longer
+    /// than usual. Both stream halves share one socket, so setting
+    /// the timeout on the writer covers the reader too.
+    fn request_with_timeout(
+        &mut self,
+        req: &Request,
+        timeout: Duration,
+    ) -> Result<Response, ClientError> {
+        self.writer.set_read_timeout(Some(timeout))?;
+        let result = self.request(req);
+        let _ = self.writer.set_read_timeout(Some(DEFAULT_TIMEOUT));
+        result
+    }
+
     pub fn request(&mut self, req: &Request) -> Result<Response, ClientError> {
         let line = encode_request(req);
         self.writer.write_all(line.as_bytes())?;
@@ -366,11 +383,27 @@ impl Client {
         queue: &str,
         visibility_timeout_secs: u64,
     ) -> Result<Option<ClaimedTask>, ClientError> {
+        self.claim_wait(queue, visibility_timeout_secs, 0)
+    }
+
+    /// Claim, waiting up to `wait_secs` seconds for a task to become
+    /// claimable before answering `None` (long-polling — see
+    /// `docs/long-polling.md`). The read timeout for this one call is
+    /// raised to `wait_secs + 15` s so the socket does not time out
+    /// while the server waits, then restored.
+    pub fn claim_wait(
+        &mut self,
+        queue: &str,
+        visibility_timeout_secs: u64,
+        wait_secs: u64,
+    ) -> Result<Option<ClaimedTask>, ClientError> {
         let req = Request::Claim {
             queue: queue.to_string(),
             visibility_timeout_secs,
+            wait_secs,
         };
-        match Self::ok_or_server(self.request(&req)?)? {
+        let resp = self.request_with_timeout(&req, Duration::from_secs(wait_secs + 15))?;
+        match Self::ok_or_server(resp)? {
             Response::Claimed { task, .. } => Ok(task),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "claimed",
@@ -387,12 +420,28 @@ impl Client {
         visibility_timeout_secs: u64,
         count: usize,
     ) -> Result<Vec<ClaimedTask>, ClientError> {
+        self.claim_many_wait(queue, visibility_timeout_secs, count, 0)
+    }
+
+    /// Like [`Client::claim_many`], but waits up to `wait_secs`
+    /// seconds for the first task before answering an empty list.
+    /// The read timeout for this one call is raised like in
+    /// [`Client::claim_wait`].
+    pub fn claim_many_wait(
+        &mut self,
+        queue: &str,
+        visibility_timeout_secs: u64,
+        count: usize,
+        wait_secs: u64,
+    ) -> Result<Vec<ClaimedTask>, ClientError> {
         let req = Request::ClaimMany {
             queue: queue.to_string(),
             visibility_timeout_secs,
+            wait_secs,
             count,
         };
-        match Self::ok_or_server(self.request(&req)?)? {
+        let resp = self.request_with_timeout(&req, Duration::from_secs(wait_secs + 15))?;
+        match Self::ok_or_server(resp)? {
             Response::ClaimedMany { tasks, .. } => Ok(tasks),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "claimed_many",

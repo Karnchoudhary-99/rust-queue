@@ -34,6 +34,11 @@
 //! seconds while a task runs, so a handler slower than
 //! `--visibility-timeout` keeps its lease instead of losing the task
 //! to another worker mid-work. Pick N well under the timeout.
+//!
+//! Idle workers: `--long-poll-secs N` waits up to N seconds
+//! server-side for a task instead of polling every `--poll-ms`, so an
+//! idle worker makes one request per N seconds instead of two per
+//! second. See `docs/long-polling.md`.
 use rust_queue::{Client, HandlerError, Task, Worker, WorkerConfig};
 use std::env;
 use std::process::{Command, ExitCode};
@@ -50,10 +55,11 @@ struct Args {
     backoff_secs: Option<u64>,
     stop_file: Option<String>,
     heartbeat_secs: Option<u64>,
+    long_poll_secs: Option<u64>,
 }
 
 fn usage() -> String {
-    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N] [--stop-file <path>] [--heartbeat-secs N]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy\n  --stop-file <path> drains the worker gracefully when the file appears (current task finishes, then it exits)\n  --heartbeat-secs N renews the claim every N seconds while a task runs, so a slow handler keeps its lease; pick N well under --visibility-timeout".to_string()
+    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N] [--stop-file <path>] [--heartbeat-secs N] [--long-poll-secs N]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy\n  --stop-file <path> drains the worker gracefully when the file appears (current task finishes, then it exits)\n  --heartbeat-secs N renews the claim every N seconds while a task runs, so a slow handler keeps its lease; pick N well under --visibility-timeout\n  --long-poll-secs N waits up to N seconds server-side for a task instead of polling every --poll-ms (max 20); the worker does not sleep after an empty long-poll".to_string()
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -69,6 +75,7 @@ fn parse_args() -> Result<Args, String> {
         backoff_secs: None,
         stop_file: None,
         heartbeat_secs: None,
+        long_poll_secs: None,
     };
     let mut i = 0;
     while i < raw.len() {
@@ -118,6 +125,18 @@ fn parse_args() -> Result<Args, String> {
                 let v = raw.get(i).ok_or("--heartbeat-secs needs seconds")?;
                 args.heartbeat_secs =
                     Some(v.parse().map_err(|_| "--heartbeat-secs needs seconds")?);
+            }
+            "--long-poll-secs" => {
+                i += 1;
+                let v = raw.get(i).ok_or("--long-poll-secs needs seconds")?;
+                let secs: u64 = v.parse().map_err(|_| "--long-poll-secs needs seconds")?;
+                if secs > rust_queue::MAX_WAIT_SECS {
+                    return Err(format!(
+                        "--long-poll-secs must be 0..={}",
+                        rust_queue::MAX_WAIT_SECS
+                    ));
+                }
+                args.long_poll_secs = Some(secs);
             }
             "--help" | "-h" => {
                 println!("{}", usage());
@@ -189,6 +208,7 @@ fn run() -> Result<(), String> {
         max_tasks: args.max_tasks,
         stop_file: args.stop_file.map(std::path::PathBuf::from),
         heartbeat_secs: args.heartbeat_secs.map(Duration::from_secs),
+        long_poll_secs: args.long_poll_secs.map(Duration::from_secs),
         ..WorkerConfig::default()
     };
     let mode = match &args.exec {

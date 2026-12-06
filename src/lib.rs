@@ -27,7 +27,7 @@ pub use aging::AgingConfig;
 pub use client::{Client, ClientError, QueueStatus};
 pub use metrics::{Metrics, MetricsSnapshot};
 pub use persist::{Journal, PersistentQueue, Record, Replay, Snapshot};
-pub use protocol::{BatchError, FailedOutcome, Request, Response};
+pub use protocol::{BatchError, FailedOutcome, Request, Response, MAX_WAIT_SECS};
 pub use queue::{
     BatchAcked, BatchErrors, BatchFailed, ClaimedTask, EnqueueOutcome, Queue, QueueError,
     MAX_CLAIM_EXTENSION_SECS,
