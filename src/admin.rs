@@ -44,6 +44,9 @@
 //!
 //! - `POST /queues/<name>/pause` / `/resume` — pause or resume a
 //!   queue (200 with `{"queue","paused":bool}`).
+//! - `POST /queues/<name>/rate-limit` — set or clear the intake rate
+//!   limit (`{"rate_limit": {"rate_per_sec":10,"burst":20}}` or
+//!   `{"rate_limit": null}`).
 //!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
@@ -366,6 +369,14 @@ fn rest_route(
     if segments.len() == 3 && (segments[2] == "pause" || segments[2] == "resume") {
         return Some(match method {
             "POST" => rest_set_paused(name, segments[2] == "pause", server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/rate-limit` — set or clear the intake rate
+    // limit (POST).
+    if segments.len() == 3 && segments[2] == "rate-limit" {
+        return Some(match method {
+            "POST" => rest_set_rate_limit(name, body, server),
             _ => method_not_allowed(),
         });
     }
@@ -800,6 +811,49 @@ fn rest_set_paused(queue: &str, paused: bool, server: &Server) -> (u16, &'static
         ),
         Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
         _ => (500, JSON, error_json("unexpected response from set paused")),
+    }
+}
+
+/// `POST /queues/<name>/rate-limit` — set or clear a queue's intake
+/// rate limit. Body: `{"rate_limit": {"rate_per_sec": 10.0,
+/// "burst": 20}}` to set, `{"rate_limit": null}` (or `{}`) to clear.
+/// Answers 200 with `{"queue","rate_limit": … or null}`; an invalid
+/// config (rate <= 0, non-finite, burst 0) is 400. The limit is
+/// durable in durable mode, like the wire `set_rate_limit` op.
+#[derive(Deserialize)]
+struct RateLimitBody {
+    #[serde(default)]
+    rate_limit: Option<crate::rate_limit::RateLimit>,
+}
+
+fn rest_set_rate_limit(
+    queue: &str,
+    body: Option<&serde_json::Value>,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    let limit = match body {
+        Some(b) => match serde_json::from_value::<RateLimitBody>(b.clone()) {
+            Ok(parsed) => parsed.rate_limit,
+            Err(_) => return (400, JSON, error_json("invalid rate-limit body")),
+        },
+        None => None,
+    };
+    match server.handle(Request::SetRateLimit {
+        queue: queue.to_string(),
+        rate_limit: limit,
+    }) {
+        Response::RateLimitSet { queue, rate_limit } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "rate_limit": rate_limit}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from set rate-limit"),
+        ),
     }
 }
 
@@ -1531,6 +1585,70 @@ mod tests {
         // Wrong method on the pause shape is 405.
         let (status, _, _) = route("GET", "/queues/emails/pause", "", &server);
         assert_eq!(status, 405);
+    }
+
+    #[test]
+    fn rest_rate_limit_set_clear_and_reject() {
+        let server = Server::in_memory();
+        // Set a limit: the second enqueue in the same second is
+        // rate-limited (429) once the burst of 1 is spent.
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/rate-limit",
+            r#"{"rate_limit": {"rate_per_sec": 1.0, "burst": 1}}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["rate_limit"]["rate_per_sec"], 1.0);
+        assert_eq!(parsed["rate_limit"]["burst"], 1);
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t1","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t2","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 429);
+        assert!(body.contains("rate-limited"));
+        // Clear the limit: enqueues flow again.
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/rate-limit",
+            r#"{"rate_limit": null}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["rate_limit"].is_null());
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t2","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        // Invalid configs are 400 (zero rate, zero burst).
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/rate-limit",
+            r#"{"rate_limit": {"rate_per_sec": 0.0, "burst": 1}}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/rate-limit",
+            r#"{"rate_limit": {"rate_per_sec": 1.0, "burst": 0}}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
     }
 
     #[test]
