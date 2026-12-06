@@ -2179,3 +2179,110 @@ fn list_tasks_sees_durable_state_after_restart() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn queue_stats_over_tcp_reports_depth_totals_and_timing() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for id in ["t1", "t2"] {
+        assert!(matches!(
+            client.request(&Request::Enqueue {
+                queue: "jobs".into(),
+                task: Task::new(id, "jobs", serde_json::json!({"job": id})),
+                delay_secs: 0,
+                ttl_secs: 0,
+            }),
+            Response::Enqueued { .. }
+        ));
+    }
+    // Claim t1 and ack it: one wait sample and one processing sample.
+    let claimed = match client.request(&Request::Claim {
+        queue: "jobs".into(),
+        visibility_timeout_secs: 30,
+    }) {
+        Response::Claimed {
+            task: Some(task), ..
+        } => task,
+        other => panic!("claim failed: {other:?}"),
+    };
+    assert!(matches!(
+        client.request(&Request::Ack {
+            queue: "jobs".into(),
+            id: claimed.task.id,
+            result: None,
+        }),
+        Response::Acked { .. }
+    ));
+
+    match client.request(&Request::QueueStats {
+        queue: "jobs".into(),
+    }) {
+        Response::QueueStats { stats, .. } => {
+            assert_eq!(stats.queue, "jobs");
+            assert_eq!(stats.queued, 1);
+            assert_eq!(stats.claimed, 0);
+            assert_eq!(stats.total_enqueued, 2);
+            assert_eq!(stats.total_claimed, 1);
+            assert_eq!(stats.total_acked, 1);
+            // Enqueued and claimed within a second or two: both
+            // samples were recorded, and the oldest queued task has
+            // an age (its exact value depends on where the test
+            // straddles a second boundary — see PR #12/#13/#18/#22
+            // — so only bound it, never assert it exactly).
+            assert_eq!(stats.wait.count, 1);
+            assert_eq!(stats.processing.count, 1);
+            assert!(stats.oldest_queued_age_secs.is_some_and(|age| age <= 5));
+            assert_eq!(stats.oldest_claimed_age_secs, None);
+        }
+        other => panic!("stats failed: {other:?}"),
+    }
+
+    // An unknown queue answers all-zero stats, not an error — and
+    // the stats check does not create it: a status right after still
+    // reports zeros.
+    match client.request(&Request::QueueStats {
+        queue: "never-seen".into(),
+    }) {
+        Response::QueueStats { stats, .. } => {
+            assert_eq!(stats.queue, "never-seen");
+            assert_eq!((stats.queued, stats.total_enqueued), (0, 0));
+            assert_eq!(stats.wait.count, 0);
+        }
+        other => panic!("unknown-queue stats failed: {other:?}"),
+    }
+}
+
+#[test]
+fn queue_stats_loads_durable_depth_but_resets_totals_on_restart() {
+    let dir = std::env::temp_dir().join(format!("rq-stats-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let server = Server::durable(&dir);
+    for id in ["x", "y"] {
+        assert!(matches!(
+            server.handle(Request::Enqueue {
+                queue: "jobs".into(),
+                task: Task::new(id, "jobs", serde_json::json!({"job": id})),
+                delay_secs: 0,
+                ttl_secs: 0,
+            }),
+            Response::Enqueued { .. }
+        ));
+    }
+    drop(server);
+
+    // A fresh server on the same data dir: live depth is real (the
+    // queue loads from disk), but the lifetime totals are in-memory
+    // since load — they reset to 0, as documented.
+    let server2 = Server::durable(&dir);
+    match server2.handle(Request::QueueStats {
+        queue: "jobs".into(),
+    }) {
+        Response::QueueStats { stats, .. } => {
+            assert_eq!(stats.queued, 2);
+            assert_eq!(stats.total_enqueued, 0);
+            assert_eq!(stats.total_claimed, 0);
+        }
+        other => panic!("stats did not survive restart: {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

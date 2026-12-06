@@ -9,6 +9,7 @@ use crate::aging::AgingConfig;
 use crate::persist::{PersistError, PersistentQueue};
 use crate::queue::{BatchAcked, BatchFailed, ClaimedTask, EnqueueOutcome, Queue, QueueError};
 use crate::result::TaskResult;
+use crate::stats::QueueStats;
 use crate::task::{Task, TaskState};
 
 /// Per-queue depth snapshot: `(queued, claimed, delayed, waiting, dead)`.
@@ -85,10 +86,11 @@ pub trait QueueStore: Send {
     /// Acknowledge several claimed tasks at once (see
     /// [`Queue::ack_many`](crate::queue::Queue::ack_many)). Returns
     /// `(acked, errors)`: the ids acked, and `(id, message)` pairs
-    /// for the ones that failed. A journal failure part-way through
-    /// leaves the earlier acks applied (durable backends) and
-    /// returns the error.
-    fn ack_many(&mut self, ids: &[String]) -> Result<BatchAcked, StoreError>;
+    /// for the ones that failed. `now` is the ack time: batch acks
+    /// record processing samples like single acks do. A journal
+    /// failure part-way through leaves the earlier acks applied
+    /// (durable backends) and returns the error.
+    fn ack_many(&mut self, ids: &[String], now: u64) -> Result<BatchAcked, StoreError>;
 
     /// Fail several claimed tasks at once, each with its own retry
     /// policy (see [`Queue::fail_many`](crate::queue::Queue::fail_many)).
@@ -137,6 +139,11 @@ pub trait QueueStore: Send {
     /// One task by id, live or dead-lettered (`None` when unknown or
     /// acked). Read-only.
     fn get_task(&self, id: &str) -> Option<Task>;
+
+    /// Point-in-time statistics for the queue (see
+    /// [`Queue::stats`](crate::queue::Queue::stats)): live depth,
+    /// lifetime totals, and wait / processing timing. Read-only.
+    fn stats(&self, now: u64) -> QueueStats;
 
     /// Requeue a dead-lettered task with a fresh retry budget.
     fn requeue_dead(&mut self, id: &str) -> Result<Task, StoreError>;
@@ -241,8 +248,8 @@ impl QueueStore for Queue {
         Ok(Queue::ack(self, id)?)
     }
 
-    fn ack_many(&mut self, ids: &[String]) -> Result<BatchAcked, StoreError> {
-        Ok(Queue::ack_many(self, ids))
+    fn ack_many(&mut self, ids: &[String], now: u64) -> Result<BatchAcked, StoreError> {
+        Ok(Queue::ack_many(self, ids, now))
     }
 
     fn fail_many(&mut self, ids: &[String], now: u64) -> Result<BatchFailed, StoreError> {
@@ -289,6 +296,10 @@ impl QueueStore for Queue {
 
     fn get_task(&self, id: &str) -> Option<Task> {
         Queue::get_task(self, id)
+    }
+
+    fn stats(&self, now: u64) -> QueueStats {
+        Queue::stats(self, now)
     }
 
     fn requeue_dead(&mut self, id: &str) -> Result<Task, StoreError> {
@@ -385,8 +396,8 @@ impl QueueStore for PersistentQueue {
         Ok(PersistentQueue::ack(self, id)?)
     }
 
-    fn ack_many(&mut self, ids: &[String]) -> Result<BatchAcked, StoreError> {
-        Ok(PersistentQueue::ack_many(self, ids)?)
+    fn ack_many(&mut self, ids: &[String], now: u64) -> Result<BatchAcked, StoreError> {
+        Ok(PersistentQueue::ack_many(self, ids, now)?)
     }
 
     fn fail_many(&mut self, ids: &[String], now: u64) -> Result<BatchFailed, StoreError> {
@@ -433,6 +444,10 @@ impl QueueStore for PersistentQueue {
 
     fn get_task(&self, id: &str) -> Option<Task> {
         self.queue().get_task(id)
+    }
+
+    fn stats(&self, now: u64) -> QueueStats {
+        self.queue().stats(now)
     }
 
     fn requeue_dead(&mut self, id: &str) -> Result<Task, StoreError> {

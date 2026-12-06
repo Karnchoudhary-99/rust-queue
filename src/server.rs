@@ -23,6 +23,7 @@ use crate::persist::PersistentQueue;
 use crate::protocol::{decode_request, encode_response, Request, Response, MAX_LINE_BYTES};
 use crate::queue::{EnqueueOutcome, Queue};
 use crate::schedule::ScheduleRegistry;
+use crate::stats::QueueStats;
 use crate::store::{QueueStore, StoreError};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -54,6 +55,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::GetResult { .. } => "get_result",
         Request::ListTasks { .. } => "list_tasks",
         Request::GetTask { .. } => "get_task",
+        Request::QueueStats { .. } => "queue_stats",
         Request::Fail { .. } => "fail",
         Request::FailMany { .. } => "fail_many",
         Request::ExtendClaim { .. } => "extend_claim",
@@ -329,6 +331,13 @@ impl Server {
         stores.get(queue).map(|store| store.is_paused())
     }
 
+    /// Statistics for one loaded queue, or `None` when the queue was
+    /// never seen. Read-only: it does not create the queue.
+    pub fn stats_for(&self, queue: &str) -> Option<QueueStats> {
+        let stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        stores.get(queue).map(|store| store.stats(now_secs()))
+    }
+
     /// Count one handled request: a successful op bumps its counter,
     /// any error response bumps `errors`.
     fn record(&self, op: &str, resp: &Response) {
@@ -562,10 +571,11 @@ impl Server {
             Request::Ack { queue, id, result } => match self.store(&mut stores, &queue) {
                 Ok(store) => {
                     let result_stored = result.is_some();
-                    let acked = match result {
-                        Some(value) => store.ack_with_result(&id, Some(value), now),
-                        None => store.ack(&id),
-                    };
+                    // Both paths go through `ack_with_result` with the
+                    // server clock: a plain ack records its processing
+                    // sample like an ack with a result does (the
+                    // clock-less `ack` records none).
+                    let acked = store.ack_with_result(&id, result, now);
                     match acked {
                         Ok(task) => Response::Acked {
                             queue,
@@ -585,7 +595,7 @@ impl Server {
                 // Acks are not new work: they stay available while
                 // draining, like a single ack, so a worker finishing
                 // a batch during a drain can still complete it.
-                Ok(store) => match store.ack_many(&ids) {
+                Ok(store) => match store.ack_many(&ids, now) {
                     Ok((acked, errors)) => Response::AckedMany {
                         queue,
                         acked,
@@ -859,6 +869,26 @@ impl Server {
                         queue,
                         id,
                         task: None,
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Request::QueueStats { queue } => {
+                // Read-only like get_task: never creates the queue,
+                // but loads one that exists on disk so the stats are
+                // real. Also stays available while draining — an
+                // operator watching a draining queue needs its stats
+                // most. An unknown queue answers all-zero stats.
+                match self.store_if_exists(&mut stores, &queue) {
+                    Ok(Some(store)) => Response::QueueStats {
+                        queue: queue.clone(),
+                        stats: store.stats(now),
+                    },
+                    Ok(None) => Response::QueueStats {
+                        queue: queue.clone(),
+                        stats: QueueStats::empty(&queue),
                     },
                     Err(e) => Response::Error {
                         message: e.to_string(),

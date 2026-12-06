@@ -5,6 +5,7 @@
 //! return value, kept briefly for the producer to fetch).
 use crate::aging::AgingConfig;
 use crate::result::{TaskResult, MAX_STORED_RESULTS};
+use crate::stats::{QueueStats, TimingStats};
 use crate::task::{Priority, Task, TaskState};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -94,6 +95,28 @@ pub struct Queue {
     /// submitting, workers just get nothing new until the queue is
     /// resumed. See [`Queue::set_paused`].
     paused: bool,
+    /// Claim start times (epoch seconds) for currently claimed
+    /// tasks, by id — the start of the processing-time sample an
+    /// ack records (see [`Queue::stats`]). A task claimed before a
+    /// restart has no entry here: journal replay restores the claim
+    /// but not its start, so its ack contributes no processing
+    /// sample — documented in `docs/queue-stats.md`.
+    claimed_at: HashMap<String, u64>,
+    /// Lifetime counters since this process loaded the queue (see
+    /// [`QueueStats`](crate::stats::QueueStats)): enqueues, claims,
+    /// acks, fails, dead-letters, expiries. In-memory only — journal
+    /// replay never touches them, so a restart resets them to 0.
+    total_enqueued: u64,
+    total_claimed: u64,
+    total_acked: u64,
+    total_failed: u64,
+    total_dead_lettered: u64,
+    total_expired: u64,
+    /// Wait-time samples (created to first claim) and processing
+    /// samples (claim start to ack), in whole seconds. Recorded by
+    /// [`Queue::claim`] and [`Queue::ack_with_result`].
+    wait_stats: TimingStats,
+    processing_stats: TimingStats,
 }
 
 impl Queue {
@@ -107,6 +130,15 @@ impl Queue {
             max_depth: None,
             aging: None,
             paused: false,
+            claimed_at: HashMap::new(),
+            total_enqueued: 0,
+            total_claimed: 0,
+            total_acked: 0,
+            total_failed: 0,
+            total_dead_lettered: 0,
+            total_expired: 0,
+            wait_stats: TimingStats::default(),
+            processing_stats: TimingStats::default(),
         }
     }
 
@@ -233,6 +265,54 @@ impl Queue {
         self.dead.len()
     }
 
+    /// Point-in-time statistics for this queue (see
+    /// [`QueueStats`](crate::stats::QueueStats)). Live depth is
+    /// recomputed from the tasks, so it is always exact; the
+    /// lifetime counters and timing samples are accumulated in
+    /// memory since this process loaded the queue. `queued` here is
+    /// ready-to-claim tasks only (delayed and dep-blocked tasks are
+    /// reported separately, matching `status`).
+    pub fn stats(&self, now: u64) -> QueueStats {
+        let delayed = self.delayed_len(now);
+        let waiting = self.waiting_len(now);
+        let oldest_queued_age_secs = self
+            .tasks
+            .values()
+            .filter(|t| t.state == TaskState::Queued)
+            .map(|t| now.saturating_sub(t.created_at))
+            .max();
+        let oldest_claimed_age_secs = self
+            .claimed_at
+            .values()
+            .map(|start| now.saturating_sub(*start))
+            .max();
+        QueueStats {
+            queue: self.name.clone(),
+            queued: self.len() - delayed - waiting,
+            claimed: self
+                .tasks
+                .values()
+                .filter(|t| t.state == TaskState::Claimed)
+                .count(),
+            delayed,
+            waiting,
+            dead: self.dead_len(),
+            results_stored: self.results_len(),
+            total_enqueued: self.total_enqueued,
+            total_claimed: self.total_claimed,
+            total_acked: self.total_acked,
+            total_failed: self.total_failed,
+            total_dead_lettered: self.total_dead_lettered,
+            total_expired: self.total_expired,
+            wait: self.wait_stats,
+            processing: self.processing_stats,
+            oldest_queued_age_secs,
+            oldest_claimed_age_secs,
+            paused: self.paused,
+            max_depth: self.max_depth,
+        }
+    }
+
     /// Queued tasks that cannot be claimed yet because at least one
     /// dependency is still unfinished (live or dead-lettered). Delayed
     /// tasks (`not_before` in the future) are counted as delayed, not
@@ -314,6 +394,7 @@ impl Queue {
         self.check_capacity(1)?;
         self.drop_result(&task.id);
         self.tasks.insert(task.id.clone(), task);
+        self.total_enqueued += 1;
         Ok(())
     }
 
@@ -394,10 +475,12 @@ impl Queue {
     pub fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), QueueError> {
         self.validate_tasks(&tasks)?;
         self.check_capacity(tasks.len())?;
+        let n = tasks.len() as u64;
         for task in tasks {
             self.drop_result(&task.id);
             self.tasks.insert(task.id.clone(), task);
         }
+        self.total_enqueued += n;
         Ok(())
     }
 
@@ -438,7 +521,9 @@ impl Queue {
             .collect();
         for id in &expired {
             self.tasks.remove(id);
+            self.claimed_at.remove(id);
         }
+        self.total_expired += expired.len() as u64;
         expired
     }
 
@@ -452,13 +537,26 @@ impl Queue {
         self.requeue_expired(now);
         let id = self.next_claimable(now)?.id.clone();
         let effective_priority = self.effective_priority(self.tasks.get(&id)?, now);
-        let task = self.tasks.get_mut(&id)?;
-        task.state = TaskState::Claimed;
-        task.attempts += 1;
-        task.claim_deadline = now + visibility_timeout_secs;
+        let (first_claim, wait_secs) = {
+            let task = self.tasks.get_mut(&id)?;
+            task.state = TaskState::Claimed;
+            task.attempts += 1;
+            task.claim_deadline = now + visibility_timeout_secs;
+            (task.attempts == 1, now.saturating_sub(task.created_at))
+        };
+        // First claim only: the wait sample is created-to-first-claim,
+        // so a re-claim after an expired lease or a retry does not
+        // double-count one piece of work.
+        if first_claim {
+            self.wait_stats.record(wait_secs);
+        }
+        self.total_claimed += 1;
+        self.claimed_at.insert(id.clone(), now);
+        let task = self.tasks.get(&id)?.clone();
+        let claim_deadline = task.claim_deadline;
         Some(ClaimedTask {
-            task: task.clone(),
-            claim_deadline: task.claim_deadline,
+            task,
+            claim_deadline,
             effective_priority,
         })
     }
@@ -553,15 +651,16 @@ impl Queue {
     /// batch, and the caller can retry just the failed ids. No
     /// result is stored for any task — use
     /// [`Queue::ack_with_result`] when a worker produced a return
-    /// value. Returns `(acked, errors)`: the ids acked, in the
-    /// order given, and `(id, message)` pairs for the ones that
-    /// failed. Duplicate ids in the input ack once and error once
-    /// (the second ack finds the task already gone).
-    pub fn ack_many(&mut self, ids: &[String]) -> BatchAcked {
+    /// value. `now` is the ack time: batch acks record processing
+    /// samples like single acks do. Returns `(acked, errors)`: the
+    /// ids acked, in the order given, and `(id, message)` pairs for
+    /// the ones that failed. Duplicate ids in the input ack once and
+    /// error once (the second ack finds the task already gone).
+    pub fn ack_many(&mut self, ids: &[String], now: u64) -> BatchAcked {
         let mut acked = Vec::new();
         let mut errors = Vec::new();
         for id in ids {
-            match self.ack(id) {
+            match self.ack_with_result(id, None, now) {
                 Ok(task) => acked.push(task.id),
                 Err(e) => errors.push((id.clone(), e.to_string())),
             }
@@ -592,6 +691,17 @@ impl Queue {
             return Err(QueueError::NotClaimed(id.into()));
         }
         let task = self.tasks.remove(id).unwrap();
+        // The processing sample is claim-start to ack. `now == 0`
+        // means the caller has no clock (the plain `ack` path): no
+        // sample is recorded rather than a bogus zero-length one.
+        // A claim made before a restart has no recorded start and
+        // likewise contributes no sample.
+        if let Some(start) = self.claimed_at.remove(id) {
+            if now > 0 {
+                self.processing_stats.record(now.saturating_sub(start));
+            }
+        }
+        self.total_acked += 1;
         if let Some(result) = result {
             self.store_result(TaskResult::new(
                 task.id.clone(),
@@ -652,17 +762,25 @@ impl Queue {
         if task.state != TaskState::Claimed {
             return Err(QueueError::NotClaimed(id.into()));
         }
-        if task.attempts >= task.max_attempts {
+        let state = if task.attempts >= task.max_attempts {
             task.state = TaskState::Dead;
             let dead = self.tasks.remove(id).unwrap();
             self.dead.push(dead);
-            Ok(TaskState::Dead)
+            TaskState::Dead
         } else {
             task.state = TaskState::Queued;
             task.not_before = now + backoff_secs;
             task.claim_deadline = 0;
-            Ok(TaskState::Queued)
+            TaskState::Queued
+        };
+        // The claim is over either way — a retry re-records its
+        // start on the next claim, a dead-letter never acks.
+        self.claimed_at.remove(id);
+        self.total_failed += 1;
+        if state == TaskState::Dead {
+            self.total_dead_lettered += 1;
         }
+        Ok(state)
     }
 
     /// Fail a claimed task using the task's own retry policy for the
@@ -710,12 +828,20 @@ impl Queue {
     /// Return expired claims to the queued state.
     pub fn requeue_expired(&mut self, now: u64) -> usize {
         let mut n = 0;
+        let mut lapsed: Vec<String> = Vec::new();
         for task in self.tasks.values_mut() {
             if task.state == TaskState::Claimed && task.claim_deadline <= now {
                 task.state = TaskState::Queued;
                 task.claim_deadline = 0;
+                lapsed.push(task.id.clone());
                 n += 1;
             }
+        }
+        // The lapsed claims ended without an ack, so their
+        // processing samples never happen; the next claim starts a
+        // fresh one.
+        for id in lapsed {
+            self.claimed_at.remove(&id);
         }
         n
     }
@@ -785,6 +911,10 @@ impl Queue {
         self.check_capacity(1)?;
         let task = self.dead.remove(pos).reset_for_requeue();
         self.tasks.insert(task.id.clone(), task.clone());
+        // The task re-enters the live queue, so it counts as an
+        // enqueue for the lifetime total (its first enqueue counted
+        // too — totals count entries, not unique ids).
+        self.total_enqueued += 1;
         Ok(task)
     }
 
@@ -817,6 +947,10 @@ impl Queue {
         self.dead.clear();
         self.results.clear();
         self.result_order.clear();
+        self.claimed_at.clear();
+        // Lifetime totals are deliberately NOT reset: they count
+        // what happened since the queue was loaded, and a purge is
+        // an event in that history, not a fresh start.
         (live, dead)
     }
 
@@ -858,6 +992,20 @@ impl Queue {
             max_depth,
             aging,
             paused,
+            // A restored queue starts with fresh stats: the
+            // snapshot carries no counters or claim starts, so the
+            // totals count what happens after the restore, and a
+            // task claimed before the snapshot contributes no
+            // processing sample when it acks.
+            claimed_at: HashMap::new(),
+            total_enqueued: 0,
+            total_claimed: 0,
+            total_acked: 0,
+            total_failed: 0,
+            total_dead_lettered: 0,
+            total_expired: 0,
+            wait_stats: TimingStats::default(),
+            processing_stats: TimingStats::default(),
         }
     }
 
@@ -909,6 +1057,10 @@ impl Queue {
                     return Err(QueueError::NotClaimed(id.clone()));
                 }
                 self.tasks.remove(id);
+                // Replay never touches the stats counters (they are
+                // in-memory since load), but the claim-start map must
+                // stay consistent with the live tasks.
+                self.claimed_at.remove(id);
                 // A journal line written before results existed
                 // carries no `result` — the ack still replays, it
                 // just stores nothing.
@@ -938,6 +1090,7 @@ impl Queue {
                     task.not_before = *not_before;
                     task.claim_deadline = 0;
                 }
+                self.claimed_at.remove(id);
                 Ok(())
             }
             Record::DeadRequeued { task } => {
@@ -971,6 +1124,7 @@ impl Queue {
                 // are skipped, never an error.
                 for id in ids {
                     self.tasks.remove(id);
+                    self.claimed_at.remove(id);
                 }
                 Ok(())
             }
@@ -979,6 +1133,7 @@ impl Queue {
                 self.dead.clear();
                 self.results.clear();
                 self.result_order.clear();
+                self.claimed_at.clear();
                 Ok(())
             }
             Record::MaxDepthSet { limit } => {

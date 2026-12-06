@@ -18,6 +18,7 @@
 use crate::aging::AgingConfig;
 use crate::protocol::{decode_response, encode_request, Request, Response, MAX_LINE_BYTES};
 use crate::queue::{BatchAcked, BatchFailed, ClaimedTask};
+use crate::stats::QueueStats;
 use crate::task::{Task, TaskState};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -616,6 +617,22 @@ impl Client {
             Response::TaskFound { task, .. } => Ok(task),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "task_found",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Point-in-time statistics for `queue`: live depth, lifetime
+    /// totals, and wait / processing timing. An unknown queue answers
+    /// all-zero stats (the server does not create it).
+    pub fn queue_stats(&mut self, queue: &str) -> Result<QueueStats, ClientError> {
+        let req = Request::QueueStats {
+            queue: queue.to_string(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::QueueStats { stats, .. } => Ok(stats),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "queue_stats",
                 got: Box::new(other),
             }),
         }

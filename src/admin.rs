@@ -12,6 +12,10 @@
 //!   gauge set per loaded queue.
 //! - `GET /queues` — JSON array of `{queue, queued, claimed,
 //!   delayed, waiting, dead, paused}` for every loaded queue.
+//! - `GET /queues/<name>/stats` — JSON [`QueueStats`] for one loaded
+//!   queue (live depth, lifetime totals, wait / processing timing);
+//!   404 when the queue was never loaded. See
+//!   `docs/queue-stats.md`.
 //!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
@@ -92,6 +96,25 @@ pub fn route(method: &str, path: &str, server: &Server) -> (u16, &'static str, S
                 "application/json",
                 serde_json::to_string(&queues).expect("queues are serializable"),
             )
+        }
+        // One queue's stats. Only loaded queues answer: like
+        // `/queues`, this endpoint never creates (or loads from
+        // disk) a queue — the wire `queue_stats` op is the one that
+        // loads a durable queue.
+        path if path.starts_with("/queues/") && path.ends_with("/stats") => {
+            let name = &path["/queues/".len()..path.len() - "/stats".len()];
+            match server.stats_for(name) {
+                Some(stats) => (
+                    200,
+                    "application/json",
+                    serde_json::to_string(&stats).expect("stats are serializable"),
+                ),
+                None => (
+                    404,
+                    "application/json",
+                    r#"{"error":"queue not found"}"#.to_string(),
+                ),
+            }
         }
         _ => (
             404,
@@ -260,6 +283,28 @@ mod tests {
         assert_eq!(emails["queued"], 1);
         assert_eq!(emails["claimed"], 1);
         assert_eq!(emails["paused"], false);
+    }
+
+    #[test]
+    fn queue_stats_endpoint_reports_depth_and_totals() {
+        let server = seeded_server();
+        let (status, _, body) = route("GET", "/queues/emails/stats", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["queue"], "emails");
+        // Seeded: 2 enqueued, 1 claimed, 1 left queued.
+        assert_eq!(parsed["queued"], 1);
+        assert_eq!(parsed["claimed"], 1);
+        assert_eq!(parsed["total_enqueued"], 2);
+        assert_eq!(parsed["total_claimed"], 1);
+        assert_eq!(parsed["wait"]["count"], 1);
+        assert!(parsed["oldest_claimed_age_secs"].is_number());
+    }
+
+    #[test]
+    fn queue_stats_endpoint_404s_for_unknown_queue() {
+        let server = Server::in_memory();
+        assert_eq!(route("GET", "/queues/nope/stats", &server).0, 404);
     }
 
     #[test]

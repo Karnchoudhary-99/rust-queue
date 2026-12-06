@@ -24,6 +24,7 @@ use crate::queue::ClaimedTask;
 use crate::result::TaskResult;
 use crate::retry::RetryPolicy;
 use crate::schedule::Schedule;
+use crate::stats::QueueStats;
 use crate::task::{Task, TaskState};
 use serde::{Deserialize, Serialize};
 
@@ -134,6 +135,12 @@ pub enum Request {
     /// unknown or was acked. Read-only: an unknown queue answers
     /// `None` and the queue is not created.
     GetTask { queue: String, id: String },
+    /// Point-in-time statistics for `queue`: live depth, lifetime
+    /// totals, and wait / processing timing. Answered by
+    /// [`Response::QueueStats`]. Read-only: an unknown queue
+    /// answers all-zero stats and the queue is not created.
+    /// See `docs/queue-stats.md`.
+    QueueStats { queue: String },
     /// Fail a claimed task: retry with backoff, or dead-letter it once
     /// `max_attempts` is reached. When `backoff_secs` is `None` (the
     /// default when omitted) the server uses the task's own retry
@@ -345,6 +352,14 @@ pub enum Response {
         queue: String,
         id: String,
         task: Option<Task>,
+    },
+    /// Statistics for a queue from [`Request::QueueStats`]: live
+    /// depth, lifetime totals, and wait / processing timing. An
+    /// unknown queue answers all-zero stats (see
+    /// [`QueueStats::empty`](crate::stats::QueueStats::empty)).
+    QueueStats {
+        queue: String,
+        stats: QueueStats,
     },
     Failed {
         queue: String,
@@ -603,6 +618,9 @@ mod tests {
                 queue: "emails".into(),
                 id: "t1".into(),
             },
+            Request::QueueStats {
+                queue: "emails".into(),
+            },
             Request::RequeueDead {
                 queue: "emails".into(),
                 id: "t1".into(),
@@ -805,6 +823,10 @@ mod tests {
                 queue: "q".into(),
                 id: "t1".into(),
                 result: None,
+            },
+            Response::QueueStats {
+                queue: "q".into(),
+                stats: QueueStats::empty("q"),
             },
             Response::Failed {
                 queue: "q".into(),

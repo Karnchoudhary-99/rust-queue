@@ -930,3 +930,28 @@ fn client_ack_many_and_fail_many_round_trip() {
     assert_eq!(status.delayed, 1);
     assert_eq!(status.claimed, 0);
 }
+
+#[test]
+fn client_queue_stats_reports_totals_and_timing() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client.enqueue("emails", task("t1")).expect("enqueue t1");
+    client.enqueue("emails", task("t2")).expect("enqueue t2");
+    let claimed = client.claim("emails", 30).expect("claim").expect("a task");
+    client.ack("emails", &claimed.task.id).expect("ack");
+
+    let stats = client.queue_stats("emails").expect("queue stats");
+    assert_eq!(stats.queue, "emails");
+    assert_eq!(stats.queued, 1);
+    assert_eq!(stats.claimed, 0);
+    assert_eq!(stats.total_enqueued, 2);
+    assert_eq!(stats.total_claimed, 1);
+    assert_eq!(stats.total_acked, 1);
+    assert_eq!(stats.wait.count, 1);
+    assert_eq!(stats.processing.count, 1);
+
+    // An unknown queue answers all-zero stats, not an error.
+    let stats = client.queue_stats("never-seen").expect("unknown stats");
+    assert_eq!(stats.queue, "never-seen");
+    assert_eq!((stats.queued, stats.total_enqueued), (0, 0));
+}
