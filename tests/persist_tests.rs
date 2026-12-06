@@ -917,7 +917,10 @@ fn batch_ack_survives_journal_replay() {
         pq.enqueue(demo_task("t3")).unwrap();
         pq.claim_many(1000, 30, 3).unwrap();
         let (acked, errors) = pq
-            .ack_many(&["t1".to_string(), "t2".to_string(), "nope".to_string()])
+            .ack_many(
+                &["t1".to_string(), "t2".to_string(), "nope".to_string()],
+                1000,
+            )
             .unwrap();
         assert_eq!(acked, vec!["t1".to_string(), "t2".to_string()]);
         assert_eq!(errors.len(), 1);

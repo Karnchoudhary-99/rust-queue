@@ -353,7 +353,7 @@ fn run_admin(
             let spec =
                 arg.ok_or("ack-many needs a comma-separated id list, e.g. rq ack-many t1,t2")?;
             let ids: Vec<String> = spec.split(',').map(str::to_string).collect();
-            let (acked, errors) = store.ack_many(&ids).map_err(|e| e.to_string())?;
+            let (acked, errors) = store.ack_many(&ids, now).map_err(|e| e.to_string())?;
             println!("acked {} task(s): {}", acked.len(), acked.join(", "));
             for (id, message) in &errors {
                 println!("error: {id}: {message}");

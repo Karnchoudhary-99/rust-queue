@@ -85,10 +85,11 @@ pub trait QueueStore: Send {
     /// Acknowledge several claimed tasks at once (see
     /// [`Queue::ack_many`](crate::queue::Queue::ack_many)). Returns
     /// `(acked, errors)`: the ids acked, and `(id, message)` pairs
-    /// for the ones that failed. A journal failure part-way through
-    /// leaves the earlier acks applied (durable backends) and
-    /// returns the error.
-    fn ack_many(&mut self, ids: &[String]) -> Result<BatchAcked, StoreError>;
+    /// for the ones that failed. `now` is the ack time: batch acks
+    /// record processing samples like single acks do. A journal
+    /// failure part-way through leaves the earlier acks applied
+    /// (durable backends) and returns the error.
+    fn ack_many(&mut self, ids: &[String], now: u64) -> Result<BatchAcked, StoreError>;
 
     /// Fail several claimed tasks at once, each with its own retry
     /// policy (see [`Queue::fail_many`](crate::queue::Queue::fail_many)).
@@ -241,8 +242,8 @@ impl QueueStore for Queue {
         Ok(Queue::ack(self, id)?)
     }
 
-    fn ack_many(&mut self, ids: &[String]) -> Result<BatchAcked, StoreError> {
-        Ok(Queue::ack_many(self, ids))
+    fn ack_many(&mut self, ids: &[String], now: u64) -> Result<BatchAcked, StoreError> {
+        Ok(Queue::ack_many(self, ids, now))
     }
 
     fn fail_many(&mut self, ids: &[String], now: u64) -> Result<BatchFailed, StoreError> {
@@ -385,8 +386,8 @@ impl QueueStore for PersistentQueue {
         Ok(PersistentQueue::ack(self, id)?)
     }
 
-    fn ack_many(&mut self, ids: &[String]) -> Result<BatchAcked, StoreError> {
-        Ok(PersistentQueue::ack_many(self, ids)?)
+    fn ack_many(&mut self, ids: &[String], now: u64) -> Result<BatchAcked, StoreError> {
+        Ok(PersistentQueue::ack_many(self, ids, now)?)
     }
 
     fn fail_many(&mut self, ids: &[String], now: u64) -> Result<BatchFailed, StoreError> {

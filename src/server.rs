@@ -562,10 +562,11 @@ impl Server {
             Request::Ack { queue, id, result } => match self.store(&mut stores, &queue) {
                 Ok(store) => {
                     let result_stored = result.is_some();
-                    let acked = match result {
-                        Some(value) => store.ack_with_result(&id, Some(value), now),
-                        None => store.ack(&id),
-                    };
+                    // Both paths go through `ack_with_result` with the
+                    // server clock: a plain ack records its processing
+                    // sample like an ack with a result does (the
+                    // clock-less `ack` records none).
+                    let acked = store.ack_with_result(&id, result, now);
                     match acked {
                         Ok(task) => Response::Acked {
                             queue,
@@ -585,7 +586,7 @@ impl Server {
                 // Acks are not new work: they stay available while
                 // draining, like a single ack, so a worker finishing
                 // a batch during a drain can still complete it.
-                Ok(store) => match store.ack_many(&ids) {
+                Ok(store) => match store.ack_many(&ids, now) {
                     Ok((acked, errors)) => Response::AckedMany {
                         queue,
                         acked,

@@ -421,8 +421,9 @@ impl PersistentQueue {
     /// sees a partial batch, not a silent loss. Bad ids (unknown,
     /// or not claimed) are reported in `errors` and never journaled,
     /// so a rejected ack leaves no record a replay would choke on.
-    /// No result is stored for any task.
-    pub fn ack_many(&mut self, ids: &[String]) -> Result<BatchAcked, PersistError> {
+    /// No result is stored for any task. `now` is the ack time, so
+    /// batch acks record processing samples like single acks do.
+    pub fn ack_many(&mut self, ids: &[String], now: u64) -> Result<BatchAcked, PersistError> {
         let mut acked = Vec::new();
         let mut errors = Vec::new();
         for id in ids {
@@ -442,7 +443,7 @@ impl PersistentQueue {
                 id: id.clone(),
                 result: None,
             })?;
-            acked.push(self.queue.ack(id)?.id);
+            acked.push(self.queue.ack_with_result(id, None, now)?.id);
         }
         Ok((acked, errors))
     }
