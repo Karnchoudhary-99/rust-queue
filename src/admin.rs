@@ -329,10 +329,8 @@ fn serve_conn(mut stream: TcpStream, server: &Server) {
         return;
     }
     let mut body_bytes = vec![0u8; content_length];
-    if content_length > 0 {
-        if reader.read_exact(&mut body_bytes).is_err() {
-            return;
-        }
+    if content_length > 0 && reader.read_exact(&mut body_bytes).is_err() {
+        return;
     }
     let body = String::from_utf8_lossy(&body_bytes);
     let (status, content_type, body) = route(method, path, &body, server);
