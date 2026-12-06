@@ -28,6 +28,69 @@ use std::net::{TcpListener, TcpStream};
 /// that sends more than this is broken, and the connection is closed.
 const MAX_HEAD_BYTES: usize = 8192;
 
+/// Cap on a JSON request body: the admin API takes small control
+/// payloads (one task, one config), never bulk data. Anything bigger
+/// is answered 413 so a stray client cannot grow the server.
+const MAX_BODY_BYTES: usize = 1_048_576;
+
+/// One `?key=value&key=value` query string, parsed leniently: unknown
+/// keys are ignored, a bad value falls back to the default (an
+/// operator typo must never 500 a listing).
+#[derive(Debug, Default, PartialEq)]
+struct Query {
+    /// `state=Queued|Claimed|Done|Dead` filter for task listings.
+    state: Option<crate::task::TaskState>,
+    /// `limit=N` page size for task listings.
+    limit: Option<usize>,
+    /// `offset=N` page start for task listings.
+    offset: usize,
+}
+
+/// Parse `a=1&b=2` (no leading `?`). Values are percent-decoded;
+/// `+` stays a literal plus — task ids are not form-encoded.
+fn parse_query(raw: &str) -> Query {
+    let mut q = Query::default();
+    for pair in raw.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let v = pct_decode(v);
+        match k {
+            "state" => {
+                q.state = serde_json::from_value(serde_json::Value::String(v)).ok();
+            }
+            "limit" => q.limit = v.parse().ok(),
+            "offset" => q.offset = v.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    q
+}
+
+/// Decode `%XX` escapes; a malformed escape is left as-is rather than
+/// failing the whole request.
+fn pct_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Pure routing: method + path in, `(status, content-type, body)` out.
 /// No sockets involved, so tests drive it directly.
 pub fn route(method: &str, path: &str, server: &Server) -> (u16, &'static str, String) {
@@ -331,6 +394,33 @@ mod tests {
         let server = Server::in_memory();
         assert_eq!(route("GET", "/nope", &server).0, 404);
         assert_eq!(route("POST", "/healthz", &server).0, 405);
+    }
+
+    #[test]
+    fn query_parses_state_limit_offset() {
+        let q = parse_query("state=Queued&limit=10&offset=20");
+        assert_eq!(q.state, Some(crate::task::TaskState::Queued));
+        assert_eq!(q.limit, Some(10));
+        assert_eq!(q.offset, 20);
+    }
+
+    #[test]
+    fn query_ignores_unknown_keys_and_bad_values() {
+        // Unknown keys and unparseable values fall back to defaults
+        // instead of erroring — a typo must never break a listing.
+        let q = parse_query("bogus=1&limit=abc&offset=-5&state=Nope");
+        assert_eq!(q.state, None);
+        assert_eq!(q.limit, None);
+        assert_eq!(q.offset, 0);
+        assert_eq!(parse_query(""), Query::default());
+    }
+
+    #[test]
+    fn pct_decode_handles_escapes_and_malformed_input() {
+        assert_eq!(pct_decode("a%20b%2Fc"), "a b/c");
+        assert_eq!(pct_decode("100%"), "100%");
+        assert_eq!(pct_decode("%zz"), "%zz");
+        assert_eq!(pct_decode("plain"), "plain");
     }
 
     #[test]
