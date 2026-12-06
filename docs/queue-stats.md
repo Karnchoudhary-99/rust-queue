@@ -34,8 +34,8 @@ snapshot: live depth, lifetime totals, and two timing distributions.
   `oldest_claimed_age_secs` (from the claim's start, so it is how
   long a worker has held the task). Both are `null` when nothing
   is in that state.
-- **Config** — `paused` and `max_depth`, so one call also answers
-  "is this queue paused, and is it capped".
+- **Config** — `paused` and `max_depth`, plus `rate_limit`, so one
+  call also answers "is this queue paused, capped, or throttled".
 
 No percentiles: the queue keeps no per-task history, so a percentile
 would need a reservoir the queue does not have — min / max / mean is
@@ -82,7 +82,7 @@ knowing:
 
 ```text
 -> {"op":"queue_stats","queue":"emails"}
-<- {"op":"queue_stats","queue":"emails","stats":{"queue":"emails","queued":1,"claimed":0,"delayed":0,"waiting":0,"dead":0,"results_stored":0,"total_enqueued":2,"total_claimed":1,"total_acked":1,"total_failed":0,"total_dead_lettered":0,"total_expired":0,"wait":{"count":1,"total_secs":0,"min_secs":0,"max_secs":0},"processing":{"count":1,"total_secs":0,"min_secs":0,"max_secs":0},"oldest_queued_age_secs":0,"oldest_claimed_age_secs":null,"paused":false,"max_depth":null}}
+<- {"op":"queue_stats","queue":"emails","stats":{"queue":"emails","queued":1,"claimed":0,"delayed":0,"waiting":0,"dead":0,"results_stored":0,"total_enqueued":2,"total_claimed":1,"total_acked":1,"total_failed":0,"total_dead_lettered":0,"total_expired":0,"wait":{"count":1,"total_secs":0,"min_secs":0,"max_secs":0},"processing":{"count":1,"total_secs":0,"min_secs":0,"max_secs":0},"oldest_queued_age_secs":0,"oldest_claimed_age_secs":null,"paused":false,"max_depth":null,"rate_limit":null}}
 ```
 
 ```sh

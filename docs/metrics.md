@@ -60,6 +60,7 @@ Counters (all `rust_queue_*_total`):
 | `schedules_fired` | Scheduled tasks fired. |
 | `duplicates` | Duplicate enqueues skipped by idempotency key (nothing stored). |
 | `rejected` | Enqueues rejected because the queue was at its capacity cap (`rust_queue_rejected_total{reason="full"}`). Direct producer enqueues only — scheduled firings lost to a full queue count as `errors`. See [capacity.md](capacity.md). |
+| `rate_limited` | Enqueues rejected because the queue's intake bucket was empty (`rust_queue_rejected_total{reason="rate_limited"}`). Direct producer enqueues only — scheduled firings lost to the limit count as `errors`. See [rate-limiting.md](rate-limiting.md). |
 | `aged_claims` | Claims where priority aging lifted the task above its base priority (`rust_queue_aged_claims_total`). A steadily climbing count means low-priority work is only getting done because aging rescued it. See [priority-aging.md](priority-aging.md). |
 | `results_stored` | Acks that stored a task result (`rust_queue_results_stored_total`). See [task-results.md](task-results.md). |
 | `claims_extended` | Claim extensions granted (`rust_queue_claims_extended_total`). See [claim-heartbeat.md](claim-heartbeat.md). |

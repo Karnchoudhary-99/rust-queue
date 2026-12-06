@@ -955,3 +955,29 @@ fn client_queue_stats_reports_totals_and_timing() {
     assert_eq!(stats.queue, "never-seen");
     assert_eq!((stats.queued, stats.total_enqueued), (0, 0));
 }
+
+#[test]
+fn client_set_rate_limit_and_status_reports_config() {
+    use rust_queue::RateLimit;
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    assert_eq!(client.status("q").unwrap().rate_limit, None);
+    assert_eq!(
+        client.set_rate_limit("q", RateLimit::new(1.0, 1)).unwrap(),
+        RateLimit::new(1.0, 1)
+    );
+    assert_eq!(
+        client.status("q").unwrap().rate_limit,
+        RateLimit::new(1.0, 1)
+    );
+    client.enqueue("q", task("a")).unwrap();
+    // Bucket empty: a typed server error naming the queue as
+    // rate-limited.
+    let err = client.enqueue("q", task("b")).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("is rate-limited (1/s)"), "{msg}");
+    // Clearing the limit lets the same enqueue land.
+    assert_eq!(client.set_rate_limit("q", None).unwrap(), None);
+    assert_eq!(client.status("q").unwrap().rate_limit, None);
+    client.enqueue("q", task("b")).unwrap();
+}

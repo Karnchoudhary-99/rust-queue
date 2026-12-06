@@ -12,6 +12,7 @@ pub mod metrics;
 pub mod persist;
 pub mod protocol;
 pub mod queue;
+pub mod rate_limit;
 pub mod result;
 pub mod retry;
 pub mod schedule;
@@ -31,6 +32,7 @@ pub use queue::{
     BatchAcked, BatchErrors, BatchFailed, ClaimedTask, EnqueueOutcome, Queue, QueueError,
     MAX_CLAIM_EXTENSION_SECS,
 };
+pub use rate_limit::{RateLimit, RateLimiter};
 pub use result::{TaskResult, MAX_STORED_RESULTS};
 pub use retry::{seed_for, RetryPolicy};
 pub use schedule::{Schedule, ScheduleError, ScheduleRegistry};

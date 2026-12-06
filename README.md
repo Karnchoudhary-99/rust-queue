@@ -165,7 +165,7 @@ The roadmap is complete; the pace rule holds the public flip until
   process loaded the queue), wait (created to first claim) and
   processing (claim start to ack) timing as count / total / min /
   max with a derived mean, and oldest queued / claimed ages — plus
-  `paused` and `max_depth`. Read-only: an unknown queue answers
+  `paused`, `max_depth`, and `rate_limit`. Read-only: an unknown queue answers
   all-zero stats and is never created, a queue on disk is loaded
   first so the depth survives restarts, nothing is journaled, and
   the op stays available while the server drains. Totals and timing
@@ -175,6 +175,25 @@ The roadmap is complete; the pace rule holds the public flip until
   `rq stats` on the CLI, `GET /queues/<name>/stats` on the admin
   port (loaded queues only).
   See [docs/queue-stats.md](docs/queue-stats.md).
+- [x] Per-queue rate limiting (2026-12-06): token-bucket intake
+  limiting — `rate_per_sec` tasks per second on average with
+  bursts of up to `burst`, clocked by the task's `created_at`
+  (stamped by the server on intake). Enqueues past the bucket are
+  rejected with a `queue … is rate-limited` error, batches
+  atomically (one token per task), and counted as
+  `rust_queue_rejected_total{reason="rate_limited"}`. Validation
+  errors win over the cap, the cap wins over the rate limit;
+  idempotent duplicates are still reported when limited, and
+  `requeue_dead` never spends a token. Set with the
+  `set_rate_limit` wire op, `Client::set_rate_limit`, or
+  `rq rate-limit <rate>:<burst>|none`; reported in `status` as
+  `rate_limit` and in `queue_stats`. The config is journaled in
+  durable mode and folded into checkpoints, so it survives
+  restarts — the bucket itself is in-memory and refills on
+  restart. The scheduler ticker now stamps `created_at` on fired
+  tasks, so scheduled firings refill the bucket correctly (and
+  their wait-time stats are no longer inflated).
+  See [docs/rate-limiting.md](docs/rate-limiting.md).
 
 ## Quick start
 

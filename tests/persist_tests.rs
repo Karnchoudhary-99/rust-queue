@@ -1,6 +1,8 @@
 //! Persistence tests: journal replay, torn-line tolerance, snapshots.
 use rust_queue::persist::{replay, Journal, PersistentQueue, Record, Snapshot};
-use rust_queue::{AgingConfig, EnqueueOutcome, Priority, Queue, QueueError, Task, TaskState};
+use rust_queue::{
+    AgingConfig, EnqueueOutcome, Priority, Queue, QueueError, RateLimit, Task, TaskState,
+};
 use std::fs;
 use std::path::PathBuf;
 
@@ -119,15 +121,7 @@ fn snapshot_round_trips_queue_state_and_leaves_no_temp_file() {
     assert_eq!(snap.format_version, 1);
     assert_eq!(snap.queue, "demo");
     assert_eq!(snap.tasks.len(), 2);
-    let restored = Queue::restore(
-        snap.queue,
-        snap.tasks,
-        snap.dead,
-        snap.max_depth,
-        snap.aging,
-        snap.results,
-        snap.paused,
-    );
+    let restored = Queue::restore(snap);
     assert_eq!(restored.len(), 2);
     assert!(!restored.is_paused());
     let _ = fs::remove_dir_all(&dir);
@@ -955,5 +949,108 @@ fn batch_fail_survives_journal_replay() {
     assert!(pq.claim(1001, 30).unwrap().is_none());
     let claimed = pq.claim(1005, 30).unwrap().unwrap();
     assert!(claimed.task.id == "t1" || claimed.task.id == "t2");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rate_limit_survives_restart_and_checkpoint() {
+    let dir = tmpdir("rate-limit-restart");
+    let mut q = PersistentQueue::open(&dir, "demo").unwrap();
+    q.set_rate_limit(RateLimit::new(1.0, 2)).unwrap();
+    q.enqueue(demo_task("t1")).unwrap();
+    q.enqueue(demo_task("t2")).unwrap();
+    // Burst spent (all tasks stamp created_at 0, so no refill):
+    // the third enqueue is rejected.
+    assert!(matches!(
+        q.enqueue(demo_task("t3")).unwrap_err(),
+        rust_queue::persist::PersistError::Queue(QueueError::RateLimited { .. })
+    ));
+    // Restart: the limit is replayed from the journal, and the third
+    // task was never journaled, so it stays gone. The bucket refills
+    // on restart (burst 2), so the next two enqueues are admitted
+    // again before the bucket empties.
+    drop(q);
+    let mut q = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(q.queue().rate_limit(), RateLimit::new(1.0, 2));
+    assert_eq!(q.queue().live_len(), 2);
+    q.enqueue(demo_task("t3")).unwrap();
+    q.enqueue(demo_task("t4")).unwrap();
+    assert!(q.enqueue(demo_task("t5")).is_err());
+    // Checkpoint folds the limit into the snapshot; the journal is
+    // truncated, so the reopen below reads the snapshot only.
+    q.checkpoint().unwrap();
+    drop(q);
+    let q = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(q.queue().rate_limit(), RateLimit::new(1.0, 2));
+    assert_eq!(q.queue().live_len(), 4);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rate_limited_enqueue_writes_no_journal_record() {
+    let dir = tmpdir("rate-limit-no-journal");
+    let mut q = PersistentQueue::open(&dir, "demo").unwrap();
+    q.set_rate_limit(RateLimit::new(1.0, 1)).unwrap();
+    q.enqueue(demo_task("t1")).unwrap();
+    assert!(matches!(
+        q.enqueue(demo_task("t2")).unwrap_err(),
+        rust_queue::persist::PersistError::Queue(QueueError::RateLimited { .. })
+    ));
+    // The journal holds exactly the limit change + the one accepted
+    // enqueue: a restart must not resurrect the rejected task.
+    let journal = fs::read_to_string(dir.join("journal.log")).unwrap();
+    assert_eq!(journal.lines().count(), 2);
+    drop(q);
+    let q = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(q.queue().live_len(), 1);
+    assert!(q.queue().get("t2").is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rate_limit_set_record_round_trips_through_journal_replay() {
+    let dir = tmpdir("pq-rate-limit-record");
+    let path = dir.join("journal.log");
+    let records = vec![
+        Record::RateLimitSet {
+            rate_limit: RateLimit::new(5.0, 2),
+        },
+        Record::Enqueued {
+            task: demo_task("t1"),
+        },
+        Record::RateLimitSet { rate_limit: None },
+    ];
+    {
+        let mut journal = Journal::open(&path).unwrap();
+        for r in &records {
+            journal.append(r).unwrap();
+        }
+    }
+    let replayed = replay(&path).unwrap();
+    assert_eq!(replayed.records.len(), 3);
+    let mut q = Queue::new("demo");
+    for record in &replayed.records {
+        q.apply_record(record).unwrap();
+    }
+    // The last record cleared the limit again.
+    assert_eq!(q.rate_limit(), None);
+    assert_eq!(q.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_without_rate_limit_field_still_loads_as_unlimited() {
+    // Snapshots written before rate limiting existed carry no
+    // `rate_limit` key; the serde default must keep them loadable
+    // (unlimited).
+    let dir = tmpdir("pq-rate-limit-old-snapshot");
+    let path = dir.join("snapshot.json");
+    fs::write(
+        &path,
+        r#"{"format_version":1,"queue":"demo","tasks":[],"dead":[],"max_depth":null,"aging":null}"#,
+    )
+    .unwrap();
+    let snap = Snapshot::read_from(&path).unwrap().expect("snapshot");
+    assert_eq!(snap.rate_limit, None);
     let _ = fs::remove_dir_all(&dir);
 }

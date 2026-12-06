@@ -20,6 +20,11 @@ pub struct Metrics {
     duplicates: AtomicU64,
     /// Enqueues rejected because the queue was at its capacity cap.
     rejected: AtomicU64,
+    /// Enqueues rejected because the queue's intake bucket was
+    /// empty (rate limit). Kept apart from `rejected` so the two
+    /// backpressure causes render under different `reason` labels
+    /// of the same `rust_queue_rejected_total` metric.
+    rate_limited: AtomicU64,
     /// Claims where aging lifted the task above its base priority —
     /// the task was claimed at an effective priority higher than the
     /// one it was enqueued with.
@@ -80,6 +85,14 @@ impl Metrics {
     pub fn inc_rejected(&self) {
         self.rejected.fetch_add(1, Ordering::Relaxed);
     }
+    /// An enqueue (or enqueue_many batch) rejected because the
+    /// queue's intake bucket was empty — rate limiting, not a caller
+    /// bug. Like [`Metrics::inc_rejected`], direct producer
+    /// enqueues only; scheduled firings lost to the limit count as
+    /// errors, not here.
+    pub fn inc_rate_limited(&self) {
+        self.rate_limited.fetch_add(1, Ordering::Relaxed);
+    }
     /// A claim where priority aging lifted the task above its base
     /// priority (see [`AgingConfig`](crate::aging::AgingConfig)).
     pub fn inc_aged_claims(&self) {
@@ -114,6 +127,7 @@ impl Metrics {
             schedules_fired: self.schedules_fired.load(Ordering::Relaxed),
             duplicates: self.duplicates.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
+            rate_limited: self.rate_limited.load(Ordering::Relaxed),
             aged_claims: self.aged_claims.load(Ordering::Relaxed),
             results_stored: self.results_stored.load(Ordering::Relaxed),
             claims_extended: self.claims_extended.load(Ordering::Relaxed),
@@ -144,6 +158,8 @@ pub struct MetricsSnapshot {
     pub duplicates: u64,
     /// Enqueues rejected because the queue was at capacity.
     pub rejected: u64,
+    /// Enqueues rejected because the intake bucket was empty.
+    pub rate_limited: u64,
     /// Claims where aging lifted the task above its base priority.
     pub aged_claims: u64,
     /// Acks that stored a task result.
@@ -237,14 +253,19 @@ impl MetricsSnapshot {
             ));
         }
         // Rejections carry a reason label so new backpressure causes
-        // can be added without renaming the metric. Only "full"
-        // exists today.
+        // can be added without renaming the metric. "full" is a queue
+        // at its capacity cap; "rate_limited" is an empty intake
+        // bucket.
         out.push_str(
             "# HELP rust_queue_rejected_total Enqueues rejected by backpressure.\n# TYPE rust_queue_rejected_total counter\n",
         );
         out.push_str(&format!(
             "rust_queue_rejected_total{{reason=\"full\"}} {}\n",
             self.rejected
+        ));
+        out.push_str(&format!(
+            "rust_queue_rejected_total{{reason=\"rate_limited\"}} {}\n",
+            self.rate_limited
         ));
         for (name, help) in [
             ("rust_queue_queued", "Ready-to-claim tasks per queue."),
@@ -351,6 +372,18 @@ mod tests {
         assert!(m
             .render_prometheus()
             .contains("rust_queue_rejected_total{reason=\"full\"} 2\n"));
+    }
+
+    #[test]
+    fn rate_limited_counter_renders_with_own_reason() {
+        let m = Metrics::new();
+        m.inc_rate_limited();
+        let snap = m.snapshot();
+        assert_eq!(snap.rate_limited, 1);
+        assert_eq!(snap.rejected, 0);
+        let text = m.render_prometheus();
+        assert!(text.contains("rust_queue_rejected_total{reason=\"rate_limited\"} 1\n"));
+        assert!(text.contains("rust_queue_rejected_total{reason=\"full\"} 0\n"));
     }
 
     #[test]

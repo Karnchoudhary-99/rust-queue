@@ -21,6 +21,7 @@
 //! `{"op":"error","message":"..."}` and the next line is read normally.
 use crate::aging::AgingConfig;
 use crate::queue::ClaimedTask;
+use crate::rate_limit::RateLimit;
 use crate::result::TaskResult;
 use crate::retry::RetryPolicy;
 use crate::schedule::Schedule;
@@ -230,6 +231,17 @@ pub enum Request {
         queue: String,
         aging: Option<AgingConfig>,
     },
+    /// Set the intake rate limit for `queue` (`None` = unlimited,
+    /// the default). Creates the queue if needed. Answered by
+    /// [`Response::RateLimitSet`]. The config is durable: in
+    /// durable mode it is journaled and survives restarts and
+    /// checkpoints. An invalid config (rate <= 0, non-finite, or
+    /// burst 0) is rejected with an error. See
+    /// `docs/rate-limiting.md`.
+    SetRateLimit {
+        queue: String,
+        rate_limit: Option<RateLimit>,
+    },
     /// Pause (`paused: true`) or resume (`paused: false`) `queue`.
     /// While paused no task can be claimed, but enqueues still land
     /// and in-flight work can still be acked or failed. Creates the
@@ -414,6 +426,11 @@ pub enum Response {
         /// aging).
         #[serde(default)]
         aging: Option<AgingConfig>,
+        /// The intake rate limit, if one is set. Defaults to `None`
+        /// for responses from older servers (which had no rate
+        /// limiting).
+        #[serde(default)]
+        rate_limit: Option<RateLimit>,
         /// Whether the queue is paused: no task can be claimed
         /// while paused. Defaults to `false` for responses from
         /// older servers (which had no pause).
@@ -429,6 +446,11 @@ pub enum Response {
     AgingSet {
         queue: String,
         aging: Option<AgingConfig>,
+    },
+    /// The intake rate limit for a queue was set (or cleared).
+    RateLimitSet {
+        queue: String,
+        rate_limit: Option<RateLimit>,
     },
     /// The queue was paused or resumed.
     PausedSet {
@@ -651,6 +673,14 @@ mod tests {
                 queue: "emails".into(),
                 aging: None,
             },
+            Request::SetRateLimit {
+                queue: "emails".into(),
+                rate_limit: RateLimit::new(10.0, 5),
+            },
+            Request::SetRateLimit {
+                queue: "emails".into(),
+                rate_limit: None,
+            },
             Request::SetPaused {
                 queue: "emails".into(),
                 paused: true,
@@ -855,6 +885,7 @@ mod tests {
                 in_flight: 3,
                 max_depth: Some(100),
                 aging: AgingConfig::new(60, 2),
+                rate_limit: RateLimit::new(10.0, 5),
                 paused: true,
             },
             Response::MaxDepthSet {
@@ -1002,6 +1033,47 @@ mod tests {
                 queue,
                 aging: None
             } if queue == "q"
+        ));
+    }
+
+    #[test]
+    fn set_rate_limit_decodes_with_and_without_config() {
+        let req = decode_request(
+            r#"{"op":"set_rate_limit","queue":"q","rate_limit":{"rate_per_sec":10.0,"burst":5}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            req,
+            Request::SetRateLimit {
+                queue,
+                rate_limit: Some(_)
+            } if queue == "q"
+        ));
+        let req =
+            decode_request(r#"{"op":"set_rate_limit","queue":"q","rate_limit":null}"#).unwrap();
+        assert!(matches!(
+            req,
+            Request::SetRateLimit {
+                queue,
+                rate_limit: None
+            } if queue == "q"
+        ));
+    }
+
+    #[test]
+    fn status_decodes_without_rate_limit_for_old_servers() {
+        // Responses from servers that predate rate limiting carry no
+        // `rate_limit` key; the default keeps them decodable.
+        let resp = decode_response(
+            r#"{"op":"status","queue":"q","queued":1,"claimed":0,"delayed":0,"waiting":0,"dead":0,"draining":false,"in_flight":0,"max_depth":null,"aging":null,"paused":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            resp,
+            Response::Status {
+                rate_limit: None,
+                ..
+            }
         ));
     }
 

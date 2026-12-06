@@ -8,6 +8,7 @@
 use crate::aging::AgingConfig;
 use crate::persist::{PersistError, PersistentQueue};
 use crate::queue::{BatchAcked, BatchFailed, ClaimedTask, EnqueueOutcome, Queue, QueueError};
+use crate::rate_limit::RateLimit;
 use crate::result::TaskResult;
 use crate::stats::QueueStats;
 use crate::task::{Task, TaskState};
@@ -35,6 +36,19 @@ impl StoreError {
             self,
             StoreError::Queue(QueueError::QueueFull { .. })
                 | StoreError::Persist(PersistError::Queue(QueueError::QueueFull { .. }))
+        )
+    }
+
+    /// True when this error is a rate-limit rejection — the queue's
+    /// intake bucket was empty. Like [`StoreError::is_queue_full`],
+    /// both the direct and the durable-wrapped shapes count, so the
+    /// server can count rate-limited enqueues separately from
+    /// generic errors.
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(
+            self,
+            StoreError::Queue(QueueError::RateLimited { .. })
+                | StoreError::Persist(PersistError::Queue(QueueError::RateLimited { .. }))
         )
     }
 }
@@ -172,6 +186,15 @@ pub trait QueueStore: Send {
 
     /// The priority-aging config, if one is set.
     fn aging(&self) -> Option<AgingConfig>;
+
+    /// Set (or clear, with `None`) the intake rate limit.
+    /// Durable backends journal the change, so it survives a restart.
+    /// An invalid config (rate <= 0, non-finite, or burst 0) is
+    /// rejected.
+    fn set_rate_limit(&mut self, rate_limit: Option<RateLimit>) -> Result<(), StoreError>;
+
+    /// The intake rate limit, if one is set.
+    fn rate_limit(&self) -> Option<RateLimit>;
 
     /// Pause (`true`) or resume (`false`) the queue: while paused
     /// no task can be claimed. Durable backends journal the change,
@@ -335,6 +358,14 @@ impl QueueStore for Queue {
         Queue::aging(self)
     }
 
+    fn set_rate_limit(&mut self, rate_limit: Option<RateLimit>) -> Result<(), StoreError> {
+        Ok(Queue::set_rate_limit(self, rate_limit)?)
+    }
+
+    fn rate_limit(&self) -> Option<RateLimit> {
+        Queue::rate_limit(self)
+    }
+
     fn set_paused(&mut self, paused: bool) -> Result<(), StoreError> {
         Queue::set_paused(self, paused);
         Ok(())
@@ -480,6 +511,14 @@ impl QueueStore for PersistentQueue {
 
     fn aging(&self) -> Option<AgingConfig> {
         self.queue().aging()
+    }
+
+    fn set_rate_limit(&mut self, rate_limit: Option<RateLimit>) -> Result<(), StoreError> {
+        Ok(PersistentQueue::set_rate_limit(self, rate_limit)?)
+    }
+
+    fn rate_limit(&self) -> Option<RateLimit> {
+        self.queue().rate_limit()
     }
 
     fn set_paused(&mut self, paused: bool) -> Result<(), StoreError> {

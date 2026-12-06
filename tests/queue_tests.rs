@@ -1,5 +1,5 @@
 use rust_queue::{
-    AgingConfig, EnqueueOutcome, Priority, Queue, QueueError, Task, TaskState,
+    AgingConfig, EnqueueOutcome, Priority, Queue, QueueError, RateLimit, Snapshot, Task, TaskState,
     MAX_CLAIM_EXTENSION_SECS, MAX_STORED_RESULTS,
 };
 
@@ -1521,4 +1521,168 @@ fn stats_idempotent_duplicate_does_not_count_as_enqueue() {
         EnqueueOutcome::Duplicate("a".to_string())
     );
     assert_eq!(q.stats(100).total_enqueued, 1);
+}
+
+fn rated_task(id: &str, created_at: u64) -> Task {
+    let mut t = task(id);
+    t.created_at = created_at;
+    t
+}
+
+#[test]
+fn rate_limit_off_by_default() {
+    let mut q = Queue::new("q");
+    assert_eq!(q.rate_limit(), None);
+    for i in 0..100 {
+        q.enqueue(rated_task(&format!("t{i}"), 1000)).unwrap();
+    }
+    assert_eq!(q.len(), 100);
+}
+
+#[test]
+fn rate_limit_admits_burst_then_rejects() {
+    let mut q = Queue::new("q");
+    q.set_rate_limit(RateLimit::new(1.0, 3)).unwrap();
+    assert_eq!(q.rate_limit(), RateLimit::new(1.0, 3));
+    for i in 0..3 {
+        q.enqueue(rated_task(&format!("t{i}"), 1000)).unwrap();
+    }
+    // Burst spent at t=1000: the fourth enqueue at the same instant
+    // is rejected with the rate error, and stores nothing.
+    let err = q.enqueue(rated_task("t3", 1000)).unwrap_err();
+    assert!(matches!(err, QueueError::RateLimited { .. }));
+    assert_eq!(err.to_string(), "queue q is rate-limited (1/s)");
+    assert_eq!(q.len(), 3);
+}
+
+#[test]
+fn rate_limit_refills_over_time() {
+    let mut q = Queue::new("q");
+    q.set_rate_limit(RateLimit::new(1.0, 2)).unwrap();
+    q.enqueue(rated_task("a", 1000)).unwrap();
+    q.enqueue(rated_task("b", 1000)).unwrap();
+    assert!(q.enqueue(rated_task("c", 1000)).is_err());
+    // 1/s: one token back after 1s, two after 2s.
+    q.enqueue(rated_task("c", 1001)).unwrap();
+    assert!(q.enqueue(rated_task("d", 1001)).is_err());
+    q.enqueue(rated_task("d", 1002)).unwrap();
+    assert!(q.enqueue(rated_task("e", 1002)).is_err());
+}
+
+#[test]
+fn rate_limit_batch_is_atomic() {
+    let mut q = Queue::new("q");
+    q.set_rate_limit(RateLimit::new(1.0, 3)).unwrap();
+    // A batch of 4 needs 4 tokens; the burst is 3 — the whole batch
+    // is rejected and nothing lands, even though 3 would have fit.
+    let batch: Vec<Task> = (0..4).map(|i| rated_task(&format!("t{i}"), 1000)).collect();
+    assert!(q.enqueue_many(batch).is_err());
+    assert_eq!(q.len(), 0);
+    // A batch of exactly the burst lands whole.
+    let batch: Vec<Task> = (0..3).map(|i| rated_task(&format!("t{i}"), 1000)).collect();
+    q.enqueue_many(batch).unwrap();
+    assert_eq!(q.len(), 3);
+}
+
+#[test]
+fn rate_limit_invalid_config_rejected_and_unchanged() {
+    let mut q = Queue::new("q");
+    q.set_rate_limit(RateLimit::new(5.0, 2)).unwrap();
+    // Configs decoded from the wire bypass RateLimit::new, so the
+    // queue must validate the fields itself.
+    let bad = RateLimit {
+        rate_per_sec: 0.0,
+        burst: 2,
+    };
+    let err = q.set_rate_limit(Some(bad)).unwrap_err();
+    assert!(matches!(err, QueueError::InvalidRateLimit(_)));
+    // The rejected set left the old limit in place.
+    assert_eq!(q.rate_limit(), RateLimit::new(5.0, 2));
+    // Clearing reopens the queue immediately.
+    q.set_rate_limit(None).unwrap();
+    assert_eq!(q.rate_limit(), None);
+    for i in 0..10 {
+        q.enqueue(rated_task(&format!("t{i}"), 1000)).unwrap();
+    }
+}
+
+#[test]
+fn rate_limit_validation_errors_win() {
+    let mut q = Queue::new("q");
+    q.set_rate_limit(RateLimit::new(1.0, 1)).unwrap();
+    q.enqueue(rated_task("a", 1000)).unwrap();
+    // Duplicate id is a caller bug, not backpressure — it is
+    // reported even though the bucket is empty.
+    let dup = q.enqueue(rated_task("a", 1000)).unwrap_err();
+    assert!(matches!(dup, QueueError::Duplicate(..)));
+    // The cap wins over the rate limit: a full queue reports full,
+    // not rate-limited.
+    q.set_max_depth(Some(1));
+    let full = q.enqueue(rated_task("b", 1000)).unwrap_err();
+    assert!(matches!(full, QueueError::QueueFull { .. }));
+}
+
+#[test]
+fn rate_limit_idempotent_duplicate_bypasses_the_bucket() {
+    let mut q = Queue::new("q");
+    q.set_rate_limit(RateLimit::new(1.0, 1)).unwrap();
+    let first = rated_task("a", 1000).with_idempotency_key("order-42");
+    assert_eq!(
+        q.enqueue_idempotent(first).unwrap(),
+        EnqueueOutcome::Enqueued
+    );
+    // The bucket is empty, but the retry under the same key still
+    // gets the original id back — nothing new is stored.
+    let retry = rated_task("b", 1000).with_idempotency_key("order-42");
+    assert_eq!(
+        q.enqueue_idempotent(retry).unwrap(),
+        EnqueueOutcome::Duplicate("a".to_string())
+    );
+    // A *new* key under the same empty bucket is still rejected.
+    let fresh = rated_task("c", 1000).with_idempotency_key("order-43");
+    assert!(matches!(
+        q.enqueue_idempotent(fresh).unwrap_err(),
+        QueueError::RateLimited { .. }
+    ));
+}
+
+#[test]
+fn rate_limit_resetting_config_refills_burst() {
+    let mut q = Queue::new("q");
+    q.set_rate_limit(RateLimit::new(1.0, 2)).unwrap();
+    q.enqueue(rated_task("a", 1000)).unwrap();
+    q.enqueue(rated_task("b", 1000)).unwrap();
+    assert!(q.enqueue(rated_task("c", 1000)).is_err());
+    // Re-setting the same config is a fresh burst, not a penalty.
+    q.set_rate_limit(RateLimit::new(1.0, 2)).unwrap();
+    q.enqueue(rated_task("c", 1000)).unwrap();
+    assert_eq!(q.len(), 3);
+}
+
+#[test]
+fn rate_limit_survives_restore_with_full_burst() {
+    // A snapshot restore carries the config; the bucket starts full.
+    let q = Queue::restore(Snapshot {
+        format_version: 1,
+        queue: "q".to_string(),
+        tasks: vec![rated_task("a", 1000)],
+        dead: vec![],
+        max_depth: None,
+        aging: None,
+        rate_limit: RateLimit::new(1.0, 1),
+        results: vec![],
+        paused: false,
+    });
+    assert_eq!(q.rate_limit(), RateLimit::new(1.0, 1));
+    let mut q = q;
+    q.enqueue(rated_task("b", 2000)).unwrap();
+    assert!(q.enqueue(rated_task("c", 2000)).is_err());
+}
+
+#[test]
+fn stats_report_rate_limit() {
+    let mut q = Queue::new("q");
+    assert_eq!(q.stats(100).rate_limit, None);
+    q.set_rate_limit(RateLimit::new(10.0, 5)).unwrap();
+    assert_eq!(q.stats(100).rate_limit, RateLimit::new(10.0, 5));
 }

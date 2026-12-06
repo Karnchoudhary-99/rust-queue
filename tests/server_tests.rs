@@ -2294,3 +2294,193 @@ fn queue_stats_loads_durable_depth_but_resets_totals_on_restart() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn set_rate_limit_round_trip_and_enqueue_rejected_when_empty() {
+    use rust_queue::RateLimit;
+    let server = Server::in_memory();
+    let addr = start_server(server.clone());
+    let mut client = Client::connect(&addr);
+    let set = client.request(&Request::SetRateLimit {
+        queue: "q".into(),
+        rate_limit: RateLimit::new(1.0, 1),
+    });
+    assert!(matches!(
+        set,
+        Response::RateLimitSet {
+            queue,
+            rate_limit: Some(_)
+        } if queue == "q"
+    ));
+    let enq = client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("a"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    assert!(matches!(enq, Response::Enqueued { .. }));
+    // The burst is spent: the next enqueue, milliseconds later, finds
+    // an empty bucket — an error, and the connection stays usable.
+    let limited = client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("b"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    match limited {
+        Response::Error { message } => assert!(
+            message.contains("is rate-limited (1/s)"),
+            "unexpected error: {message}"
+        ),
+        other => panic!("expected rate-limited error, got {other:?}"),
+    }
+    // One rate-limited rejection was counted, under its own reason —
+    // not as a capacity rejection.
+    assert_eq!(server.metrics().snapshot().rate_limited, 1);
+    assert_eq!(server.metrics().snapshot().rejected, 0);
+    match client.request(&Request::Status { queue: "q".into() }) {
+        Response::Status {
+            queued,
+            rate_limit: Some(_),
+            ..
+        } => assert_eq!(queued, 1),
+        other => panic!("unexpected status: {other:?}"),
+    }
+}
+
+#[test]
+fn set_rate_limit_none_clears_limit_and_batch_rejection_counts() {
+    use rust_queue::RateLimit;
+    let server = Server::in_memory();
+    let addr = start_server(server.clone());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::SetRateLimit {
+        queue: "q".into(),
+        rate_limit: RateLimit::new(10.0, 2),
+    });
+    // A batch of 3 needs 3 tokens; the burst is 2 — rejected whole.
+    let batch = client.request(&Request::EnqueueMany {
+        queue: "q".into(),
+        tasks: vec![task("a"), task("b"), task("c")],
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    assert!(matches!(batch, Response::Error { .. }));
+    assert_eq!(server.metrics().snapshot().rate_limited, 1);
+    // Clearing the limit lets the same batch land.
+    let cleared = client.request(&Request::SetRateLimit {
+        queue: "q".into(),
+        rate_limit: None,
+    });
+    assert!(matches!(
+        cleared,
+        Response::RateLimitSet {
+            rate_limit: None,
+            ..
+        }
+    ));
+    let batch = client.request(&Request::EnqueueMany {
+        queue: "q".into(),
+        tasks: vec![task("a"), task("b"), task("c")],
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    match batch {
+        Response::EnqueuedMany { ids, .. } => assert_eq!(ids, vec!["a", "b", "c"]),
+        other => panic!("unexpected response: {other:?}"),
+    }
+    assert_eq!(server.metrics().snapshot().rate_limited, 1);
+}
+
+#[test]
+fn set_rate_limit_invalid_config_rejected() {
+    use rust_queue::RateLimit;
+    let server = Server::in_memory();
+    // A zero rate decoded from JSON bypasses RateLimit::new, so the
+    // server must reject it — and leave the old limit in place.
+    assert!(matches!(
+        server.handle(Request::SetRateLimit {
+            queue: "q".into(),
+            rate_limit: Some(RateLimit {
+                rate_per_sec: 0.0,
+                burst: 5
+            }),
+        }),
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        server.handle(Request::SetRateLimit {
+            queue: "q".into(),
+            rate_limit: Some(RateLimit {
+                rate_per_sec: 10.0,
+                burst: 0
+            }),
+        }),
+        Response::Error { .. }
+    ));
+    match server.handle(Request::Status { queue: "q".into() }) {
+        Response::Status {
+            rate_limit: None, ..
+        } => {}
+        other => panic!("rejected configs must not be stored: {other:?}"),
+    }
+}
+
+#[test]
+fn schedule_firings_are_rate_limited_and_stamped() {
+    use rust_queue::RateLimit;
+    let server = Server::in_memory();
+    server.start_scheduler();
+    let addr = start_server(server);
+    let mut client = Client::connect(&addr);
+    // 1/s with a burst of 1: the first firing spends the burst, the
+    // next firing a second later refills exactly one token. Without
+    // the ticker stamping created_at on fired tasks, the bucket's
+    // clock would sit at 0 and every firing after the first would
+    // be rejected and lost.
+    client.request(&Request::SetRateLimit {
+        queue: "ticks".into(),
+        rate_limit: RateLimit::new(1.0, 1),
+    });
+    let scheduled = client.request(&Request::Schedule {
+        queue: "ticks".into(),
+        payload: serde_json::json!({"job": "tick"}),
+        priority: Priority::Normal,
+        max_attempts: 3,
+        retry_policy: None,
+        interval_secs: 1,
+    });
+    assert!(matches!(scheduled, Response::Scheduled { .. }));
+    // Poll with a deadline, like the plain schedule test: a tick
+    // delayed by load must not flake this, and a firing lost to the
+    // limit is skipped, never backfilled, so the second admitted
+    // task may be the third firing.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut queued = 0;
+    while std::time::Instant::now() < deadline {
+        let status = client.request(&Request::Status {
+            queue: "ticks".into(),
+        });
+        queued = match status {
+            Response::Status { queued, .. } => queued,
+            other => panic!("unexpected status: {other:?}"),
+        };
+        if queued >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(queued >= 2, "expected >= 2 fired tasks, got {queued}");
+    // The fired task carries a real firing time, not 0.
+    let claimed = client.request(&Request::Claim {
+        queue: "ticks".into(),
+        visibility_timeout_secs: 30,
+    });
+    match claimed {
+        Response::Claimed { task: Some(c), .. } => {
+            assert!(c.task.id.starts_with("sched-1-"), "id: {}", c.task.id);
+            assert!(c.task.created_at > 0, "fired task must be stamped");
+        }
+        other => panic!("expected a claimed fired task, got {other:?}"),
+    }
+}

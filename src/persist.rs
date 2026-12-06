@@ -16,6 +16,7 @@ use crate::queue::{
     BatchAcked, BatchFailed, ClaimedTask, EnqueueOutcome, Queue, QueueError,
     MAX_CLAIM_EXTENSION_SECS,
 };
+use crate::rate_limit::RateLimit;
 use crate::result::TaskResult;
 use crate::task::{Task, TaskState};
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,12 @@ pub enum Record {
     /// change never drops or resurrects tasks, and waiting tasks
     /// start earning boosts from their enqueue time.
     AgingSet { aging: Option<AgingConfig> },
+    /// The intake rate limit changed (see
+    /// [`Queue::set_rate_limit`](crate::queue::Queue::set_rate_limit)).
+    /// `None` turns limiting off. Replay just sets the config and
+    /// refills the bucket to a full burst — the bucket itself is
+    /// in-memory, so a restart refills it too.
+    RateLimitSet { rate_limit: Option<RateLimit> },
     /// The queue was paused (`true`) or resumed (`false`) — see
     /// [`Queue::set_paused`](crate::queue::Queue::set_paused)).
     /// Replay just sets the flag: pausing never drops tasks and
@@ -216,15 +223,7 @@ impl PersistentQueue {
         let snapshot_path = dir.join("snapshot.json");
         let journal_path = dir.join("journal.log");
         let mut queue = match Snapshot::read_from(&snapshot_path)? {
-            Some(snap) => Queue::restore(
-                snap.queue,
-                snap.tasks,
-                snap.dead,
-                snap.max_depth,
-                snap.aging,
-                snap.results,
-                snap.paused,
-            ),
+            Some(snap) => Queue::restore(snap),
             None => Queue::new(name),
         };
         let Replay {
@@ -259,9 +258,13 @@ impl PersistentQueue {
     /// a journal record that a replay would choke on. The capacity
     /// cap is checked before journaling too, for the same reason: a
     /// rejected enqueue must leave no trace a restart could resurrect.
+    /// The rate-limit bucket is checked before journaling as well —
+    /// a rate-limited enqueue writes nothing, and the bucket's clock
+    /// is the task's `created_at` (stamped by the server on intake).
     pub fn enqueue(&mut self, task: Task) -> Result<(), PersistError> {
         self.queue.validate_tasks(std::slice::from_ref(&task))?;
         self.queue.check_capacity(1)?;
+        self.queue.check_rate_limit(1, task.created_at)?;
         self.journal
             .append(&Record::Enqueued { task: task.clone() })?;
         Ok(self.queue.enqueue(task)?)
@@ -281,6 +284,7 @@ impl PersistentQueue {
         }
         self.queue.validate_tasks(std::slice::from_ref(&task))?;
         self.queue.check_capacity(1)?;
+        self.queue.check_rate_limit(1, task.created_at)?;
         self.journal
             .append(&Record::Enqueued { task: task.clone() })?;
         self.queue.enqueue(task)?;
@@ -560,6 +564,8 @@ impl PersistentQueue {
     pub fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), PersistError> {
         self.queue.validate_tasks(&tasks)?;
         self.queue.check_capacity(tasks.len())?;
+        let now = tasks.iter().map(|t| t.created_at).max().unwrap_or(0);
+        self.queue.check_rate_limit(tasks.len(), now)?;
         for task in &tasks {
             self.journal
                 .append(&Record::Enqueued { task: task.clone() })?;
@@ -650,6 +656,28 @@ impl PersistentQueue {
         Ok(())
     }
 
+    /// Set the intake rate limit, journaling the change first so it
+    /// survives a restart (and is captured by the next checkpoint's
+    /// snapshot). An invalid config is rejected before anything is
+    /// journaled, so a rejected change leaves no record a replay
+    /// would choke on. Setting a limit refills the bucket to a full
+    /// burst — the bucket itself is in-memory, so a restart refills
+    /// it too.
+    pub fn set_rate_limit(&mut self, rate_limit: Option<RateLimit>) -> Result<(), PersistError> {
+        if let Some(cfg) = rate_limit {
+            if !cfg.is_valid() {
+                return Err(QueueError::InvalidRateLimit(format!(
+                    "rate_per_sec must be finite and > 0 and burst >= 1, got {}/s burst {}",
+                    cfg.rate_per_sec, cfg.burst
+                ))
+                .into());
+            }
+        }
+        self.journal.append(&Record::RateLimitSet { rate_limit })?;
+        self.queue.set_rate_limit(rate_limit)?;
+        Ok(())
+    }
+
     /// Pause (`true`) or resume (`false`) the queue, journaling the
     /// change first so it survives a restart (and is captured by the
     /// next checkpoint's snapshot). Pausing is idempotent, so
@@ -686,6 +714,12 @@ pub struct Snapshot {
     /// still load.
     #[serde(default)]
     pub aging: Option<AgingConfig>,
+    /// Intake rate limit at checkpoint time. Defaults to `None` for
+    /// snapshots written before rate limiting existed, so old
+    /// snapshots still load unlimited. The bucket itself is not
+    /// snapshotted: a restore starts with a full burst.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimit>,
     /// Stored task results at checkpoint time, oldest first.
     /// Defaults to empty for snapshots written before results
     /// existed, so old snapshots still load.
@@ -707,6 +741,7 @@ impl Snapshot {
             dead: queue.dead_tasks().to_vec(),
             max_depth: queue.max_depth(),
             aging: queue.aging(),
+            rate_limit: queue.rate_limit(),
             results: queue.stored_results(),
             paused: queue.is_paused(),
         }
