@@ -91,7 +91,72 @@ fn pct_decode(s: &str) -> String {
 
 /// Pure routing: method + path in, `(status, content-type, body)` out.
 /// No sockets involved, so tests drive it directly.
-pub fn route(method: &str, path: &str, server: &Server) -> (u16, &'static str, String) {
+///
+/// `body` is the raw request body ("" when there is none); POST
+/// endpoints parse it as JSON and answer 400 on malformed input.
+/// The query string (`?state=…&limit=…`) is split off the path here.
+pub fn route(
+    method: &str,
+    path: &str,
+    body: &str,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    let (path, query) = match path.split_once('?') {
+        Some((p, q)) => (p, parse_query(q)),
+        None => (path, Query::default()),
+    };
+    let body_json: Option<serde_json::Value> = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_str(body) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                return (
+                    400,
+                    "application/json",
+                    r#"{"error":"malformed JSON body"}"#.to_string(),
+                );
+            }
+        }
+    };
+    route_parsed(method, path, query, body_json, server)
+}
+
+/// Map a wire [`Response::Error`](crate::protocol::Response::Error)
+/// message to the closest HTTP status: not-found → 404, wrong-state
+/// and duplicate → 409, full / rate-limited → 429, draining → 503,
+/// validation → 400.
+fn error_status(message: &str) -> u16 {
+    if message.contains("not found") {
+        404
+    } else if message.contains("is not claimed")
+        || message.contains("is not queued")
+        || message.contains("already exists")
+    {
+        409
+    } else if message.contains("is full") || message.contains("rate-limited") {
+        429
+    } else if message.contains("draining") {
+        503
+    } else {
+        400
+    }
+}
+
+fn error_json(message: &str) -> String {
+    serde_json::json!({"error": message}).to_string()
+}
+
+fn route_parsed(
+    method: &str,
+    path: &str,
+    query: Query,
+    body: Option<serde_json::Value>,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    // `query` / `body` are only used by the REST endpoints below;
+    // the read-only endpoints predate them.
+    let _ = (&query, &body);
     if method == "POST" && path == "/shutdown" {
         let in_flight = server.request_shutdown();
         return (
@@ -231,7 +296,9 @@ fn serve_conn(mut stream: TcpStream, server: &Server) {
     let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
         return;
     };
-    // Drain headers until the blank line (bounded by the reader).
+    // Drain headers until the blank line (bounded by the reader),
+    // remembering Content-Length so a body can be read afterwards.
+    let mut content_length: usize = 0;
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -240,15 +307,45 @@ fn serve_conn(mut stream: TcpStream, server: &Server) {
                 if line == "\r\n" || line == "\n" {
                     break;
                 }
+                if let Some(v) = line.strip_prefix("Content-Length:") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                } else if let Some(v) = line.strip_prefix("content-length:") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
             }
             Err(_) => return,
         }
     }
-    let (status, content_type, body) = route(method, path, server);
+    // Read the body, if any. Over the cap the request is rejected
+    // with 413 before a byte of it is routed.
+    if content_length > MAX_BODY_BYTES {
+        let body = r#"{"error":"request body too large"}"#;
+        let response = format!(
+            "HTTP/1.1 413 Content Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+    let mut body_bytes = vec![0u8; content_length];
+    if content_length > 0 {
+        if reader.read_exact(&mut body_bytes).is_err() {
+            return;
+        }
+    }
+    let body = String::from_utf8_lossy(&body_bytes);
+    let (status, content_type, body) = route(method, path, &body, server);
     let reason = match status {
         200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "OK",
     };
     let response = format!(
@@ -295,7 +392,7 @@ mod tests {
     #[test]
     fn healthz_is_ok_json() {
         let server = Server::in_memory();
-        let (status, content_type, body) = route("GET", "/healthz", &server);
+        let (status, content_type, body) = route("GET", "/healthz", "", &server);
         assert_eq!(status, 200);
         assert_eq!(content_type, "application/json");
         assert_eq!(body, r#"{"status":"ok","draining":false}"#);
@@ -304,21 +401,21 @@ mod tests {
     #[test]
     fn post_shutdown_starts_draining_and_healthz_reports_it() {
         let server = Server::in_memory();
-        let (status, _, body) = route("POST", "/shutdown", &server);
+        let (status, _, body) = route("POST", "/shutdown", "", &server);
         assert_eq!(status, 200);
         assert_eq!(body, r#"{"status":"shutting_down","in_flight":0}"#);
         assert!(server.is_draining());
-        let (_, _, body) = route("GET", "/healthz", &server);
+        let (_, _, body) = route("GET", "/healthz", "", &server);
         assert_eq!(body, r#"{"status":"ok","draining":true}"#);
         // A second shutdown is idempotent, not an error.
-        let (status, _, _) = route("POST", "/shutdown", &server);
+        let (status, _, _) = route("POST", "/shutdown", "", &server);
         assert_eq!(status, 200);
     }
 
     #[test]
     fn metrics_reflects_handled_requests_and_queue_gauges() {
         let server = seeded_server();
-        let (status, content_type, body) = route("GET", "/metrics", &server);
+        let (status, content_type, body) = route("GET", "/metrics", "", &server);
         assert_eq!(status, 200);
         assert!(content_type.starts_with("text/plain"));
         assert!(body.contains("rust_queue_enqueued_total 2\n"));
@@ -331,7 +428,7 @@ mod tests {
     #[test]
     fn queues_lists_loaded_queues_as_json() {
         let server = seeded_server();
-        let (status, _, body) = route("GET", "/queues", &server);
+        let (status, _, body) = route("GET", "/queues", "", &server);
         assert_eq!(status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         let queues = parsed.as_array().unwrap();
@@ -350,7 +447,7 @@ mod tests {
     #[test]
     fn queue_stats_endpoint_reports_depth_and_totals() {
         let server = seeded_server();
-        let (status, _, body) = route("GET", "/queues/emails/stats", &server);
+        let (status, _, body) = route("GET", "/queues/emails/stats", "", &server);
         assert_eq!(status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["queue"], "emails");
@@ -366,7 +463,7 @@ mod tests {
     #[test]
     fn queue_stats_endpoint_404s_for_unknown_queue() {
         let server = Server::in_memory();
-        assert_eq!(route("GET", "/queues/nope/stats", &server).0, 404);
+        assert_eq!(route("GET", "/queues/nope/stats", "", &server).0, 404);
     }
 
     #[test]
@@ -376,7 +473,7 @@ mod tests {
             queue: "emails".into(),
             paused: true,
         });
-        let (_, _, body) = route("GET", "/queues", &server);
+        let (_, _, body) = route("GET", "/queues", "", &server);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         let emails = parsed
             .as_array()
@@ -390,8 +487,8 @@ mod tests {
     #[test]
     fn unknown_path_is_404_and_post_is_405() {
         let server = Server::in_memory();
-        assert_eq!(route("GET", "/nope", &server).0, 404);
-        assert_eq!(route("POST", "/healthz", &server).0, 405);
+        assert_eq!(route("GET", "/nope", "", &server).0, 404);
+        assert_eq!(route("POST", "/healthz", "", &server).0, 405);
     }
 
     #[test]
@@ -419,6 +516,17 @@ mod tests {
         assert_eq!(pct_decode("100%"), "100%");
         assert_eq!(pct_decode("%zz"), "%zz");
         assert_eq!(pct_decode("plain"), "plain");
+    }
+
+    #[test]
+    fn malformed_json_body_is_400() {
+        let server = Server::in_memory();
+        let (status, _, body) = route("POST", "/shutdown", "{not json", &server);
+        assert_eq!(status, 400);
+        assert!(body.contains("malformed JSON body"));
+        // And a well-formed body is accepted (shutdown ignores it).
+        let (status, _, _) = route("POST", "/shutdown", r#"{"x":1}"#, &server);
+        assert_eq!(status, 200);
     }
 
     #[test]
