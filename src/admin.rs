@@ -47,6 +47,8 @@
 //! - `POST /queues/<name>/rate-limit` — set or clear the intake rate
 //!   limit (`{"rate_limit": {"rate_per_sec":10,"burst":20}}` or
 //!   `{"rate_limit": null}`).
+//! - `POST /queues/<name>/tasks/<id>/priority` — change a queued
+//!   task's priority (`{"priority": "High"}`).
 //!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
@@ -377,6 +379,14 @@ fn rest_route(
     if segments.len() == 3 && segments[2] == "rate-limit" {
         return Some(match method {
             "POST" => rest_set_rate_limit(name, body, server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/tasks/<id>/priority` — change a queued task's
+    // priority (POST).
+    if segments.len() == 5 && segments[2] == "tasks" && segments[4] == "priority" {
+        return Some(match method {
+            "POST" => rest_set_priority(name, segments[3].as_str(), body, server),
             _ => method_not_allowed(),
         });
     }
@@ -853,6 +863,49 @@ fn rest_set_rate_limit(
             500,
             JSON,
             error_json("unexpected response from set rate-limit"),
+        ),
+    }
+}
+
+/// `POST /queues/<name>/tasks/<id>/priority` — change a queued
+/// task's priority. Body: `{"priority": "High"}` (required, one of
+/// `Low`/`Normal`/`High`/`Critical`). Answers 200 with
+/// `{"queue","id","priority","old_priority"}`; an unknown id is 404,
+/// a claimed task is 409 (only queued tasks can be reprioritized).
+fn rest_set_priority(
+    queue: &str,
+    id: &str,
+    body: Option<&serde_json::Value>,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    let priority = body.and_then(|b| {
+        b.get("priority")
+            .and_then(|v| serde_json::from_value::<Priority>(v.clone()).ok())
+    });
+    let Some(priority) = priority else {
+        return (400, JSON, error_json("priority is required"));
+    };
+    match server.handle(Request::SetPriority {
+        queue: queue.to_string(),
+        id: id.to_string(),
+        priority,
+    }) {
+        Response::PrioritySet {
+            queue,
+            id,
+            priority,
+            old_priority,
+        } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "id": id, "priority": priority, "old_priority": old_priority}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from set priority"),
         ),
     }
 }
@@ -1648,6 +1701,56 @@ mod tests {
             r#"{"rate_limit": {"rate_per_sec": 1.0, "burst": 0}}"#,
             &server,
         );
+        assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn rest_set_priority_moves_task_to_the_front() {
+        let server = Server::in_memory();
+        for id in ["t1", "t2"] {
+            let body = format!(r#"{{"id":"{id}","payload":{{}}}}"#);
+            let (status, _, _) = route("POST", "/queues/emails/tasks", &body, &server);
+            assert_eq!(status, 201);
+        }
+        // Bump t2 to Critical: it claims first.
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/tasks/t2/priority",
+            r#"{"priority": "Critical"}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["priority"], "Critical");
+        assert_eq!(parsed["old_priority"], "Normal");
+        let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["task"]["task"]["id"], "t2");
+        // A claimed task cannot be reprioritized (409).
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks/t2/priority",
+            r#"{"priority": "Low"}"#,
+            &server,
+        );
+        assert_eq!(status, 409);
+        // Unknown id is 404; missing/invalid priority is 400.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks/nope/priority",
+            r#"{"priority": "High"}"#,
+            &server,
+        );
+        assert_eq!(status, 404);
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks/t1/priority",
+            r#"{"priority": "Urgent"}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
+        let (status, _, _) = route("POST", "/queues/emails/tasks/t1/priority", r#"{}"#, &server);
         assert_eq!(status, 400);
     }
 
