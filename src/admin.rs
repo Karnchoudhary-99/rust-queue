@@ -453,12 +453,21 @@ fn rest_get_task(name: &str, id: &str, server: &Server) -> (u16, &'static str, S
 /// appear, like the wire claim. Answers 200 with
 /// `{"queue","task": <claimed task or null>}`; no ready task is a
 /// 200 with `task: null`, not an error.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct ClaimBody {
     #[serde(default = "default_visibility_timeout")]
     visibility_timeout_secs: u64,
     #[serde(default)]
     wait_secs: u64,
+}
+
+impl Default for ClaimBody {
+    fn default() -> Self {
+        Self {
+            visibility_timeout_secs: default_visibility_timeout(),
+            wait_secs: 0,
+        }
+    }
 }
 
 fn default_visibility_timeout() -> u64 {
@@ -897,11 +906,16 @@ mod tests {
             assert_eq!(status, 201);
         }
         // Highest priority first, even though it was enqueued second.
+        // The claimed task is nested: {"task": {"task": {...},
+        // "claim_deadline": …, "effective_priority": …}} — the same
+        // shape as the wire `Claimed` response.
         let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
         assert_eq!(status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed["task"]["id"], "high");
-        assert_eq!(parsed["task"]["state"], "Claimed");
+        assert_eq!(parsed["task"]["task"]["id"], "high");
+        assert_eq!(parsed["task"]["task"]["state"], "Claimed");
+        assert!(parsed["task"]["claim_deadline"].is_number());
+        assert_eq!(parsed["task"]["effective_priority"], "High");
         // Second claim takes the remaining task.
         let (status, _, body) = route(
             "POST",
@@ -911,7 +925,7 @@ mod tests {
         );
         assert_eq!(status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed["task"]["id"], "low");
+        assert_eq!(parsed["task"]["task"]["id"], "low");
         // Nothing left: 200 with task null, not an error.
         let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
         assert_eq!(status, 200);
