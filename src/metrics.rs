@@ -43,6 +43,12 @@ pub struct Metrics {
     /// Task reprioritizations granted (see
     /// [`Queue::set_priority`](crate::queue::Queue::set_priority)).
     priority_changes: AtomicU64,
+    /// Long-poll claims that waited and were served a task (see
+    /// `docs/long-polling.md`).
+    long_poll_served: AtomicU64,
+    /// Long-poll claims that waited the full `wait_secs` and got
+    /// nothing.
+    long_poll_timeouts: AtomicU64,
     errors: AtomicU64,
 }
 
@@ -117,6 +123,15 @@ impl Metrics {
     pub fn inc_priority_changes(&self) {
         self.priority_changes.fetch_add(1, Ordering::Relaxed);
     }
+    /// A long-poll claim that waited and was served a task.
+    pub fn inc_long_poll_served(&self) {
+        self.long_poll_served.fetch_add(1, Ordering::Relaxed);
+    }
+    /// A long-poll claim that waited the full `wait_secs` and got
+    /// nothing.
+    pub fn inc_long_poll_timeouts(&self) {
+        self.long_poll_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_errors(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -140,6 +155,8 @@ impl Metrics {
             claims_extended: self.claims_extended.load(Ordering::Relaxed),
             pause_changes: self.pause_changes.load(Ordering::Relaxed),
             priority_changes: self.priority_changes.load(Ordering::Relaxed),
+            long_poll_served: self.long_poll_served.load(Ordering::Relaxed),
+            long_poll_timeouts: self.long_poll_timeouts.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
@@ -178,6 +195,11 @@ pub struct MetricsSnapshot {
     pub pause_changes: u64,
     /// Task reprioritizations granted.
     pub priority_changes: u64,
+    /// Long-poll claims that waited and were served a task.
+    pub long_poll_served: u64,
+    /// Long-poll claims that waited the full `wait_secs` and got
+    /// nothing.
+    pub long_poll_timeouts: u64,
     pub errors: u64,
 }
 
@@ -255,6 +277,16 @@ impl MetricsSnapshot {
                 "rust_queue_priority_changes_total",
                 self.priority_changes,
                 "Task reprioritizations granted.",
+            ),
+            (
+                "rust_queue_long_poll_served_total",
+                self.long_poll_served,
+                "Long-poll claims that waited and were served a task.",
+            ),
+            (
+                "rust_queue_long_poll_timeouts_total",
+                self.long_poll_timeouts,
+                "Long-poll claims that waited the full wait_secs and got nothing.",
             ),
             (
                 "rust_queue_errors_total",
@@ -386,6 +418,20 @@ mod tests {
         assert!(m
             .render_prometheus()
             .contains("rust_queue_priority_changes_total 1\n"));
+    }
+
+    #[test]
+    fn long_poll_counters_render() {
+        let m = Metrics::new();
+        m.inc_long_poll_served();
+        m.inc_long_poll_timeouts();
+        m.inc_long_poll_timeouts();
+        let snap = m.snapshot();
+        assert_eq!(snap.long_poll_served, 1);
+        assert_eq!(snap.long_poll_timeouts, 2);
+        let text = m.render_prometheus();
+        assert!(text.contains("rust_queue_long_poll_served_total 1\n"));
+        assert!(text.contains("rust_queue_long_poll_timeouts_total 2\n"));
     }
 
     #[test]
