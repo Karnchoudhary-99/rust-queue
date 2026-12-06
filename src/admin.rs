@@ -40,6 +40,11 @@
 //! - `GET /queues/<name>/tasks/<id>/result` — fetch a stored task
 //!   result (`null` when there is none).
 //!
+//! REST queue management:
+//!
+//! - `POST /queues/<name>/pause` / `/resume` — pause or resume a
+//!   queue (200 with `{"queue","paused":bool}`).
+//!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
 //! default) and put auth in front of it if it ever leaves the box.
@@ -353,6 +358,14 @@ fn rest_route(
     if segments.len() == 5 && segments[2] == "tasks" && segments[4] == "result" {
         return Some(match method {
             "GET" => rest_get_result(name, segments[3].as_str(), server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/pause` / `/resume` — pause or resume intake
+    // (POST).
+    if segments.len() == 3 && (segments[2] == "pause" || segments[2] == "resume") {
+        return Some(match method {
+            "POST" => rest_set_paused(name, segments[2] == "pause", server),
             _ => method_not_allowed(),
         });
     }
@@ -766,6 +779,27 @@ fn rest_enqueue_many(
             JSON,
             error_json("unexpected response from batch enqueue"),
         ),
+    }
+}
+
+/// `POST /queues/<name>/pause` / `POST /queues/<name>/resume` —
+/// pause a queue (no task can be claimed while paused; enqueues
+/// still land) or resume it. Answers 200 with
+/// `{"queue","paused":bool}`. Pausing an unknown queue creates it
+/// (paused, empty), like the wire `set_paused` op.
+fn rest_set_paused(queue: &str, paused: bool, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::SetPaused {
+        queue: queue.to_string(),
+        paused,
+    }) {
+        Response::PausedSet { queue, paused } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "paused": paused}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (500, JSON, error_json("unexpected response from set paused")),
     }
 }
 
@@ -1464,6 +1498,39 @@ mod tests {
         );
         let (status, _) = http(addr, &req);
         assert_eq!(status, 413);
+    }
+
+    #[test]
+    fn rest_pause_and_resume() {
+        let server = Server::in_memory();
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t1","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        // Pause: claims return nothing, the task stays queued.
+        let (status, _, body) = route("POST", "/queues/emails/pause", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["paused"], true);
+        let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["task"].is_null());
+        // Resume: the claim works again.
+        let (status, _, body) = route("POST", "/queues/emails/resume", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["paused"], false);
+        let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["task"]["task"]["id"], "t1");
+        // Wrong method on the pause shape is 405.
+        let (status, _, _) = route("GET", "/queues/emails/pause", "", &server);
+        assert_eq!(status, 405);
     }
 
     #[test]
