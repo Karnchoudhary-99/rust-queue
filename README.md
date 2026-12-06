@@ -194,6 +194,18 @@ The roadmap is complete; the pace rule holds the public flip until
   tasks, so scheduled firings refill the bucket correctly (and
   their wait-time stats are no longer inflated).
   See [docs/rate-limiting.md](docs/rate-limiting.md).
+- [x] Task reprioritization (2026-12-06): the wire `set_priority`
+  op changes a queued task's priority — the new priority takes
+  effect on the very next claim, and aging boosts still accrue from
+  the original `created_at`. Only queued tasks can move: claimed
+  tasks are rejected (`task … is not queued`), dead-lettered/acked
+  ids are unknown. The change is journaled in durable mode and
+  folded into checkpoints (the priority rides on the task itself),
+  counted as `rust_queue_priority_changes_total`, and stays
+  available while the server drains. `Client::set_priority` returns
+  `(old, new)`; `rq priority <id>:<level>` on the CLI, `rq
+  reprioritize` demos the jump. See
+  [docs/reprioritize.md](docs/reprioritize.md).
 
 ## Quick start
 
