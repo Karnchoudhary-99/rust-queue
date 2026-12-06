@@ -2715,3 +2715,239 @@ fn set_priority_reorders_claims_over_tcp() {
         Response::Error { .. }
     ));
 }
+
+/// Dump + import over the wire: a dump round-trips into another
+/// queue (live tasks claimable in priority order, dead tasks back in
+/// the dead-letter list), a second import of the same dump skips
+/// everything as duplicates, and the import counters move.
+#[test]
+fn dump_and_import_round_trip_over_wire() {
+    let server = Server::in_memory();
+    let metrics = server.metrics();
+    let addr = start_server(server);
+    let mut client = Client::connect(&addr);
+    let enqueue = |client: &mut Client, queue: &str, t: Task| {
+        client.request(&Request::Enqueue {
+            queue: queue.into(),
+            task: t,
+            delay_secs: 0,
+            ttl_secs: 0,
+        })
+    };
+    assert!(matches!(
+        enqueue(&mut client, "src", task("a").with_priority(Priority::High)),
+        Response::Enqueued { .. }
+    ));
+    assert!(matches!(
+        enqueue(&mut client, "src", task("b")),
+        Response::Enqueued { .. }
+    ));
+    // "c" is Critical so the claim picks it first, and one attempt
+    // dead-letters it on the first fail.
+    assert!(matches!(
+        enqueue(
+            &mut client,
+            "src",
+            task("c")
+                .with_priority(Priority::Critical)
+                .with_max_attempts(1)
+        ),
+        Response::Enqueued { .. }
+    ));
+    let claimed = client.request(&Request::Claim {
+        queue: "src".into(),
+        wait_secs: 0,
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
+    let failed = client.request(&Request::Fail {
+        queue: "src".into(),
+        id: "c".into(),
+        backoff_secs: None,
+    });
+    assert!(matches!(
+        failed,
+        Response::Failed {
+            state: TaskState::Dead,
+            ..
+        }
+    ));
+
+    let dumped = client.request(&Request::Dump {
+        queue: "src".into(),
+        limit: 100,
+        offset: 0,
+    });
+    let tasks = match dumped {
+        Response::Dumped { tasks, total, .. } => {
+            assert_eq!(total, 3);
+            tasks
+        }
+        other => panic!("unexpected response: {other:?}"),
+    };
+    let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["a", "b", "c"]);
+    assert_eq!(tasks[2].state, TaskState::Dead);
+
+    let imported = client.request(&Request::Import {
+        queue: "dst".into(),
+        tasks: tasks.clone(),
+    });
+    match imported {
+        Response::Imported {
+            imported, skipped, ..
+        } => {
+            assert_eq!(imported, vec!["a", "b", "c"]);
+            assert!(skipped.is_empty());
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    assert_eq!(metrics.snapshot().imported, 3);
+    assert_eq!(metrics.snapshot().import_skipped, 0);
+
+    // The restored queue behaves like the original: High outranks
+    // Normal, and the dead task is back in the dead-letter list.
+    let claimed = client.request(&Request::Claim {
+        queue: "dst".into(),
+        wait_secs: 0,
+        visibility_timeout_secs: 30,
+    });
+    assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
+    let dead = client.request(&Request::ListDead {
+        queue: "dst".into(),
+    });
+    assert!(matches!(dead, Response::DeadTasks { tasks, .. } if tasks.len() == 1));
+
+    // Importing the same dump again skips everything as duplicates.
+    let again = client.request(&Request::Import {
+        queue: "dst".into(),
+        tasks,
+    });
+    match again {
+        Response::Imported {
+            imported, skipped, ..
+        } => {
+            assert!(imported.is_empty());
+            assert_eq!(skipped.len(), 3);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    assert_eq!(metrics.snapshot().imported, 3);
+    assert_eq!(metrics.snapshot().import_skipped, 3);
+}
+
+#[test]
+fn dump_unknown_queue_is_empty_and_import_creates_queue() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    let dumped = client.request(&Request::Dump {
+        queue: "ghost".into(),
+        limit: 100,
+        offset: 0,
+    });
+    assert!(matches!(
+        dumped,
+        Response::Dumped {
+            tasks,
+            total: 0,
+            ..
+        } if tasks.is_empty()
+    ));
+    let imported = client.request(&Request::Import {
+        queue: "ghost".into(),
+        tasks: vec![task("t1")],
+    });
+    assert!(matches!(
+        imported,
+        Response::Imported {
+            imported,
+            skipped,
+            ..
+        } if imported == vec!["t1"] && skipped.is_empty()
+    ));
+    let status = client.request(&Request::Status {
+        queue: "ghost".into(),
+    });
+    assert!(matches!(
+        status,
+        Response::Status {
+            queued: 1,
+            dead: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn dump_pages_through_limit_and_offset() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for id in ["a", "b", "c"] {
+        assert!(matches!(
+            client.request(&Request::Enqueue {
+                queue: "q".into(),
+                task: task(id),
+                delay_secs: 0,
+                ttl_secs: 0,
+            }),
+            Response::Enqueued { .. }
+        ));
+    }
+    let page1 = client.request(&Request::Dump {
+        queue: "q".into(),
+        limit: 2,
+        offset: 0,
+    });
+    match page1 {
+        Response::Dumped { tasks, total, .. } => {
+            assert_eq!(total, 3);
+            assert_eq!(tasks.len(), 2);
+            assert_eq!(tasks[0].id, "a");
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    let page2 = client.request(&Request::Dump {
+        queue: "q".into(),
+        limit: 2,
+        offset: 2,
+    });
+    match page2 {
+        Response::Dumped { tasks, total, .. } => {
+            assert_eq!(total, 3);
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].id, "c");
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+#[test]
+fn import_rejected_while_draining_dump_still_works() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    assert!(matches!(
+        client.request(&Request::Enqueue {
+            queue: "q".into(),
+            task: task("t1"),
+            delay_secs: 0,
+            ttl_secs: 0,
+        }),
+        Response::Enqueued { .. }
+    ));
+    assert!(matches!(
+        client.request(&Request::Shutdown),
+        Response::ShuttingDown { .. }
+    ));
+    let rejected = client.request(&Request::Import {
+        queue: "q".into(),
+        tasks: vec![task("t2")],
+    });
+    assert!(matches!(rejected, Response::Error { message } if message.contains("draining")));
+    // A dump is read-only, so it still works on a draining server.
+    let dumped = client.request(&Request::Dump {
+        queue: "q".into(),
+        limit: 100,
+        offset: 0,
+    });
+    assert!(matches!(dumped, Response::Dumped { total: 1, .. }));
+}
