@@ -28,6 +28,7 @@
 //! claimed / dead / …) is recomputed from the tasks themselves, so
 //! it survives a restart; the counters do not, and the docs say so
 //! rather than pretending otherwise.
+use crate::rate_limit::RateLimit;
 use serde::{Deserialize, Serialize};
 
 /// Timing samples for one phase (waiting or processing), in whole
@@ -128,6 +129,10 @@ pub struct QueueStats {
     pub paused: bool,
     /// The live-task cap, if one is set.
     pub max_depth: Option<usize>,
+    /// The intake rate limit, if one is set. Defaults to `None`
+    /// for stats from older servers (which had no rate limiting).
+    #[serde(default)]
+    pub rate_limit: Option<RateLimit>,
 }
 
 impl QueueStats {
@@ -155,6 +160,7 @@ impl QueueStats {
             oldest_claimed_age_secs: None,
             paused: false,
             max_depth: None,
+            rate_limit: None,
         }
     }
 }

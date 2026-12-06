@@ -1,9 +1,11 @@
 //! In-memory queue store: enqueue, claim with visibility timeout,
 //! acknowledge, fail with backoff, dead-lettering, requeue of expired claims,
 //! task dependencies (a task is claimable only once every task it
-//! depends on has finished), and task results (a finished task's
-//! return value, kept briefly for the producer to fetch).
+//! depends on has finished), task results (a finished task's
+//! return value, kept briefly for the producer to fetch), and
+//! per-queue rate limiting (a token bucket over enqueue intake).
 use crate::aging::AgingConfig;
+use crate::rate_limit::{RateLimit, RateLimiter};
 use crate::result::{TaskResult, MAX_STORED_RESULTS};
 use crate::stats::{QueueStats, TimingStats};
 use crate::task::{Priority, Task, TaskState};
@@ -24,6 +26,10 @@ pub enum QueueError {
     DependencyCycle(String),
     #[error("queue {queue} is full (limit {limit} live tasks)")]
     QueueFull { queue: String, limit: usize },
+    #[error("queue {queue} is rate-limited ({rate_per_sec}/s)")]
+    RateLimited { queue: String, rate_per_sec: f64 },
+    #[error("invalid rate limit: {0}")]
+    InvalidRateLimit(String),
     #[error("invalid aging config: {0}")]
     InvalidAging(String),
     #[error("invalid claim extension: {0}")]
@@ -88,6 +94,13 @@ pub struct Queue {
     /// means aging is off and claims follow strict base priority.
     /// See [`Queue::set_aging`].
     aging: Option<AgingConfig>,
+    /// Intake rate limit for this queue. `None` (the default)
+    /// means unlimited. See [`Queue::set_rate_limit`].
+    rate_limit: Option<RateLimit>,
+    /// Token bucket enforcing [`Queue::rate_limit`]. In-memory
+    /// only: a restart refills the burst (see
+    /// [`RateLimiter`](crate::rate_limit::RateLimiter)).
+    limiter: RateLimiter,
     /// Whether the queue is paused: while paused, no task can be
     /// claimed (see [`Queue::next_claimable`]), but enqueues still
     /// land and in-flight work can still be acked or failed. A
@@ -129,6 +142,8 @@ impl Queue {
             result_order: VecDeque::new(),
             max_depth: None,
             aging: None,
+            rate_limit: None,
+            limiter: RateLimiter::new(),
             paused: false,
             claimed_at: HashMap::new(),
             total_enqueued: 0,
@@ -167,6 +182,70 @@ impl Queue {
         }
         self.aging = aging;
         Ok(())
+    }
+
+    /// The intake rate limit, if one is set.
+    pub fn rate_limit(&self) -> Option<RateLimit> {
+        self.rate_limit
+    }
+
+    /// Set (or clear, with `None`) the intake rate limit. A limit
+    /// of `rate_per_sec` tasks per second on average, with bursts of
+    /// up to `burst` tasks at once (see
+    /// [`RateLimit`](crate::rate_limit::RateLimit)). Setting a limit
+    /// refills the bucket to a full burst, so a newly limited queue
+    /// starts with its whole burst available. An invalid config
+    /// (rate <= 0, non-finite, or burst 0 — including one decoded
+    /// from the wire, which never went through `RateLimit::new`) is
+    /// rejected; use `None` to turn limiting off.
+    pub fn set_rate_limit(&mut self, limit: Option<RateLimit>) -> Result<(), QueueError> {
+        if let Some(cfg) = limit {
+            if !cfg.is_valid() {
+                return Err(QueueError::InvalidRateLimit(format!(
+                    "rate_per_sec must be finite and > 0 and burst >= 1, got {}/s burst {}",
+                    cfg.rate_per_sec, cfg.burst
+                )));
+            }
+        }
+        self.rate_limit = limit;
+        self.limiter.set_config(limit);
+        Ok(())
+    }
+
+    /// The rejection for an enqueue the bucket cannot admit.
+    fn rate_limited_error(&self) -> QueueError {
+        QueueError::RateLimited {
+            queue: self.name.clone(),
+            rate_per_sec: self.rate_limit.map(|c| c.rate_per_sec).unwrap_or(0.0),
+        }
+    }
+
+    /// Whether `additional` more tasks could be admitted right now
+    /// without consuming any tokens. Called by durable backends
+    /// *before* journaling an enqueue (and, for the in-memory
+    /// queue, by [`Queue::enqueue`](Self::enqueue) /
+    /// [`Queue::enqueue_many`](Self::enqueue_many) through
+    /// `admit`), so a rejected enqueue leaves no trace. Callers
+    /// that replay durable records must not use this — replay
+    /// inserts directly, because the journal was written when the
+    /// bucket admitted the task.
+    pub fn check_rate_limit(&mut self, additional: usize, now: u64) -> Result<(), QueueError> {
+        if self.limiter.has_tokens(additional, now) {
+            Ok(())
+        } else {
+            Err(self.rate_limited_error())
+        }
+    }
+
+    /// Admit `additional` tasks, consuming that many tokens (or
+    /// erroring, consuming nothing, when the bucket is short).
+    /// With no limit this always succeeds.
+    fn admit(&mut self, additional: usize, now: u64) -> Result<(), QueueError> {
+        if self.limiter.try_consume(additional, now) {
+            Ok(())
+        } else {
+            Err(self.rate_limited_error())
+        }
     }
 
     /// The priority `task` is claimed at right now: its base priority
@@ -310,6 +389,7 @@ impl Queue {
             oldest_claimed_age_secs,
             paused: self.paused,
             max_depth: self.max_depth,
+            rate_limit: self.rate_limit,
         }
     }
 
@@ -383,15 +463,23 @@ impl Queue {
     /// Enqueue a task. Duplicate ids, unknown dependencies, and
     /// dependency cycles are rejected, as is any enqueue that would
     /// push the live count past the cap (see
-    /// [`Queue::set_max_depth`]). Validation errors win over the cap:
-    /// a duplicate id is a caller bug, not backpressure. An id that
-    /// already has a stored result (from a previous task acked under
-    /// the same id) has that result dropped: the new task has not
-    /// finished yet, and a producer polling `get_result` while it
-    /// runs must see `null`, never the previous run's result.
+    /// [`Queue::set_max_depth`]) or that the intake bucket cannot
+    /// admit (see [`Queue::set_rate_limit`]). Validation errors win
+    /// over the cap, and the cap wins over the rate limit: a
+    /// duplicate id is a caller bug, and a full queue is a harder
+    /// stop than a slow one. The bucket's clock is the task's
+    /// `created_at` — the server stamps it on intake, so the refill
+    /// follows wall time; a task stamped earlier than the last
+    /// refill adds no tokens. An id that already has a stored
+    /// result (from a previous task acked under the same id) has
+    /// that result dropped: the new task has not finished yet, and
+    /// a producer polling `get_result` while it runs must see
+    /// `null`, never the previous run's result.
     pub fn enqueue(&mut self, task: Task) -> Result<(), QueueError> {
         self.validate_tasks(std::slice::from_ref(&task))?;
         self.check_capacity(1)?;
+        let now = task.created_at;
+        self.admit(1, now)?;
         self.drop_result(&task.id);
         self.tasks.insert(task.id.clone(), task);
         self.total_enqueued += 1;
@@ -451,9 +539,10 @@ impl Queue {
     /// duplicate id under a *different* key is still rejected.
     /// The key is scoped to this queue only: the same key in another
     /// queue is a different operation. A duplicate key is reported
-    /// even when the queue is at its cap: the producer's retry must
-    /// not fail just because the queue filled up after its first
-    /// enqueue — no new task is stored, so the cap is not violated.
+    /// even when the queue is at its cap — or out of rate-limit
+    /// tokens: the producer's retry must not fail just because the
+    /// queue filled up after its first enqueue — no new task is
+    /// stored, so neither the cap nor the limit is violated.
     pub fn enqueue_idempotent(&mut self, task: Task) -> Result<EnqueueOutcome, QueueError> {
         if let Some(key) = task.idempotency_key.clone() {
             if let Some(existing) = self.find_by_idempotency_key(&key) {
@@ -471,10 +560,16 @@ impl Queue {
     /// which prefix got in. Dependencies may point at other tasks in
     /// the same batch, so a whole chain can be enqueued in one call.
     /// The batch is also rejected whole when it would push the live
-    /// count past the cap — no partial batch ever lands.
+    /// count past the cap — no partial batch ever lands — or when
+    /// the bucket cannot admit all of it at once: a batch consumes
+    /// one token per task, so a batch larger than the burst is
+    /// rejected even when the queue is empty. The bucket's clock is
+    /// the latest `created_at` in the batch.
     pub fn enqueue_many(&mut self, tasks: Vec<Task>) -> Result<(), QueueError> {
         self.validate_tasks(&tasks)?;
         self.check_capacity(tasks.len())?;
+        let now = tasks.iter().map(|t| t.created_at).max().unwrap_or(0);
+        self.admit(tasks.len(), now)?;
         let n = tasks.len() as u64;
         for task in tasks {
             self.drop_result(&task.id);
@@ -959,22 +1054,17 @@ impl Queue {
         self.tasks.values()
     }
 
-    /// Rebuild a queue from a snapshot's tasks, dead-letter list, and
-    /// stored results, restoring its cap, aging config, and paused
-    /// state too. Results arrive in storage order (oldest first),
-    /// which becomes the eviction order again.
-    pub fn restore(
-        name: impl Into<String>,
-        tasks: Vec<Task>,
-        dead: Vec<Task>,
-        max_depth: Option<usize>,
-        aging: Option<AgingConfig>,
-        results: Vec<TaskResult>,
-        paused: bool,
-    ) -> Self {
+    /// Rebuild a queue from a snapshot, restoring its tasks,
+    /// dead-letter list, stored results, cap, aging config, rate
+    /// limit, and paused state. Results arrive in storage order
+    /// (oldest first), which becomes the eviction order again. The
+    /// token bucket starts full: a restored queue's whole burst is
+    /// available immediately (see
+    /// [`RateLimiter`](crate::rate_limit::RateLimiter)).
+    pub fn restore(snap: crate::persist::Snapshot) -> Self {
         let mut result_order = VecDeque::new();
         let mut result_map = HashMap::new();
-        for result in results {
+        for result in snap.results {
             // A snapshot never holds two results for one id, but
             // guard anyway: the first copy wins the order, the last
             // copy wins the value — same rule as `store_result`.
@@ -983,15 +1073,19 @@ impl Queue {
             }
             result_map.insert(result.id.clone(), result);
         }
+        let mut limiter = RateLimiter::new();
+        limiter.set_config(snap.rate_limit);
         Self {
-            name: name.into(),
-            tasks: tasks.into_iter().map(|t| (t.id.clone(), t)).collect(),
-            dead,
+            name: snap.queue,
+            tasks: snap.tasks.into_iter().map(|t| (t.id.clone(), t)).collect(),
+            dead: snap.dead,
             results: result_map,
             result_order,
-            max_depth,
-            aging,
-            paused,
+            max_depth: snap.max_depth,
+            aging: snap.aging,
+            rate_limit: snap.rate_limit,
+            limiter,
+            paused: snap.paused,
             // A restored queue starts with fresh stats: the
             // snapshot carries no counters or claim starts, so the
             // totals count what happens after the restore, and a
@@ -1142,6 +1236,10 @@ impl Queue {
             }
             Record::AgingSet { aging } => {
                 self.set_aging(*aging)?;
+                Ok(())
+            }
+            Record::RateLimitSet { rate_limit } => {
+                self.set_rate_limit(*rate_limit)?;
                 Ok(())
             }
             Record::PausedSet { paused } => {
