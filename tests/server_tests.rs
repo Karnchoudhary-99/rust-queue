@@ -2008,20 +2008,28 @@ fn list_tasks_over_tcp_filters_and_paginates() {
 fn get_task_over_tcp_finds_live_and_dead_but_not_acked() {
     let addr = start_server(Server::in_memory());
     let mut client = Client::connect(&addr);
-    client.request(&Request::Enqueue {
-        queue: "q".into(),
-        task: task("live"),
-        delay_secs: 0,
-        ttl_secs: 0,
-    });
+    // "doomed" is enqueued first on purpose: the claim takes the
+    // oldest ready task, and the two enqueues can straddle a second
+    // boundary — with "live" first, "live" would be the older task
+    // and the claim would take it instead, failing the `Fail
+    // doomed` below with "not claimed" (seen once on main CI after
+    // the PR #23 merge; same second-boundary class as PR #12/#13/
+    // #18/#22). Enqueued first, "doomed" is always claimed first:
+    // strictly older by creation time, or tied and first by the id
+    // tie-break.
     client.request(&Request::Enqueue {
         queue: "q".into(),
         task: task("doomed").with_max_attempts(1),
         delay_secs: 0,
         ttl_secs: 0,
     });
-    // The claim takes "doomed" first (id tie-break); one failure
-    // dead-letters it.
+    client.request(&Request::Enqueue {
+        queue: "q".into(),
+        task: task("live"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    // The claim takes "doomed" first; one failure dead-letters it.
     assert!(matches!(
         client.request(&Request::Claim {
             queue: "q".into(),
