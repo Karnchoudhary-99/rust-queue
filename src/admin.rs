@@ -24,6 +24,8 @@
 //!   for an idempotency-key duplicate).
 //! - `GET /queues/<name>/tasks?state=&limit=&offset=` — list tasks,
 //!   oldest first.
+//! - `GET /queues/<name>/tasks/<id>` — fetch one task (404 when
+//!   unknown or already acked).
 //!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
@@ -287,6 +289,13 @@ fn rest_route(
             _ => method_not_allowed(),
         });
     }
+    // `/queues/<name>/tasks/<id>` — fetch one task (GET).
+    if segments.len() == 4 && segments[2] == "tasks" {
+        return Some(match method {
+            "GET" => rest_get_task(name, segments[3].as_str(), server),
+            _ => method_not_allowed(),
+        });
+    }
     let _ = (query, body);
     None
 }
@@ -403,6 +412,28 @@ fn rest_list_tasks(name: &str, query: &Query, server: &Server) -> (u16, &'static
         ),
         Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
         _ => (500, JSON, error_json("unexpected response from list")),
+    }
+}
+
+/// `GET /queues/<name>/tasks/<id>` — fetch one task, live or
+/// dead-lettered. Answers 200 with the task JSON, or 404 when the id
+/// is unknown (or was already acked).
+fn rest_get_task(name: &str, id: &str, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::GetTask {
+        queue: name.to_string(),
+        id: id.to_string(),
+    }) {
+        Response::TaskFound {
+            task: Some(task), ..
+        } => (
+            200,
+            JSON,
+            serde_json::to_string(&task).expect("task is serializable"),
+        ),
+        Response::TaskFound { task: None, .. } => (404, JSON, error_json("task not found")),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (500, JSON, error_json("unexpected response from get task")),
     }
 }
 
@@ -773,6 +804,32 @@ mod tests {
         assert_eq!(status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["total"], 0);
+    }
+
+    #[test]
+    fn rest_get_task_returns_task_or_404() {
+        let server = Server::in_memory();
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t1","payload":{"to":"a@b.c"}}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        let (status, _, body) = route("GET", "/queues/emails/tasks/t1", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["id"], "t1");
+        assert_eq!(parsed["payload"]["to"], "a@b.c");
+        assert_eq!(parsed["state"], "Queued");
+        // Unknown id and unknown queue are both 404.
+        let (status, _, _) = route("GET", "/queues/emails/tasks/nope", "", &server);
+        assert_eq!(status, 404);
+        let (status, _, _) = route("GET", "/queues/nope/tasks/t1", "", &server);
+        assert_eq!(status, 404);
+        // Wrong method on the item shape is 405.
+        let (status, _, _) = route("POST", "/queues/emails/tasks/t1", "", &server);
+        assert_eq!(status, 405);
     }
 
     #[test]
