@@ -54,6 +54,8 @@
 //!   with a fresh retry budget.
 //! - `DELETE /queues/<name>/dead/<id>` — discard one dead task.
 //! - `DELETE /queues/<name>/dead` — purge all dead-lettered tasks.
+//! - `POST /queues/<name>/max-depth` — set or clear the live-task
+//!   cap (`{"max_depth": 100}` or `{"max_depth": null}`).
 //!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
@@ -416,6 +418,14 @@ fn rest_route(
     if segments.len() == 4 && segments[2] == "dead" {
         return Some(match method {
             "DELETE" => rest_discard_dead(name, segments[3].as_str(), server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/max-depth` — set or clear the live-task cap
+    // (POST).
+    if segments.len() == 3 && segments[2] == "max-depth" {
+        return Some(match method {
+            "POST" => rest_set_max_depth(name, body, server),
             _ => method_not_allowed(),
         });
     }
@@ -1019,6 +1029,49 @@ fn rest_purge_dead(name: &str, server: &Server) -> (u16, &'static str, String) {
         ),
         Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
         _ => (500, JSON, error_json("unexpected response from purge dead")),
+    }
+}
+
+/// `POST /queues/<name>/max-depth` — set or clear a queue's
+/// live-task cap. Body: `{"max_depth": 100}` to set, `{"max_depth":
+/// null}` (or `{}`) to clear. Answers 200 with
+/// `{"queue","max_depth": … or null}`. Enqueues past the cap are
+/// rejected with 429; the cap is durable in durable mode, like the
+/// wire `set_max_depth` op.
+#[derive(Deserialize)]
+struct MaxDepthBody {
+    #[serde(default)]
+    max_depth: Option<usize>,
+}
+
+fn rest_set_max_depth(
+    queue: &str,
+    body: Option<&serde_json::Value>,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    let max_depth = match body {
+        Some(b) => match serde_json::from_value::<MaxDepthBody>(b.clone()) {
+            Ok(parsed) => parsed.max_depth,
+            Err(_) => return (400, JSON, error_json("invalid max-depth body")),
+        },
+        None => None,
+    };
+    match server.handle(Request::SetMaxDepth {
+        queue: queue.to_string(),
+        max_depth,
+    }) {
+        Response::MaxDepthSet { queue, max_depth } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "max_depth": max_depth}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from set max-depth"),
+        ),
     }
 }
 
@@ -1891,7 +1944,7 @@ mod tests {
         assert_eq!(parsed["tasks"].as_array().unwrap().len(), 2);
         assert_eq!(parsed["tasks"][0]["id"], "d1");
         // Requeue d1: it is queued again with attempts reset.
-        let (status, _, body) = route("POST", "/queues/emails/dead/d1/requeue", "", &server);
+        let (status, _, _) = route("POST", "/queues/emails/dead/d1/requeue", "", &server);
         assert_eq!(status, 200);
         let (status, _, body) = route("GET", "/queues/emails/tasks/d1", "", &server);
         assert_eq!(status, 200);
@@ -1922,6 +1975,61 @@ mod tests {
         assert_eq!(status, 405);
         let (status, _, _) = route("GET", "/queues/emails/dead/d1", "", &server);
         assert_eq!(status, 405);
+    }
+
+    #[test]
+    fn rest_max_depth_caps_enqueues() {
+        let server = Server::in_memory();
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/max-depth",
+            r#"{"max_depth": 1}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["max_depth"], 1);
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t1","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        // The second enqueue hits the cap: 429.
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t2","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 429);
+        assert!(body.contains("is full"));
+        // Clear the cap: enqueues flow again.
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/max-depth",
+            r#"{"max_depth": null}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["max_depth"].is_null());
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t2","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        // A non-number body is 400.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/max-depth",
+            r#"{"max_depth": "many"}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
     }
 
     #[test]
