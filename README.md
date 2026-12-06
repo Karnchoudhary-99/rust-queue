@@ -301,6 +301,22 @@ Off by default; bind to localhost. See
 [docs/metrics.md](docs/metrics.md) for the counter table, a scrape
 example, and the honest limitations (no auth, counters only).
 
+The same port also exposes a REST control plane for tasks — enqueue,
+list, claim, ack, fail, extend-claim, and fetch results over plain
+HTTP + JSON (the same semantics as the TCP wire protocol):
+
+```sh
+curl -X POST 127.0.0.1:7879/queues/emails/tasks \
+  -d '{"id":"welcome-1","payload":{"to":"a@b.c"},"priority":"High"}'  # 201
+curl 127.0.0.1:7879/queues/emails/tasks                                # list
+curl -X POST 127.0.0.1:7879/queues/emails/claim -d '{}'               # claim one
+curl -X POST 127.0.0.1:7879/queues/emails/tasks/welcome-1/ack \
+  -d '{"result":{"sent":true}}'
+```
+
+See [docs/rest-api.md](docs/rest-api.md) for the endpoint table,
+status codes, and the worked example.
+
 ## Dead-letter management
 
 Tasks that exhaust `max_attempts` land in the dead-letter list. List
