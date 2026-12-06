@@ -22,6 +22,8 @@
 //!
 //! - `POST /queues/<name>/tasks` — enqueue one task (201, or 200
 //!   for an idempotency-key duplicate).
+//! - `POST /queues/<name>/tasks/batch` — enqueue several tasks at
+//!   once, atomically (201).
 //! - `GET /queues/<name>/tasks?state=&limit=&offset=` — list tasks,
 //!   oldest first.
 //! - `GET /queues/<name>/tasks/<id>` — fetch one task (404 when
@@ -297,6 +299,15 @@ fn rest_route(
         return Some(match method {
             "POST" => rest_enqueue(name, body, server),
             "GET" => rest_list_tasks(name, query, server),
+            _ => method_not_allowed(),
+        });
+    }
+    // `/queues/<name>/tasks/batch` — enqueue many at once (POST).
+    // This must come before the `/tasks/<id>` arm below, or "batch"
+    // would be read as a task id.
+    if segments.len() == 4 && segments[2] == "tasks" && segments[3] == "batch" {
+        return Some(match method {
+            "POST" => rest_enqueue_many(name, body, server),
             _ => method_not_allowed(),
         });
     }
@@ -664,6 +675,97 @@ fn rest_get_result(name: &str, id: &str, server: &Server) -> (u16, &'static str,
         ),
         Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
         _ => (500, JSON, error_json("unexpected response from get result")),
+    }
+}
+
+/// `POST /queues/<name>/tasks/batch` — enqueue several tasks at
+/// once, atomically (all or none). Body: `{"tasks": [<task>, …],
+/// "delay_secs": 0, "ttl_secs": 0}` where each task has the same
+/// fields as a single enqueue except `delay_secs`/`ttl_secs`, which
+/// apply to the whole batch. Answers 201 with
+/// `{"queue","ids":[…]}`; an empty task list is 400, a bad task
+/// (duplicate id, unknown dependency, full queue) fails the whole
+/// batch with the matching status.
+#[derive(Deserialize)]
+struct BatchTaskBody {
+    id: String,
+    payload: serde_json::Value,
+    #[serde(default)]
+    priority: Priority,
+    #[serde(default = "default_max_attempts")]
+    max_attempts: u32,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    retry_policy: Option<RetryPolicy>,
+}
+
+#[derive(Deserialize)]
+struct BatchEnqueueBody {
+    tasks: Vec<BatchTaskBody>,
+    #[serde(default)]
+    delay_secs: u64,
+    #[serde(default)]
+    ttl_secs: u64,
+}
+
+fn rest_enqueue_many(
+    queue: &str,
+    body: Option<&serde_json::Value>,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    let Some(body) = body else {
+        return (400, JSON, error_json("request body required"));
+    };
+    let parsed: Result<BatchEnqueueBody, _> = serde_json::from_value(body.clone());
+    let Ok(b) = parsed else {
+        return (400, JSON, error_json("invalid batch enqueue body"));
+    };
+    if b.tasks.is_empty() {
+        return (400, JSON, error_json("tasks must not be empty"));
+    }
+    if b.tasks.iter().any(|t| t.id.trim().is_empty()) {
+        return (400, JSON, error_json("task id must not be empty"));
+    }
+    let tasks: Vec<Task> = b
+        .tasks
+        .into_iter()
+        .map(|t| {
+            let mut task = Task::new(t.id, queue, t.payload)
+                .with_priority(t.priority)
+                .with_max_attempts(t.max_attempts);
+            if let Some(policy) = t.retry_policy {
+                task = task.with_retry_policy(policy);
+            }
+            if !t.depends_on.is_empty() {
+                task = task.with_depends_on(t.depends_on);
+            }
+            if let Some(key) = t.idempotency_key {
+                task = task.with_idempotency_key(key);
+            }
+            task
+        })
+        .collect();
+    match server.handle(Request::EnqueueMany {
+        queue: queue.to_string(),
+        tasks,
+        delay_secs: b.delay_secs,
+        ttl_secs: b.ttl_secs,
+    }) {
+        Response::EnqueuedMany { queue, ids } => (
+            201,
+            JSON,
+            serde_json::json!({"queue": queue, "ids": ids}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from batch enqueue"),
+        ),
     }
 }
 
@@ -1247,6 +1349,46 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["result"]["result"]["rows_written"], 42);
         assert_eq!(parsed["result"]["id"], "t1");
+    }
+
+    #[test]
+    fn rest_batch_enqueue_is_atomic() {
+        let server = Server::in_memory();
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/tasks/batch",
+            r#"{"tasks": [{"id":"b1","payload":{}},{"id":"b2","payload":{},"priority":"High"}]}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["ids"], serde_json::json!(["b1", "b2"]));
+        // A batch with a duplicate id fails as a whole: nothing new
+        // lands (all or none).
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks/batch",
+            r#"{"tasks": [{"id":"b1","payload":{}},{"id":"b3","payload":{}}]}"#,
+            &server,
+        );
+        assert_eq!(status, 409);
+        let (status, _, body) = route("GET", "/queues/emails/tasks", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["total"], 2);
+        // Empty task list is 400; missing body is 400.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks/batch",
+            r#"{"tasks": []}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
+        let (status, _, _) = route("POST", "/queues/emails/tasks/batch", "", &server);
+        assert_eq!(status, 400);
+        // GET on the batch shape is 405.
+        let (status, _, _) = route("GET", "/queues/emails/tasks/batch", "", &server);
+        assert_eq!(status, 405);
     }
 
     #[test]
