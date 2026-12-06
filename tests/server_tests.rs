@@ -2224,11 +2224,14 @@ fn queue_stats_over_tcp_reports_depth_totals_and_timing() {
             assert_eq!(stats.total_enqueued, 2);
             assert_eq!(stats.total_claimed, 1);
             assert_eq!(stats.total_acked, 1);
-            // Enqueued and claimed within the same second: both
-            // samples are 0s, but they were recorded.
+            // Enqueued and claimed within a second or two: both
+            // samples were recorded, and the oldest queued task has
+            // an age (its exact value depends on where the test
+            // straddles a second boundary — see PR #12/#13/#18/#22
+            // — so only bound it, never assert it exactly).
             assert_eq!(stats.wait.count, 1);
             assert_eq!(stats.processing.count, 1);
-            assert_eq!(stats.oldest_queued_age_secs, Some(0));
+            assert!(stats.oldest_queued_age_secs.is_some_and(|age| age <= 5));
             assert_eq!(stats.oldest_claimed_age_secs, None);
         }
         other => panic!("stats failed: {other:?}"),
