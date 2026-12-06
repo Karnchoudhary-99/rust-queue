@@ -19,6 +19,9 @@
 //! rq --data-dir ./data aging        # show the priority-aging config
 //! rq --data-dir ./data aging 60:2   # +1 priority every 60s waited, up to 2 boosts
 //! rq --data-dir ./data aging none   # turn aging off
+//! rq --data-dir ./data rate-limit        # show the intake rate limit
+//! rq --data-dir ./data rate-limit 10:5   # 10 tasks/s, bursts of up to 5
+//! rq --data-dir ./data rate-limit none   # turn rate limiting off
 //! rq --data-dir ./data extend <id>:<extra_secs>  # renew a claimed task's lease
 //! rq --data-dir ./data result <id>  # show a finished task's stored result
 //! rq --data-dir ./data pause   # pause the queue: claims stop, enqueues still land
@@ -40,7 +43,8 @@
 //!                                    # and stores nothing new
 //! ```
 use rust_queue::{
-    AgingConfig, PersistentQueue, Priority, Queue, QueueStore, RetryPolicy, Task, TaskState,
+    AgingConfig, PersistentQueue, Priority, Queue, QueueStore, RateLimit, RetryPolicy, Task,
+    TaskState,
 };
 use std::env;
 use std::process::ExitCode;
@@ -547,6 +551,47 @@ fn run_admin(
                     })?;
                     store.set_aging(Some(cfg)).map_err(|e| e.to_string())?;
                     println!("aging: +1 priority every {boost_secs}s, up to {max_boosts} boost(s)");
+                    Ok(())
+                }
+            }
+        }
+        "rate-limit" => {
+            // `rq rate-limit` prints the limit; `rq rate-limit
+            // <rate>:<burst>` sets it; `rq rate-limit none` clears
+            // it. A set limit is journaled in durable mode, so it
+            // survives restarts (the bucket itself refills on
+            // restart — see docs/rate-limiting.md).
+            match arg {
+                None => {
+                    match store.rate_limit() {
+                        Some(cfg) => {
+                            println!("rate limit: {}/s, burst {}", cfg.rate_per_sec, cfg.burst)
+                        }
+                        None => println!("rate limit: off"),
+                    }
+                    Ok(())
+                }
+                Some("none") => {
+                    store.set_rate_limit(None).map_err(|e| e.to_string())?;
+                    println!("rate limit off");
+                    Ok(())
+                }
+                Some(spec) => {
+                    let (rate, burst) = spec.split_once(':').ok_or_else(|| {
+                        format!("rate-limit needs '<rate_per_sec>:<burst>' or 'none', got {spec}")
+                    })?;
+                    let rate_per_sec: f64 = rate.parse().map_err(|_| {
+                        format!("rate-limit needs '<rate_per_sec>:<burst>', got {spec}")
+                    })?;
+                    let burst: u32 = burst.parse().map_err(|_| {
+                        format!("rate-limit needs '<rate_per_sec>:<burst>', got {spec}")
+                    })?;
+                    let cfg = RateLimit::new(rate_per_sec, burst).ok_or_else(|| {
+                        "rate-limit needs rate_per_sec > 0 and burst >= 1, e.g. rq rate-limit 10:5"
+                            .to_string()
+                    })?;
+                    store.set_rate_limit(Some(cfg)).map_err(|e| e.to_string())?;
+                    println!("rate limit: {rate_per_sec}/s, burst {burst}");
                     Ok(())
                 }
             }
