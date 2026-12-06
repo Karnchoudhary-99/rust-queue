@@ -1771,3 +1771,215 @@ fn set_priority_keeps_aging_wait_time() {
         Priority::Critical
     );
 }
+
+#[test]
+fn dump_exports_live_and_dead_oldest_first() {
+    let mut q = Queue::new("q");
+    let mut a = task("a");
+    a.created_at = 10;
+    let mut b = task("b");
+    b.created_at = 20;
+    q.enqueue(a).unwrap();
+    q.enqueue(b).unwrap();
+    // Dead-letter "c" last: it is Critical so the claim picks it
+    // (not the earlier Normal tasks), and created_at 30 keeps it
+    // last in the dump's oldest-first order.
+    let mut c = task("c").with_priority(Priority::Critical);
+    c.created_at = 30;
+    c.max_attempts = 1;
+    q.enqueue(c).unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    assert_eq!(claimed.task.id, "c");
+    assert_eq!(q.fail("c", 100, 0).unwrap(), TaskState::Dead);
+    let dump = q.dump();
+    let ids: Vec<&str> = dump.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["a", "b", "c"]);
+    assert_eq!(dump[2].state, TaskState::Dead);
+    assert_eq!(dump[0].state, TaskState::Queued);
+}
+
+#[test]
+fn import_restores_dump_round_trip() {
+    let mut src = Queue::new("src");
+    // Dead-letter "c" first, while the queue is empty, so the
+    // helper's claim picks it (not the High-priority "a" below).
+    dead_lettered(&mut src, "c", 1);
+    let mut a = task("a").with_priority(Priority::High);
+    a.created_at = 10;
+    let mut b = task("b");
+    b.created_at = 20;
+    src.enqueue(a).unwrap();
+    src.enqueue(b).unwrap();
+    let dump = src.dump();
+
+    let mut dst = Queue::new("dst");
+    let outcome = dst.import_tasks(dump, 100);
+    assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+    // Dump order is oldest-first by created_at: "c" was enqueued
+    // first (created_at 0), then "a" (10), then "b" (20).
+    assert_eq!(outcome.imported, vec!["c", "a", "b"]);
+    // Every task was re-stamped with the destination queue's name.
+    assert!(dst.tasks().all(|t| t.queue == "dst"));
+    assert_eq!(dst.get_task("c").unwrap().state, TaskState::Dead);
+    assert_eq!(dst.get_task("c").unwrap().attempts, 1);
+    // The dead task can be requeued and the live ones claimed in
+    // priority order, exactly as before the dump.
+    assert_eq!(dst.claim(100, 30).unwrap().task.id, "a");
+    dst.requeue_dead("c").unwrap();
+    assert_eq!(dst.get_task("c").unwrap().state, TaskState::Queued);
+}
+
+#[test]
+fn import_claimed_task_comes_back_queued() {
+    let mut src = Queue::new("src");
+    src.enqueue(task("a")).unwrap();
+    let claimed = src.claim(100, 30).unwrap();
+    assert_eq!(claimed.task.state, TaskState::Claimed);
+    let dump = src.dump();
+    assert_eq!(dump[0].state, TaskState::Claimed);
+
+    let mut dst = Queue::new("dst");
+    let outcome = dst.import_tasks(dump, 100);
+    assert!(outcome.skipped.is_empty());
+    let restored = dst.get_task("a").unwrap();
+    assert_eq!(restored.state, TaskState::Queued);
+    assert_eq!(restored.claim_deadline, 0);
+    assert_eq!(dst.claim(100, 30).unwrap().task.id, "a");
+}
+
+#[test]
+fn import_skips_duplicates_expired_done_and_repeats() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("live")).unwrap();
+    let mut expired = task("old");
+    expired.expires_at = 50;
+    let mut done = task("finished");
+    done.state = TaskState::Done;
+    let outcome = q.import_tasks(
+        vec![task("live"), task("new"), expired, done, task("new")],
+        100,
+    );
+    assert_eq!(outcome.imported, vec!["new"]);
+    let skipped: Vec<&str> = outcome.skipped.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(skipped, vec!["live", "old", "finished", "new"]);
+    assert!(outcome
+        .skipped
+        .iter()
+        .any(|(_, reason)| reason.contains("already exists")));
+    assert!(outcome
+        .skipped
+        .iter()
+        .any(|(_, reason)| reason.contains("expired")));
+    assert!(outcome
+        .skipped
+        .iter()
+        .any(|(_, reason)| reason.contains("done tasks")));
+}
+
+#[test]
+fn import_skips_unknown_dependency_and_stranded_dependent() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("base")).unwrap();
+    let outcome = q.import_tasks(
+        vec![
+            task("x").with_depends_on(["ghost"]),
+            task("y").with_depends_on(["x"]),
+            task("z").with_depends_on(["base"]),
+        ],
+        100,
+    );
+    assert_eq!(outcome.imported, vec!["z"]);
+    let skipped: Vec<&str> = outcome.skipped.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(skipped, vec!["x", "y"]);
+}
+
+#[test]
+fn import_breaks_dependency_cycle_without_dangling_deps() {
+    let mut q = Queue::new("q");
+    let outcome = q.import_tasks(
+        vec![
+            task("a").with_depends_on(["b"]),
+            task("b").with_depends_on(["a"]),
+            task("ok"),
+        ],
+        100,
+    );
+    // Both cycle members are skipped — the second loses its
+    // dependency when the first is dropped — and the unrelated task
+    // still lands.
+    assert_eq!(outcome.imported, vec!["ok"]);
+    let skipped: Vec<&str> = outcome.skipped.iter().map(|(id, _)| id.as_str()).collect();
+    assert!(skipped.contains(&"a"));
+    assert!(skipped.contains(&"b"));
+    assert!(outcome
+        .skipped
+        .iter()
+        .any(|(_, reason)| reason.contains("dependency cycle")));
+    // A self-dependency is a cycle of one.
+    let outcome = q.import_tasks(vec![task("self").with_depends_on(["self"])], 100);
+    assert!(outcome.imported.is_empty());
+    assert!(outcome
+        .skipped
+        .iter()
+        .any(|(_, reason)| reason.contains("dependency cycle")));
+}
+
+#[test]
+fn import_respects_capacity_cap_but_not_for_dead() {
+    let mut q = Queue::new("q");
+    q.set_max_depth(Some(2));
+    let mut dead = task("dead");
+    dead.state = TaskState::Dead;
+    dead.attempts = 3;
+    let outcome = q.import_tasks(vec![task("a"), task("b"), task("c"), dead], 100);
+    assert_eq!(outcome.imported, vec!["a", "b", "dead"]);
+    assert_eq!(outcome.skipped.len(), 1);
+    assert_eq!(outcome.skipped[0].0, "c");
+    assert!(outcome.skipped[0].1.contains("is full"));
+}
+
+#[test]
+fn import_skips_held_idempotency_key() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("orig").with_idempotency_key("order-42"))
+        .unwrap();
+    let outcome = q.import_tasks(
+        vec![
+            task("copy").with_idempotency_key("order-42"),
+            task("first").with_idempotency_key("key-1"),
+            task("second").with_idempotency_key("key-1"),
+        ],
+        100,
+    );
+    assert_eq!(outcome.imported, vec!["first"]);
+    let skipped: Vec<&str> = outcome.skipped.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(skipped, vec!["copy", "second"]);
+}
+
+#[test]
+fn import_drops_stored_result_for_reused_id() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    q.ack_with_result(&claimed.task.id, Some(serde_json::json!({"ok": true})), 100)
+        .unwrap();
+    assert!(q.result("a").is_some());
+    let outcome = q.import_tasks(vec![task("a")], 100);
+    assert_eq!(outcome.imported, vec!["a"]);
+    // The new task has not finished yet: the old result is gone.
+    assert!(q.result("a").is_none());
+}
+
+#[test]
+fn dump_is_a_json_array_that_imports_back() {
+    let mut src = Queue::new("src");
+    src.enqueue(task("a").with_priority(Priority::Critical))
+        .unwrap();
+    src.enqueue(task("b")).unwrap();
+    let json = serde_json::to_string(&src.dump()).unwrap();
+    let tasks: Vec<Task> = serde_json::from_str(&json).unwrap();
+    let mut dst = Queue::new("dst");
+    let outcome = dst.import_tasks(tasks, 100);
+    assert!(outcome.skipped.is_empty());
+    assert_eq!(dst.claim(100, 30).unwrap().task.id, "a");
+}

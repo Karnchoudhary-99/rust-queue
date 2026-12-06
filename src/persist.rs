@@ -107,6 +107,14 @@ pub enum Record {
     /// untouched, so aging boosts keep accruing from its enqueue
     /// time, and the new priority takes effect on the next claim.
     PriorityChanged { id: String, priority: Priority },
+    /// Tasks were imported by a dump restore (see
+    /// [`Queue::import_tasks`](crate::queue::Queue::import_tasks)).
+    /// `tasks` holds only the tasks that actually landed, already
+    /// normalized (claimed back to `Queued`, stamped with this
+    /// queue's name) — skipped tasks are not journaled at all, so
+    /// replay inserts the record as-is and agrees with the live
+    /// import exactly.
+    Imported { tasks: Vec<Task> },
 }
 
 /// What can go wrong while reading or writing durable state.
@@ -718,6 +726,29 @@ impl PersistentQueue {
             priority,
         })?;
         Ok(self.queue.set_priority(id, priority)?)
+    }
+
+    /// Restore tasks from a dump (see
+    /// [`Queue::import_tasks`](crate::queue::Queue::import_tasks)).
+    /// The landing set is planned first, then journaled as one
+    /// [`Record::Imported`] record, then applied — so a restart
+    /// replays exactly the tasks that landed, and a skipped task
+    /// leaves no record at all. An import that lands nothing
+    /// journals nothing. The queue is created (with its directory)
+    /// when the import lands its first task.
+    pub fn import_tasks(
+        &mut self,
+        tasks: Vec<Task>,
+        now: u64,
+    ) -> Result<crate::queue::ImportOutcome, PersistError> {
+        let (landing, skipped) = self.queue.import_plan(&tasks, now);
+        if !landing.is_empty() {
+            self.journal.append(&Record::Imported {
+                tasks: landing.clone(),
+            })?;
+        }
+        let imported = self.queue.insert_planned(landing);
+        Ok(crate::queue::ImportOutcome { imported, skipped })
     }
 
     /// Write a snapshot of the full queue state and truncate the journal.

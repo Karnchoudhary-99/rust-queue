@@ -74,6 +74,18 @@ pub type BatchAcked = (Vec<String>, BatchErrors);
 /// per-id errors for the ones that failed to fail.
 pub type BatchFailed = (Vec<(String, TaskState)>, BatchErrors);
 
+/// The outcome of importing tasks (see
+/// [`Queue::import_tasks`](Queue::import_tasks)): the ids that
+/// landed, in input order, and the ids that were skipped with the
+/// reason for each. Partial success is the point — a dump restored
+/// into a queue that already holds some of its tasks imports the
+/// rest instead of failing the whole restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportOutcome {
+    pub imported: Vec<String>,
+    pub skipped: BatchErrors,
+}
+
 /// A named queue plus its dead-letter queue.
 #[derive(Debug, Default)]
 pub struct Queue {
@@ -1017,6 +1029,251 @@ impl Queue {
             .or_else(|| self.dead.iter().find(|t| t.id == id).cloned())
     }
 
+    /// Export every task in the queue — live (queued, claimed,
+    /// delayed) and dead-lettered — oldest first, in the same
+    /// `(created_at, id)` order as [`Queue::list_tasks`]. The
+    /// result is a plain `Vec<Task>`, so it serializes straight to
+    /// a JSON array: that array is the dump format
+    /// [`Queue::import_tasks`] reads back. Claimed tasks export
+    /// with their `Claimed` state, but an import restores them as
+    /// `Queued` — a claim is a lease held by a worker that is gone,
+    /// so it must not survive a restore. Acked tasks export
+    /// nothing: they have left the queue (see [`Queue::result`]).
+    pub fn dump(&self) -> Vec<Task> {
+        self.list_tasks(None, usize::MAX, 0).0
+    }
+
+    /// Restore tasks previously exported by [`Queue::dump`] (or
+    /// built the same way): live tasks land in the live map,
+    /// dead-lettered tasks land back in the dead-letter list with
+    /// their attempt counts intact, so they can be requeued or
+    /// discarded with the usual dead-letter ops. Each task is
+    /// judged on its own — a bad one is skipped with a reason in
+    /// [`ImportOutcome::skipped`](ImportOutcome::skipped), never
+    /// failing the whole import:
+    ///
+    /// - a duplicate id (live or dead-lettered, or twice in the
+    ///   batch — first occurrence wins) or a held idempotency key
+    ///   is skipped: the queue already has that work;
+    /// - an expired task (`expires_at` already passed) is skipped:
+    ///   it could never be claimed again anyway;
+    /// - a task in state `Done` is skipped: finished work is not a
+    ///   task, and re-running it would be a surprise;
+    /// - a task whose dependency is unknown — not in the queue and
+    ///   not in the batch — is skipped, and a task whose
+    ///   dependency was itself skipped is skipped too, until the
+    ///   set is consistent;
+    /// - a task in a dependency cycle is skipped, breaking the
+    ///   cycle for the rest of the batch;
+    /// - once the live-task cap is reached, further live tasks are
+    ///   skipped as full (dead-lettered tasks never count toward
+    ///   the cap, like everywhere else).
+    ///
+    /// Imported tasks are stamped with this queue's name, and a
+    /// claimed task comes back `Queued` with its claim deadline
+    /// cleared. An id that has a stored result from a previous run
+    /// has that result dropped, like a fresh enqueue. Importing
+    /// consumes no rate-limit tokens: it is a bulk admin restore,
+    /// not producer intake, and the bucket's clock is the tasks'
+    /// own `created_at` anyway.
+    pub fn import_tasks(&mut self, tasks: Vec<Task>, now: u64) -> ImportOutcome {
+        let (landing, skipped) = self.import_plan(&tasks, now);
+        let imported = self.insert_planned(landing);
+        ImportOutcome { imported, skipped }
+    }
+
+    /// Decide what an import of `tasks` would land, without
+    /// changing anything: the normalized tasks that would be
+    /// inserted, and the per-task skips with reasons (see
+    /// [`Queue::import_tasks`]). The durable backend plans first
+    /// so it can journal exactly the landing set before applying
+    /// it — a rejected or skipped task must never leave a record
+    /// a replay would choke on.
+    pub(crate) fn import_plan(&self, tasks: &[Task], now: u64) -> (Vec<Task>, BatchErrors) {
+        let mut skipped: BatchErrors = Vec::new();
+        // Pass 1: per-task admissibility, in input order. A task
+        // that fails here can never land, whatever the rest of the
+        // batch does.
+        let mut candidates: Vec<Task> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for mut task in tasks.iter().cloned() {
+            let id = task.id.clone();
+            if task.state == TaskState::Done {
+                skipped.push((id, "done tasks cannot be imported".to_string()));
+                continue;
+            }
+            if task.is_expired(now) {
+                skipped.push((id, "task is expired".to_string()));
+                continue;
+            }
+            if self.tasks.contains_key(&id)
+                || self.dead.iter().any(|t| t.id == id)
+                || !seen_ids.insert(id.clone())
+            {
+                skipped.push((
+                    id.clone(),
+                    QueueError::Duplicate(id, self.name.clone()).to_string(),
+                ));
+                continue;
+            }
+            if let Some(key) = task.idempotency_key.clone() {
+                if self.find_by_idempotency_key(&key).is_some() || !seen_keys.insert(key.clone()) {
+                    skipped.push((id, format!("idempotency key {key} already held")));
+                    continue;
+                }
+            }
+            // Normalize: the task belongs to this queue now, and a
+            // claim is a lease held by a worker that is gone.
+            task.queue = self.name.clone();
+            if task.state == TaskState::Claimed {
+                task.state = TaskState::Queued;
+                task.claim_deadline = 0;
+            }
+            candidates.push(task);
+        }
+        // Passes 2 and 3 run together until both are stable: a
+        // task skipped for a cycle can strand a dependent (its
+        // dependency just vanished), and a task skipped for an
+        // unknown dependency can break a cycle for the rest.
+        loop {
+            // Pass 2: every dependency must resolve to a task
+            // already here or to another candidate — and a
+            // candidate skipped here can strand a dependent, so
+            // repeat until the set is consistent.
+            loop {
+                let available: std::collections::HashSet<String> = self
+                    .tasks
+                    .keys()
+                    .cloned()
+                    .chain(self.dead.iter().map(|t| t.id.clone()))
+                    .chain(candidates.iter().map(|t| t.id.clone()))
+                    .collect();
+                let mut next = Vec::new();
+                let mut dropped_any = false;
+                for task in candidates {
+                    match task
+                        .depends_on
+                        .iter()
+                        .find(|dep| !available.contains(dep.as_str()))
+                    {
+                        Some(missing) => {
+                            skipped.push((
+                                task.id.clone(),
+                                QueueError::UnknownDependency(task.id.clone(), missing.clone())
+                                    .to_string(),
+                            ));
+                            dropped_any = true;
+                        }
+                        None => next.push(task),
+                    }
+                }
+                candidates = next;
+                if !dropped_any {
+                    break;
+                }
+            }
+            // Pass 3: the combined graph (existing live tasks plus
+            // the batch) must stay acyclic. A cycle is broken by
+            // skipping the task the check started from; if anything
+            // was dropped, pass 2 runs again for the dependents it
+            // may have stranded.
+            let mut deps: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            for task in self.tasks.values() {
+                deps.insert(task.id.clone(), task.depends_on.clone());
+            }
+            for task in &candidates {
+                deps.insert(task.id.clone(), task.depends_on.clone());
+            }
+            let mut next = Vec::new();
+            let mut dropped_any = false;
+            for task in candidates {
+                let mut path = Vec::new();
+                match check_acyclic(&task.id, &deps, &mut path) {
+                    Ok(()) => next.push(task),
+                    Err(e) => {
+                        skipped.push((task.id.clone(), e.to_string()));
+                        dropped_any = true;
+                    }
+                }
+            }
+            candidates = next;
+            if !dropped_any {
+                break;
+            }
+        }
+        // Pass 4: the live-task cap admits only so many live tasks;
+        // the earliest in the batch win, the rest are skipped.
+        // Dead-lettered tasks never count toward the cap.
+        let allowed_live = match self.max_depth {
+            Some(limit) => limit.saturating_sub(self.live_len()),
+            None => usize::MAX,
+        };
+        let mut live_seen = 0;
+        let mut landing: Vec<Task> = Vec::new();
+        for task in candidates {
+            if task.state == TaskState::Dead {
+                landing.push(task);
+            } else if live_seen < allowed_live {
+                live_seen += 1;
+                landing.push(task);
+            } else {
+                skipped.push((
+                    task.id.clone(),
+                    QueueError::QueueFull {
+                        queue: self.name.clone(),
+                        limit: self.max_depth.unwrap_or(0),
+                    }
+                    .to_string(),
+                ));
+            }
+        }
+        (landing, skipped)
+    }
+
+    /// Insert tasks already planned by [`Queue::import_plan`]:
+    /// live tasks into the live map, dead-lettered tasks back into
+    /// the dead list, dropping a stored result for any reused id.
+    /// Live tasks count toward the lifetime enqueue total, like a
+    /// fresh enqueue. Returns the inserted ids, in order.
+    pub(crate) fn insert_planned(&mut self, tasks: Vec<Task>) -> Vec<String> {
+        let mut ids = Vec::new();
+        let mut live_imported = 0u64;
+        for task in tasks {
+            let id = task.id.clone();
+            if task.state == TaskState::Dead {
+                self.dead.push(task);
+            } else {
+                self.drop_result(&id);
+                self.tasks.insert(id.clone(), task);
+                live_imported += 1;
+            }
+            ids.push(id);
+        }
+        self.total_enqueued += live_imported;
+        ids
+    }
+
+    /// Insert normalized tasks with no validation and no capacity
+    /// check. Only for journal replay: the record was written when
+    /// the import was accepted, so replay must reproduce it exactly
+    /// — including a queue whose cap has since been lowered below
+    /// the live count. Like [`Queue::enqueue_unchecked`], a stored
+    /// result for a reused id is dropped, and the lifetime totals
+    /// are untouched (they count what happened since this process
+    /// loaded the queue).
+    pub(crate) fn import_unchecked(&mut self, tasks: Vec<Task>) {
+        for task in tasks {
+            if task.state == TaskState::Dead {
+                self.dead.push(task);
+            } else {
+                self.drop_result(&task.id);
+                self.tasks.insert(task.id.clone(), task);
+            }
+        }
+    }
+
     /// Move a dead-lettered task back to the queue for another round
     /// of attempts. The retry budget resets (`attempts` back to 0,
     /// `max_attempts` kept), so the task gets a full fresh set of
@@ -1185,6 +1442,15 @@ impl Queue {
                     .get_mut(id)
                     .ok_or_else(|| QueueError::NotFound(id.clone()))?;
                 task.priority = *priority;
+                Ok(())
+            }
+            Record::Imported { tasks } => {
+                // Replay inserts directly, bypassing validation and
+                // the capacity cap: the record holds only the tasks
+                // that actually landed when the import was accepted,
+                // already normalized (claimed back to queued), so
+                // replay must reproduce them exactly.
+                self.import_unchecked(tasks.clone());
                 Ok(())
             }
             Record::Acked { id, result } => {
