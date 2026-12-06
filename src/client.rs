@@ -17,7 +17,7 @@
 //! with a clean connection.
 use crate::aging::AgingConfig;
 use crate::protocol::{decode_response, encode_request, Request, Response, MAX_LINE_BYTES};
-use crate::queue::{BatchAcked, BatchFailed, ClaimedTask};
+use crate::queue::{BatchAcked, BatchFailed, BatchImported, ClaimedTask};
 use crate::rate_limit::RateLimit;
 use crate::stats::QueueStats;
 use crate::task::{Priority, Task, TaskState};
@@ -692,11 +692,7 @@ impl Client {
     /// order, and the ids skipped with the server's reason for each.
     /// A batch with every task skipped is a normal response with an
     /// empty `imported`, not an error.
-    pub fn import(
-        &mut self,
-        queue: &str,
-        tasks: Vec<Task>,
-    ) -> Result<(Vec<String>, Vec<(String, String)>), ClientError> {
+    pub fn import(&mut self, queue: &str, tasks: Vec<Task>) -> Result<BatchImported, ClientError> {
         let req = Request::Import {
             queue: queue.to_string(),
             tasks,

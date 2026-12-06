@@ -69,6 +69,13 @@ pub type BatchErrors = Vec<(String, String)>;
 /// plus the per-id errors for the ones that failed.
 pub type BatchAcked = (Vec<String>, BatchErrors);
 
+/// The outcome of an import batch (see
+/// [`Queue::import_tasks`](Queue::import_tasks)): the ids that
+/// landed, in input order, plus the ids skipped with the server's
+/// reason for each. Named like [`BatchAcked`] so the nested tuple
+/// type stays readable (and under clippy's complexity limit).
+pub type BatchImported = (Vec<String>, BatchErrors);
+
 /// The outcome of a fail batch: `(id, state)` pairs for the tasks
 /// failed (`Queued` for a retry, `Dead` for a dead-letter), plus the
 /// per-id errors for the ones that failed to fail.
