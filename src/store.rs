@@ -11,7 +11,7 @@ use crate::queue::{BatchAcked, BatchFailed, ClaimedTask, EnqueueOutcome, Queue, 
 use crate::rate_limit::RateLimit;
 use crate::result::TaskResult;
 use crate::stats::QueueStats;
-use crate::task::{Task, TaskState};
+use crate::task::{Priority, Task, TaskState};
 
 /// Per-queue depth snapshot: `(queued, claimed, delayed, waiting, dead)`.
 pub type QueueCounts = (usize, usize, usize, usize, usize);
@@ -171,6 +171,12 @@ pub trait QueueStore: Send {
     /// Drop every task in the queue (live + dead). Returns
     /// `(live_removed, dead_removed)`.
     fn purge(&mut self) -> Result<(usize, usize), StoreError>;
+
+    /// Change a queued task's priority, returning its old priority
+    /// (see [`Queue::set_priority`](crate::queue::Queue::set_priority)).
+    /// Durable backends journal the change, so it survives a restart.
+    /// Fails for an unknown id or a claimed task.
+    fn set_priority(&mut self, id: &str, priority: Priority) -> Result<Priority, StoreError>;
 
     /// Set (or clear, with `None`) the live-task cap. Durable
     /// backends journal the change, so it survives a restart.
@@ -341,6 +347,10 @@ impl QueueStore for Queue {
         Ok(Queue::purge(self))
     }
 
+    fn set_priority(&mut self, id: &str, priority: Priority) -> Result<Priority, StoreError> {
+        Ok(Queue::set_priority(self, id, priority)?)
+    }
+
     fn set_max_depth(&mut self, limit: Option<usize>) -> Result<(), StoreError> {
         Queue::set_max_depth(self, limit);
         Ok(())
@@ -495,6 +505,10 @@ impl QueueStore for PersistentQueue {
 
     fn purge(&mut self) -> Result<(usize, usize), StoreError> {
         Ok(PersistentQueue::purge(self)?)
+    }
+
+    fn set_priority(&mut self, id: &str, priority: Priority) -> Result<Priority, StoreError> {
+        Ok(PersistentQueue::set_priority(self, id, priority)?)
     }
 
     fn set_max_depth(&mut self, limit: Option<usize>) -> Result<(), StoreError> {
