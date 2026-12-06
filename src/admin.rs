@@ -1454,12 +1454,13 @@ mod tests {
         );
         assert_eq!(status, 200);
         assert!(resp_body.contains(r#""sent":true"#));
-        // An over-long body is 413 before routing.
-        let big = "x".repeat(MAX_BODY_BYTES + 1);
+        // An over-long body is 413 before routing: the server
+        // answers from the Content-Length header alone, so the body
+        // itself is never sent (writing it after the server closed
+        // would reset the connection).
         let req = format!(
-            "POST /queues/emails/tasks HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}",
-            big.len(),
-            big
+            "POST /queues/emails/tasks HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
         );
         let (status, _) = http(addr, &req);
         assert_eq!(status, 413);
