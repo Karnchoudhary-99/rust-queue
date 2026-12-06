@@ -2033,6 +2033,71 @@ mod tests {
     }
 
     #[test]
+    fn rest_queue_mgmt_flow_over_a_real_socket() {
+        use std::io::Read;
+        let server = seeded_server();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || serve_admin(listener, server).expect("serve"));
+
+        fn http(addr: std::net::SocketAddr, req: &str) -> (u16, String) {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream.write_all(req.as_bytes()).expect("write");
+            let mut out = String::new();
+            stream.read_to_string(&mut out).expect("read");
+            let (head, body) = out.split_once("\r\n\r\n").expect("head/body split");
+            let status: u16 = head
+                .split_whitespace()
+                .nth(1)
+                .expect("status")
+                .parse()
+                .expect("status number");
+            (status, body.to_string())
+        }
+
+        fn post(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            http(addr, &req)
+        }
+
+        // Pause the seeded queue, verify claims stop, resume, verify
+        // they work — all over real HTTP.
+        let (status, _) = post(addr, "/queues/emails/pause", "");
+        assert_eq!(status, 200);
+        let (status, resp) = http(addr, "GET /queues HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(status, 200);
+        assert!(resp.contains(r#""paused":true"#));
+        let (status, resp) = post(addr, "/queues/emails/claim", "");
+        assert_eq!(status, 200);
+        assert!(resp.contains(r#""task":null"#));
+        let (status, _) = post(addr, "/queues/emails/resume", "");
+        assert_eq!(status, 200);
+        // Set a rate limit and a max depth, then clear both.
+        let (status, resp) = post(
+            addr,
+            "/queues/emails/rate-limit",
+            r#"{"rate_limit": {"rate_per_sec": 5.0, "burst": 10}}"#,
+        );
+        assert_eq!(status, 200);
+        assert!(resp.contains(r#""rate_per_sec":5.0"#));
+        let (status, resp) = post(addr, "/queues/emails/max-depth", r#"{"max_depth": 50}"#);
+        assert_eq!(status, 200);
+        assert!(resp.contains(r#""max_depth":50"#));
+        let (status, _) = post(addr, "/queues/emails/rate-limit", r#"{"rate_limit": null}"#);
+        assert_eq!(status, 200);
+        let (status, _) = post(addr, "/queues/emails/max-depth", r#"{"max_depth": null}"#);
+        assert_eq!(status, 200);
+        // Dead-letter list over HTTP is empty for the seeded queue.
+        let (status, resp) = http(addr, "GET /queues/emails/dead HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(status, 200);
+        assert!(resp.contains(r#""tasks":[]"#));
+    }
+
+    #[test]
     fn admin_serves_over_a_real_socket() {
         use std::io::Read;
         let server = seeded_server();
