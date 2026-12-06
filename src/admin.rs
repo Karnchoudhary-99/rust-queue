@@ -26,6 +26,9 @@
 //!   oldest first.
 //! - `GET /queues/<name>/tasks/<id>` — fetch one task (404 when
 //!   unknown or already acked).
+//! - `POST /queues/<name>/claim` — claim the highest-priority ready
+//!   task (`{"visibility_timeout_secs":30,"wait_secs":0}`); 200 with
+//!   `"task": null` when nothing is ready.
 //!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
@@ -296,6 +299,13 @@ fn rest_route(
             _ => method_not_allowed(),
         });
     }
+    // `/queues/<name>/claim` — claim one task (POST).
+    if segments.len() == 3 && segments[2] == "claim" {
+        return Some(match method {
+            "POST" => rest_claim(name, body, server),
+            _ => method_not_allowed(),
+        });
+    }
     let _ = (query, body);
     None
 }
@@ -434,6 +444,52 @@ fn rest_get_task(name: &str, id: &str, server: &Server) -> (u16, &'static str, S
         Response::TaskFound { task: None, .. } => (404, JSON, error_json("task not found")),
         Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
         _ => (500, JSON, error_json("unexpected response from get task")),
+    }
+}
+
+/// `POST /queues/<name>/claim` — claim the highest-priority ready
+/// task. Body (all optional): `{"visibility_timeout_secs": 30,
+/// "wait_secs": 0}` — `wait_secs` long-polls up to 20s for a task to
+/// appear, like the wire claim. Answers 200 with
+/// `{"queue","task": <claimed task or null>}`; no ready task is a
+/// 200 with `task: null`, not an error.
+#[derive(Deserialize, Default)]
+struct ClaimBody {
+    #[serde(default = "default_visibility_timeout")]
+    visibility_timeout_secs: u64,
+    #[serde(default)]
+    wait_secs: u64,
+}
+
+fn default_visibility_timeout() -> u64 {
+    30
+}
+
+fn rest_claim(
+    queue: &str,
+    body: Option<&serde_json::Value>,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    let claim = match body {
+        Some(b) => match serde_json::from_value::<ClaimBody>(b.clone()) {
+            Ok(c) => c,
+            Err(_) => return (400, JSON, error_json("invalid claim body")),
+        },
+        None => ClaimBody::default(),
+    };
+    match server.handle(Request::Claim {
+        queue: queue.to_string(),
+        visibility_timeout_secs: claim.visibility_timeout_secs,
+        wait_secs: claim.wait_secs,
+    }) {
+        Response::Claimed { queue, task } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "task": task}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (500, JSON, error_json("unexpected response from claim")),
     }
 }
 
@@ -829,6 +885,48 @@ mod tests {
         assert_eq!(status, 404);
         // Wrong method on the item shape is 405.
         let (status, _, _) = route("POST", "/queues/emails/tasks/t1", "", &server);
+        assert_eq!(status, 405);
+    }
+
+    #[test]
+    fn rest_claim_claims_highest_priority_first() {
+        let server = Server::in_memory();
+        for (id, prio) in [("low", "Low"), ("high", "High")] {
+            let body = format!(r#"{{"id":"{id}","payload":{{}},"priority":"{prio}"}}"#);
+            let (status, _, _) = route("POST", "/queues/emails/tasks", &body, &server);
+            assert_eq!(status, 201);
+        }
+        // Highest priority first, even though it was enqueued second.
+        let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["task"]["id"], "high");
+        assert_eq!(parsed["task"]["state"], "Claimed");
+        // Second claim takes the remaining task.
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/claim",
+            r#"{"visibility_timeout_secs": 60}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["task"]["id"], "low");
+        // Nothing left: 200 with task null, not an error.
+        let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["task"].is_null());
+        // Bad body is 400.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/claim",
+            r#"{"visibility_timeout_secs": "soon"}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
+        // GET on the claim shape is 405.
+        let (status, _, _) = route("GET", "/queues/emails/claim", "", &server);
         assert_eq!(status, 405);
     }
 
