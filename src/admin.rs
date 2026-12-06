@@ -17,10 +17,22 @@
 //!   404 when the queue was never loaded. See
 //!   `docs/queue-stats.md`.
 //!
+//! REST control plane (see `docs/rest-api.md`) — the same operations
+//! as the TCP wire protocol, over plain HTTP + JSON:
+//!
+//! - `POST /queues/<name>/tasks` — enqueue one task (201, or 200
+//!   for an idempotency-key duplicate).
+//! - `GET /queues/<name>/tasks?state=&limit=&offset=` — list tasks,
+//!   oldest first.
+//!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
 //! default) and put auth in front of it if it ever leaves the box.
+use crate::protocol::{Request, Response};
+use crate::retry::RetryPolicy;
 use crate::server::Server;
+use crate::task::{Priority, Task};
+use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
@@ -95,12 +107,7 @@ fn pct_decode(s: &str) -> String {
 /// `body` is the raw request body ("" when there is none); POST
 /// endpoints parse it as JSON and answer 400 on malformed input.
 /// The query string (`?state=…&limit=…`) is split off the path here.
-pub fn route(
-    method: &str,
-    path: &str,
-    body: &str,
-    server: &Server,
-) -> (u16, &'static str, String) {
+pub fn route(method: &str, path: &str, body: &str, server: &Server) -> (u16, &'static str, String) {
     let (path, query) = match path.split_once('?') {
         Some((p, q)) => (p, parse_query(q)),
         None => (path, Query::default()),
@@ -154,9 +161,12 @@ fn route_parsed(
     body: Option<serde_json::Value>,
     server: &Server,
 ) -> (u16, &'static str, String) {
-    // `query` / `body` are only used by the REST endpoints below;
-    // the read-only endpoints predate them.
-    let _ = (&query, &body);
+    // REST control-plane endpoints live under /queues/<name>/…; when
+    // the path is not a REST shape, fall through to the read-only
+    // endpoints below.
+    if let Some(rest) = rest_route(method, path, &query, body.as_ref(), server) {
+        return rest;
+    }
     if method == "POST" && path == "/shutdown" {
         let in_flight = server.request_shutdown();
         return (
@@ -247,6 +257,152 @@ fn route_parsed(
             "application/json",
             r#"{"error":"not found"}"#.to_string(),
         ),
+    }
+}
+
+/// REST control-plane dispatch. Returns `Some` when the path is a
+/// REST shape (even for a wrong method — that is 405, not 404), so
+/// the read-only endpoints below only see non-REST paths.
+fn rest_route(
+    method: &str,
+    path: &str,
+    query: &Query,
+    body: Option<&serde_json::Value>,
+    server: &Server,
+) -> Option<(u16, &'static str, String)> {
+    let segments: Vec<String> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(pct_decode)
+        .collect();
+    if segments.len() < 2 || segments[0] != "queues" {
+        return None;
+    }
+    let name = segments[1].as_str();
+    // `/queues/<name>/tasks` — enqueue (POST) / list (GET).
+    if segments.len() == 3 && segments[2] == "tasks" {
+        return Some(match method {
+            "POST" => rest_enqueue(name, body, server),
+            "GET" => rest_list_tasks(name, query, server),
+            _ => method_not_allowed(),
+        });
+    }
+    let _ = (query, body);
+    None
+}
+
+fn method_not_allowed() -> (u16, &'static str, String) {
+    (
+        405,
+        "application/json",
+        r#"{"error":"method not allowed"}"#.to_string(),
+    )
+}
+
+/// `POST /queues/<name>/tasks` — enqueue one task. The body is the
+/// task: `id` + `payload` are required; `priority` (`Low`/`Normal`/
+/// `High`/`Critical`), `delay_secs`, `ttl_secs`, `max_attempts`,
+/// `depends_on`, `idempotency_key` and `retry_policy` are optional.
+/// Answers 201 with `{"queue","id","duplicate":false}`; an
+/// idempotency-key duplicate answers 200 with `duplicate:true` and
+/// the original id; validation problems are 400, a full or
+/// rate-limited queue 429.
+#[derive(Deserialize)]
+struct EnqueueBody {
+    id: String,
+    payload: serde_json::Value,
+    #[serde(default)]
+    priority: Priority,
+    #[serde(default)]
+    delay_secs: u64,
+    #[serde(default)]
+    ttl_secs: u64,
+    #[serde(default = "default_max_attempts")]
+    max_attempts: u32,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    retry_policy: Option<RetryPolicy>,
+}
+
+fn default_max_attempts() -> u32 {
+    3
+}
+
+fn rest_enqueue(
+    queue: &str,
+    body: Option<&serde_json::Value>,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    let Some(body) = body else {
+        return (400, JSON, error_json("request body required"));
+    };
+    let parsed: Result<EnqueueBody, _> = serde_json::from_value(body.clone());
+    let Ok(b) = parsed else {
+        return (400, JSON, error_json("invalid enqueue body"));
+    };
+    if b.id.trim().is_empty() {
+        return (400, JSON, error_json("task id must not be empty"));
+    }
+    let mut task = Task::new(b.id, queue, b.payload)
+        .with_priority(b.priority)
+        .with_max_attempts(b.max_attempts);
+    if let Some(policy) = b.retry_policy {
+        task = task.with_retry_policy(policy);
+    }
+    if !b.depends_on.is_empty() {
+        task = task.with_depends_on(b.depends_on);
+    }
+    if let Some(key) = b.idempotency_key {
+        task = task.with_idempotency_key(key);
+    }
+    match server.handle(Request::Enqueue {
+        queue: queue.to_string(),
+        task,
+        delay_secs: b.delay_secs,
+        ttl_secs: b.ttl_secs,
+    }) {
+        Response::Enqueued {
+            queue,
+            id,
+            duplicate,
+        } => (
+            if duplicate { 200 } else { 201 },
+            JSON,
+            serde_json::json!({"queue": queue, "id": id, "duplicate": duplicate}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (500, JSON, error_json("unexpected response from enqueue")),
+    }
+}
+
+/// `GET /queues/<name>/tasks?state=&limit=&offset=` — list tasks,
+/// oldest first. `state` filters by lifecycle (`Queued`/`Claimed`/
+/// `Done`/`Dead`); `limit` defaults to 100, `offset` to 0. Answers
+/// 200 with `{"queue","tasks","total"}`; an unknown queue lists
+/// empty, like the wire `list_tasks` op.
+fn rest_list_tasks(name: &str, query: &Query, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::ListTasks {
+        queue: name.to_string(),
+        state: query.state,
+        limit: query.limit.unwrap_or(100),
+        offset: query.offset,
+    }) {
+        Response::TaskList {
+            queue,
+            tasks,
+            total,
+        } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "tasks": tasks, "total": total}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (500, JSON, error_json("unexpected response from list")),
     }
 }
 
@@ -525,6 +681,98 @@ mod tests {
         // And a well-formed body is accepted (shutdown ignores it).
         let (status, _, _) = route("POST", "/shutdown", r#"{"x":1}"#, &server);
         assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn rest_enqueue_returns_201_and_lists_tasks() {
+        let server = Server::in_memory();
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t1","payload":{"to":"a@b.c"},"priority":"High"}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["queue"], "emails");
+        assert_eq!(parsed["id"], "t1");
+        assert_eq!(parsed["duplicate"], false);
+
+        // Same idempotency key twice: the second enqueue is a 200
+        // duplicate that returns the original id.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t2","payload":{},"idempotency_key":"k1"}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t3","payload":{},"idempotency_key":"k1"}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["duplicate"], true);
+        assert_eq!(parsed["id"], "t2");
+
+        // Listing sees both live tasks, oldest first.
+        let (status, _, body) = route("GET", "/queues/emails/tasks", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["total"], 2);
+        assert_eq!(parsed["tasks"][0]["id"], "t1");
+        assert_eq!(parsed["tasks"][0]["priority"], "High");
+        // A state filter narrows the page.
+        let (status, _, body) = route("GET", "/queues/emails/tasks?state=Dead", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["total"], 0);
+        // Pagination: limit=1 returns one task, total stays 2.
+        let (status, _, body) = route("GET", "/queues/emails/tasks?limit=1&offset=1", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["total"], 2);
+        assert_eq!(parsed["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["tasks"][0]["id"], "t2");
+    }
+
+    #[test]
+    fn rest_enqueue_rejects_bad_bodies() {
+        let server = Server::in_memory();
+        // No body at all.
+        let (status, _, _) = route("POST", "/queues/emails/tasks", "", &server);
+        assert_eq!(status, 400);
+        // Missing required fields.
+        let (status, _, body) = route("POST", "/queues/emails/tasks", r#"{"payload":{}}"#, &server);
+        assert_eq!(status, 400);
+        assert!(body.contains("invalid enqueue body"));
+        // Empty id.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"  ","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
+        // Unknown priority value.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t1","payload":{},"priority":"Urgent"}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
+        // Wrong method on a REST shape is 405, not 404.
+        let (status, _, _) = route("DELETE", "/queues/emails/tasks", "", &server);
+        assert_eq!(status, 405);
+        // Listing an unknown queue is an empty page, not a 404.
+        let (status, _, body) = route("GET", "/queues/nope/tasks", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["total"], 0);
     }
 
     #[test]
