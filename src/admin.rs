@@ -1392,6 +1392,80 @@ mod tests {
     }
 
     #[test]
+    fn rest_task_flow_over_a_real_socket() {
+        use std::io::Read;
+        let server = seeded_server();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || serve_admin(listener, server).expect("serve"));
+
+        // Small helper: one request per connection (the admin server
+        // is HTTP/1.0-style), returns (status, body).
+        fn http(addr: std::net::SocketAddr, req: &str) -> (u16, String) {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream.write_all(req.as_bytes()).expect("write");
+            let mut out = String::new();
+            stream.read_to_string(&mut out).expect("read");
+            let (head, body) = out.split_once("\r\n\r\n").expect("head/body split");
+            let status: u16 = head
+                .split_whitespace()
+                .nth(1)
+                .expect("status")
+                .parse()
+                .expect("status number");
+            (status, body.to_string())
+        }
+
+        // Enqueue over HTTP with a real JSON body.
+        let body = r#"{"id":"http1","payload":{"to":"x@y.z"},"priority":"High"}"#;
+        let req = format!(
+            "POST /queues/emails/tasks HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (status, resp_body) = http(addr, &req);
+        assert_eq!(status, 201);
+        assert!(resp_body.contains(r#""id":"http1""#));
+        // List over HTTP.
+        let (status, resp_body) =
+            http(addr, "GET /queues/emails/tasks HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(status, 200);
+        assert!(resp_body.contains("http1"));
+        // Claim over HTTP, then ack with a result.
+        let (status, resp_body) = http(
+            addr,
+            "POST /queues/emails/claim HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        assert!(resp_body.contains("http1"));
+        let body = r#"{"result": {"sent": true}}"#;
+        let req = format!(
+            "POST /queues/emails/tasks/http1/ack HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (status, resp_body) = http(addr, &req);
+        assert_eq!(status, 200);
+        assert!(resp_body.contains(r#""result_stored":true"#));
+        // Fetch the stored result.
+        let (status, resp_body) = http(
+            addr,
+            "GET /queues/emails/tasks/http1/result HTTP/1.1\r\nHost: x\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        assert!(resp_body.contains(r#""sent":true"#));
+        // An over-long body is 413 before routing.
+        let big = "x".repeat(MAX_BODY_BYTES + 1);
+        let req = format!(
+            "POST /queues/emails/tasks HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}",
+            big.len(),
+            big
+        );
+        let (status, _) = http(addr, &req);
+        assert_eq!(status, 413);
+    }
+
+    #[test]
     fn admin_serves_over_a_real_socket() {
         use std::io::Read;
         let server = seeded_server();
