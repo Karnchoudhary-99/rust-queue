@@ -959,7 +959,8 @@ fn rest_list_dead(name: &str, server: &Server) -> (u16, &'static str, String) {
 
 /// `POST /queues/<name>/dead/<id>/requeue` — requeue a dead-lettered
 /// task with a fresh retry budget. Answers 200 with
-/// `{"queue","id"}`; an id that is not dead-lettered is 404.
+/// `{"queue","id"}`; an unknown id is 404, a live task with that id
+/// is 409 (it exists, it just is not dead-lettered).
 fn rest_requeue_dead(name: &str, id: &str, server: &Server) -> (u16, &'static str, String) {
     const JSON: &str = "application/json";
     match server.handle(Request::RequeueDead {
@@ -1901,8 +1902,11 @@ mod tests {
         assert_eq!(status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["task"]["task"]["id"], "d1");
-        // Requeueing a live task is 404; discarding d2 works.
+        // Requeueing a live task is a 409: the id exists, it just is
+        // not dead-lettered. (An id that never existed is 404.)
         let (status, _, _) = route("POST", "/queues/emails/dead/d1/requeue", "", &server);
+        assert_eq!(status, 409);
+        let (status, _, _) = route("POST", "/queues/emails/dead/nope/requeue", "", &server);
         assert_eq!(status, 404);
         let (status, _, body) = route("DELETE", "/queues/emails/dead/d2", "", &server);
         assert_eq!(status, 200);
