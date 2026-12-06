@@ -34,6 +34,8 @@
 //! rq --data-dir ./data tasks queued         # list only queued tasks
 //! rq --data-dir ./data tasks --limit 2 --offset 2  # page through them
 //! rq --data-dir ./data inspect <id>        # show one task as JSON
+//! rq --data-dir ./data dump               # print every task as a JSON array
+//! rq --data-dir ./data restore backup.json # import a dump back into the queue
 //! rq heartbeat                       # in-memory demo: a 12s job keeps its
 //!                                    # 5s lease alive by extending it
 //! rq longpoll                        # wire demo: claim with wait_secs=10 on
@@ -176,7 +178,14 @@ fn run() -> Result<(), String> {
             for task in demo_tasks() {
                 q.enqueue(task).map_err(|e| e.to_string())?;
             }
-            println!("queued: {} tasks", q.len());
+            // A dump must be pure JSON on stdout (it is redirected
+            // into a file), so the seeding line goes to stderr for
+            // that command; every other command keeps it on stdout.
+            if command.as_deref() == Some("dump") {
+                eprintln!("queued: {} tasks", q.len());
+            } else {
+                println!("queued: {} tasks", q.len());
+            }
             match command.as_deref() {
                 None => Ok(()),
                 Some("claim") => {
@@ -212,7 +221,11 @@ fn run() -> Result<(), String> {
                     Err(e) => return Err(e.to_string()),
                 }
             }
-            println!("queued: {} tasks (durable, dir={dir})", pq.queue().len());
+            if command.as_deref() == Some("dump") {
+                eprintln!("queued: {} tasks (durable, dir={dir})", pq.queue().len());
+            } else {
+                println!("queued: {} tasks (durable, dir={dir})", pq.queue().len());
+            }
             match command.as_deref() {
                 Some("claim") => {
                     let claimed = pq.claim(now, 30).map_err(|e| e.to_string())?;
@@ -638,6 +651,44 @@ fn run_admin(
                     Ok(())
                 }
             }
+        }
+        "dump" => {
+            // `rq dump` prints every task in the queue — live and
+            // dead-lettered, oldest first — as a JSON array on
+            // stdout, so `rq dump > backup.json` is the backup and
+            // `rq restore backup.json` is the restore. Works on the
+            // in-memory demo and on `--data-dir` durable queues.
+            let tasks = store.dump();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&tasks).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "restore" => {
+            // `rq restore <file>` reads a JSON array of tasks (as
+            // written by `rq dump`) and imports it: live tasks land
+            // live, dead-lettered tasks land back dead. Skips are
+            // reported, not fatal — restoring a dump into a queue
+            // that already holds some of its tasks imports the rest.
+            // In durable mode the import is journaled, so it
+            // survives restarts.
+            let path = arg.ok_or("restore needs a dump file, e.g. rq restore backup.json")?;
+            let data = std::fs::read_to_string(path)
+                .map_err(|e| format!("restore cannot read {path}: {e}"))?;
+            let tasks: Vec<Task> = serde_json::from_str(&data).map_err(|e| {
+                format!("restore cannot parse {path} as a JSON array of tasks: {e}")
+            })?;
+            let outcome = store.import_tasks(tasks, now).map_err(|e| e.to_string())?;
+            println!(
+                "imported {} task(s), skipped {}",
+                outcome.imported.len(),
+                outcome.skipped.len()
+            );
+            for (id, message) in &outcome.skipped {
+                println!("skipped {id}: {message}");
+            }
+            Ok(())
         }
         other => Err(format!("unknown command: {other}")),
     }
