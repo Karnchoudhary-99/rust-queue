@@ -130,6 +130,15 @@ pub struct WorkerConfig {
     /// is a good rule): an interval at or above the timeout renews
     /// too late to help, and the extension fails (logged, not fatal).
     pub heartbeat_secs: Option<Duration>,
+    /// Wait for work instead of polling for it: when set, an empty
+    /// claim waits up to this long server-side for a task to arrive
+    /// (long-polling — see `docs/long-polling.md`), and the worker
+    /// does not sleep `poll_interval` after an empty answer, since
+    /// the server already waited. `None` (the default) keeps the old
+    /// behaviour: immediate claim + `poll_interval` sleep. Must be
+    /// at most [`MAX_WAIT_SECS`](crate::protocol::MAX_WAIT_SECS)
+    /// seconds; the server rejects anything longer.
+    pub long_poll_secs: Option<Duration>,
 }
 
 impl WorkerConfig {
@@ -152,6 +161,7 @@ impl Default for WorkerConfig {
             max_consecutive_errors: 5,
             stop_file: None,
             heartbeat_secs: None,
+            long_poll_secs: None,
         }
     }
 }
@@ -328,10 +338,17 @@ impl Worker {
                     break;
                 }
             }
-            match self
-                .client
-                .claim(&self.config.queue, self.config.visibility_timeout_secs)
-            {
+            let claimed = match self.config.long_poll_secs {
+                Some(wait) => self.client.claim_wait(
+                    &self.config.queue,
+                    self.config.visibility_timeout_secs,
+                    wait.as_secs(),
+                ),
+                None => self
+                    .client
+                    .claim(&self.config.queue, self.config.visibility_timeout_secs),
+            };
+            match claimed {
                 Ok(Some(claimed)) => {
                     consecutive_errors = 0;
                     self.stats.processed += 1;
@@ -371,7 +388,12 @@ impl Worker {
                 }
                 Ok(None) => {
                     consecutive_errors = 0;
-                    std::thread::sleep(self.config.poll_interval);
+                    // A long-poll already waited server-side; sleeping
+                    // again would double the idle delay between tasks.
+                    // Plain polling still sleeps poll_interval.
+                    if self.config.long_poll_secs.is_none() {
+                        std::thread::sleep(self.config.poll_interval);
+                    }
                 }
                 Err(e) => {
                     consecutive_errors += 1;
