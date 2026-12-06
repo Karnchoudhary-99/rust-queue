@@ -40,6 +40,9 @@ pub struct Metrics {
     /// Counts both directions — a pause and a resume are each one
     /// change, so an operator can see how often queues are frozen.
     pause_changes: AtomicU64,
+    /// Task reprioritizations granted (see
+    /// [`Queue::set_priority`](crate::queue::Queue::set_priority)).
+    priority_changes: AtomicU64,
     errors: AtomicU64,
 }
 
@@ -110,6 +113,10 @@ impl Metrics {
     pub fn inc_pause_changes(&self) {
         self.pause_changes.fetch_add(1, Ordering::Relaxed);
     }
+    /// A task reprioritization granted.
+    pub fn inc_priority_changes(&self) {
+        self.priority_changes.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_errors(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -132,6 +139,7 @@ impl Metrics {
             results_stored: self.results_stored.load(Ordering::Relaxed),
             claims_extended: self.claims_extended.load(Ordering::Relaxed),
             pause_changes: self.pause_changes.load(Ordering::Relaxed),
+            priority_changes: self.priority_changes.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
@@ -168,6 +176,8 @@ pub struct MetricsSnapshot {
     pub claims_extended: u64,
     /// Queue pause/resume changes.
     pub pause_changes: u64,
+    /// Task reprioritizations granted.
+    pub priority_changes: u64,
     pub errors: u64,
 }
 
@@ -240,6 +250,11 @@ impl MetricsSnapshot {
                 "rust_queue_pause_changes_total",
                 self.pause_changes,
                 "Queue pause/resume changes.",
+            ),
+            (
+                "rust_queue_priority_changes_total",
+                self.priority_changes,
+                "Task reprioritizations granted.",
             ),
             (
                 "rust_queue_errors_total",
@@ -360,6 +375,17 @@ mod tests {
         assert!(m
             .render_prometheus()
             .contains("rust_queue_pause_changes_total 2\n"));
+    }
+
+    #[test]
+    fn priority_changes_counter_renders() {
+        let m = Metrics::new();
+        m.inc_priority_changes();
+        let snap = m.snapshot();
+        assert_eq!(snap.priority_changes, 1);
+        assert!(m
+            .render_prometheus()
+            .contains("rust_queue_priority_changes_total 1\n"));
     }
 
     #[test]

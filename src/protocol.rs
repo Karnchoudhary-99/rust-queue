@@ -251,6 +251,17 @@ pub enum Request {
     /// work, so it stays available while the server is draining.
     /// See `docs/queue-pause.md`.
     SetPaused { queue: String, paused: bool },
+    /// Change a queued task's priority. Answered by
+    /// [`Response::PrioritySet`] with the old and the new priority,
+    /// or an error when the id is unknown (including dead-lettered
+    /// or acked) or the task is claimed. A change to one task, not
+    /// new work, so it stays available while the server is draining.
+    /// See `docs/reprioritize.md`.
+    SetPriority {
+        queue: String,
+        id: String,
+        priority: crate::task::Priority,
+    },
     /// Start a graceful shutdown: the server stops accepting new
     /// work (enqueue/claim/schedule are rejected from now on) but
     /// keeps answering ack/fail/status/ping so in-flight tasks can
@@ -456,6 +467,14 @@ pub enum Response {
     PausedSet {
         queue: String,
         paused: bool,
+    },
+    /// A queued task's priority was changed; `old_priority` is what
+    /// the task had before, `priority` is what it has now.
+    PrioritySet {
+        queue: String,
+        id: String,
+        priority: crate::task::Priority,
+        old_priority: crate::task::Priority,
     },
     /// The server accepted a `shutdown` request and is draining:
     /// `in_flight` is how many requests were being handled at that
@@ -1102,6 +1121,39 @@ mod tests {
                 assert_eq!(queue, "q");
                 assert_eq!(id, "t1");
                 assert_eq!(claim_deadline, 1070);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_priority_decodes_both_directions() {
+        let req =
+            decode_request(r#"{"op":"set_priority","queue":"q","id":"t1","priority":"Critical"}"#)
+                .unwrap();
+        assert!(matches!(
+            req,
+            Request::SetPriority {
+                queue,
+                id,
+                priority: crate::task::Priority::Critical
+            } if queue == "q" && id == "t1"
+        ));
+        let resp = decode_response(
+            r#"{"op":"priority_set","queue":"q","id":"t1","priority":"Critical","old_priority":"Normal"}"#,
+        )
+        .unwrap();
+        match resp {
+            Response::PrioritySet {
+                queue,
+                id,
+                priority,
+                old_priority,
+            } => {
+                assert_eq!(queue, "q");
+                assert_eq!(id, "t1");
+                assert_eq!(priority, crate::task::Priority::Critical);
+                assert_eq!(old_priority, crate::task::Priority::Normal);
             }
             other => panic!("unexpected variant: {other:?}"),
         }
