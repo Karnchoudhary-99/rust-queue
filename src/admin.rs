@@ -31,6 +31,8 @@
 //!   `"task": null` when nothing is ready.
 //! - `POST /queues/<name>/tasks/<id>/ack` — acknowledge a claimed
 //!   task; optional `{"result": …}` body stores the return value.
+//! - `POST /queues/<name>/tasks/<id>/fail` — fail a claimed task
+//!   (retry or dead-letter); optional `{"backoff_secs": N}`.
 //!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
@@ -317,6 +319,13 @@ fn rest_route(
             _ => method_not_allowed(),
         });
     }
+    // `/queues/<name>/tasks/<id>/fail` — fail a claimed task (POST).
+    if segments.len() == 5 && segments[2] == "tasks" && segments[4] == "fail" {
+        return Some(match method {
+            "POST" => rest_fail(name, segments[3].as_str(), body, server),
+            _ => method_not_allowed(),
+        });
+    }
     let _ = (query, body);
     None
 }
@@ -544,6 +553,36 @@ fn rest_ack(
         ),
         Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
         _ => (500, JSON, error_json("unexpected response from ack")),
+    }
+}
+
+/// `POST /queues/<name>/tasks/<id>/fail` — fail a claimed task:
+/// it retries after its retry policy (or the explicit
+/// `{"backoff_secs": N}` override), or is dead-lettered once
+/// `max_attempts` is reached. Answers 200 with
+/// `{"queue","id","state"}` where `state` is `Queued` (retry) or
+/// `Dead` (dead-lettered); unknown id is 404, a task that is not
+/// claimed is 409.
+fn rest_fail(
+    queue: &str,
+    id: &str,
+    body: Option<&serde_json::Value>,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    let backoff_secs = body.and_then(|b| b.get("backoff_secs").and_then(|v| v.as_u64()));
+    match server.handle(Request::Fail {
+        queue: queue.to_string(),
+        id: id.to_string(),
+        backoff_secs,
+    }) {
+        Response::Failed { queue, id, state } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "id": id, "state": state}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (500, JSON, error_json("unexpected response from fail")),
     }
 }
 
@@ -1021,6 +1060,50 @@ mod tests {
         assert_eq!(status, 404);
         // Acking an unknown id is 404 too.
         let (status, _, _) = route("POST", "/queues/emails/tasks/nope/ack", "", &server);
+        assert_eq!(status, 404);
+    }
+
+    #[test]
+    fn rest_fail_retries_then_dead_letters() {
+        let server = Server::in_memory();
+        // max_attempts 1: a single failure dead-letters.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t1","payload":{},"max_attempts":1}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        let (status, _, _) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let (status, _, body) = route("POST", "/queues/emails/tasks/t1/fail", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["state"], "Dead");
+        // A dead task cannot be failed again: it is not claimed.
+        let (status, _, _) = route("POST", "/queues/emails/tasks/t1/fail", "", &server);
+        assert_eq!(status, 409);
+        // With max_attempts 2 the first failure retries (Queued).
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t2","payload":{},"max_attempts":2}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        let (status, _, _) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/tasks/t2/fail",
+            r#"{"backoff_secs": 0}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["state"], "Queued");
+        // Unknown id is 404.
+        let (status, _, _) = route("POST", "/queues/emails/tasks/nope/fail", "", &server);
         assert_eq!(status, 404);
     }
 
