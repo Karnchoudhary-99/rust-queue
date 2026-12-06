@@ -238,6 +238,58 @@ fn run_admin(
     offset: usize,
 ) -> Result<(), String> {
     match command {
+        "stats" => {
+            // `rq stats` prints live depth, lifetime totals, and
+            // wait / processing timing for the queue. Works on the
+            // in-memory demo and on `--data-dir` durable queues;
+            // totals count what happened since this process loaded
+            // the queue (a restart resets them — see
+            // docs/queue-stats.md).
+            let stats = store.stats(now);
+            println!(
+                "{}: {} queued, {} claimed, {} delayed, {} waiting, {} dead, {} result(s) stored{}",
+                stats.queue,
+                stats.queued,
+                stats.claimed,
+                stats.delayed,
+                stats.waiting,
+                stats.dead,
+                stats.results_stored,
+                if stats.paused { " (paused)" } else { "" }
+            );
+            println!(
+                "lifetime: {} enqueued, {} claimed, {} acked, {} failed, {} dead-lettered, {} expired",
+                stats.total_enqueued,
+                stats.total_claimed,
+                stats.total_acked,
+                stats.total_failed,
+                stats.total_dead_lettered,
+                stats.total_expired
+            );
+            println!(
+                "wait: {} sample(s), mean {:.1}s, min {}s, max {}s",
+                stats.wait.count,
+                stats.wait.mean_secs(),
+                stats.wait.min_secs,
+                stats.wait.max_secs
+            );
+            println!(
+                "processing: {} sample(s), mean {:.1}s, min {}s, max {}s",
+                stats.processing.count,
+                stats.processing.mean_secs(),
+                stats.processing.min_secs,
+                stats.processing.max_secs
+            );
+            match stats.oldest_queued_age_secs {
+                Some(age) => println!("oldest queued task: {age}s old"),
+                None => println!("oldest queued task: none"),
+            }
+            match stats.oldest_claimed_age_secs {
+                Some(age) => println!("oldest claimed task: held {age}s"),
+                None => println!("oldest claimed task: none"),
+            }
+            Ok(())
+        }
         "tasks" => {
             // `rq tasks [state] [--limit n] [--offset n]` lists tasks
             // oldest first; the optional state is queued | claimed |
