@@ -33,6 +33,10 @@
 //!   task; optional `{"result": …}` body stores the return value.
 //! - `POST /queues/<name>/tasks/<id>/fail` — fail a claimed task
 //!   (retry or dead-letter); optional `{"backoff_secs": N}`.
+//! - `POST /queues/<name>/tasks/<id>/extend-claim` — renew a
+//!   claim's visibility timeout (`{"extra_secs": N}`, 1..=86400).
+//! - `GET /queues/<name>/tasks/<id>/result` — fetch a stored task
+//!   result (`null` when there is none).
 //!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
@@ -326,6 +330,21 @@ fn rest_route(
             _ => method_not_allowed(),
         });
     }
+    // `/queues/<name>/tasks/<id>/extend-claim` — renew a lease
+    // (POST). `/result` on the same shape fetches a stored result
+    // (GET); see below.
+    if segments.len() == 5 && segments[2] == "tasks" && segments[4] == "extend-claim" {
+        return Some(match method {
+            "POST" => rest_extend_claim(name, segments[3].as_str(), body, server),
+            _ => method_not_allowed(),
+        });
+    }
+    if segments.len() == 5 && segments[2] == "tasks" && segments[4] == "result" {
+        return Some(match method {
+            "GET" => rest_get_result(name, segments[3].as_str(), server),
+            _ => method_not_allowed(),
+        });
+    }
     let _ = (query, body);
     None
 }
@@ -583,6 +602,68 @@ fn rest_fail(
         ),
         Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
         _ => (500, JSON, error_json("unexpected response from fail")),
+    }
+}
+
+/// `POST /queues/<name>/tasks/<id>/extend-claim` — renew a claimed
+/// task's visibility timeout. Body: `{"extra_secs": N}` (required,
+/// 1..=86400). Answers 200 with `{"queue","id","claim_deadline"}`
+/// (the new deadline, epoch seconds); a task that is not claimed is
+/// 409, an out-of-range `extra_secs` is 400.
+fn rest_extend_claim(
+    queue: &str,
+    id: &str,
+    body: Option<&serde_json::Value>,
+    server: &Server,
+) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    let extra_secs = body.and_then(|b| b.get("extra_secs").and_then(|v| v.as_u64()));
+    let Some(extra_secs) = extra_secs else {
+        return (400, JSON, error_json("extra_secs is required"));
+    };
+    match server.handle(Request::ExtendClaim {
+        queue: queue.to_string(),
+        id: id.to_string(),
+        extra_secs,
+    }) {
+        Response::ClaimExtended {
+            queue,
+            id,
+            claim_deadline,
+        } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "id": id, "claim_deadline": claim_deadline})
+                .to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from extend-claim"),
+        ),
+    }
+}
+
+/// `GET /queues/<name>/tasks/<id>/result` — fetch the result a
+/// worker stored when it acked the task. Answers 200 with
+/// `{"queue","id","result": …}`; `result` is `null` when the task
+/// was never acked with a result, was acked without one, or its
+/// result was already evicted — the three cases are
+/// indistinguishable by design.
+fn rest_get_result(name: &str, id: &str, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::GetResult {
+        queue: name.to_string(),
+        id: id.to_string(),
+    }) {
+        Response::TaskResult { queue, id, result } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "id": id, "result": result}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (500, JSON, error_json("unexpected response from get result")),
     }
 }
 
@@ -1106,6 +1187,66 @@ mod tests {
         // Unknown id is 404.
         let (status, _, _) = route("POST", "/queues/emails/tasks/nope/fail", "", &server);
         assert_eq!(status, 404);
+    }
+
+    #[test]
+    fn rest_extend_claim_and_get_result() {
+        let server = Server::in_memory();
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks",
+            r#"{"id":"t1","payload":{}}"#,
+            &server,
+        );
+        assert_eq!(status, 201);
+        // Extending a merely queued task is a 409.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks/t1/extend-claim",
+            r#"{"extra_secs": 60}"#,
+            &server,
+        );
+        assert_eq!(status, 409);
+        // Missing extra_secs is a 400.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks/t1/extend-claim",
+            r#"{}"#,
+            &server,
+        );
+        assert_eq!(status, 400);
+        let (status, _, body) = route("POST", "/queues/emails/claim", "", &server);
+        assert_eq!(status, 200);
+        let claimed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let first_deadline = claimed["task"]["claim_deadline"].as_u64().unwrap();
+        // Extend the lease; the new deadline moves forward.
+        let (status, _, body) = route(
+            "POST",
+            "/queues/emails/tasks/t1/extend-claim",
+            r#"{"extra_secs": 3600}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["claim_deadline"].as_u64().unwrap() > first_deadline);
+        // No result yet: null.
+        let (status, _, body) = route("GET", "/queues/emails/tasks/t1/result", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["result"].is_null());
+        // Ack with a result, then fetch it.
+        let (status, _, _) = route(
+            "POST",
+            "/queues/emails/tasks/t1/ack",
+            r#"{"result": {"rows_written": 42}}"#,
+            &server,
+        );
+        assert_eq!(status, 200);
+        let (status, _, body) = route("GET", "/queues/emails/tasks/t1/result", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["result"]["result"]["rows_written"], 42);
+        assert_eq!(parsed["result"]["id"], "t1");
     }
 
     #[test]
