@@ -458,16 +458,17 @@ impl Server {
                 let now = now_secs();
                 let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
                 match self.store(&mut stores, &queue) {
-                    Ok(store) if many => match store.claim_many(now, visibility_timeout_secs, count)
-                    {
-                        Ok(tasks) => Response::ClaimedMany {
-                            queue: queue.clone(),
-                            tasks,
-                        },
-                        Err(e) => Response::Error {
-                            message: e.to_string(),
-                        },
-                    },
+                    Ok(store) if many => {
+                        match store.claim_many(now, visibility_timeout_secs, count) {
+                            Ok(tasks) => Response::ClaimedMany {
+                                queue: queue.clone(),
+                                tasks,
+                            },
+                            Err(e) => Response::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
                     Ok(store) => match store.claim(now, visibility_timeout_secs) {
                         Ok(task) => Response::Claimed {
                             queue: queue.clone(),
@@ -535,8 +536,9 @@ impl Server {
         // must not run under the single lock the rest of dispatch
         // holds for the whole request.
         let wants_wait = match &req {
-            Request::Claim { wait_secs, .. }
-            | Request::ClaimMany { wait_secs, .. } => *wait_secs > 0,
+            Request::Claim { wait_secs, .. } | Request::ClaimMany { wait_secs, .. } => {
+                *wait_secs > 0
+            }
             _ => false,
         };
         if wants_wait {
