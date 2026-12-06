@@ -70,6 +70,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::PurgeQueue { .. } => "purge_queue",
         Request::SetMaxDepth { .. } => "set_max_depth",
         Request::SetAging { .. } => "set_aging",
+        Request::SetRateLimit { .. } => "set_rate_limit",
         Request::SetPaused { .. } => "set_paused",
         Request::Shutdown => "shutdown",
     }
@@ -480,6 +481,8 @@ impl Server {
                                 // every error.
                                 if e.is_queue_full() {
                                     self.metrics.inc_rejected();
+                                } else if e.is_rate_limited() {
+                                    self.metrics.inc_rate_limited();
                                 }
                                 Response::Error {
                                     message: e.to_string(),
@@ -517,6 +520,8 @@ impl Server {
                         Err(e) => {
                             if e.is_queue_full() {
                                 self.metrics.inc_rejected();
+                            } else if e.is_rate_limited() {
+                                self.metrics.inc_rate_limited();
                             }
                             Response::Error {
                                 message: e.to_string(),
@@ -729,6 +734,7 @@ impl Server {
                             in_flight,
                             max_depth: store.max_depth(),
                             aging: store.aging(),
+                            rate_limit: store.rate_limit(),
                             paused: store.is_paused(),
                         }
                     }
@@ -743,6 +749,7 @@ impl Server {
                         in_flight,
                         max_depth: None,
                         aging: None,
+                        rate_limit: None,
                         paused: false,
                     },
                     Err(e) => Response::Error {
@@ -969,6 +976,23 @@ impl Server {
                     },
                 }
             }
+            Request::SetRateLimit { queue, rate_limit } => {
+                // A config change is admin config, not new work: it
+                // stays available while draining, like set_aging —
+                // an operator can throttle a queue mid-shutdown.
+                // An invalid config is rejected with an error.
+                match self.store(&mut stores, &queue) {
+                    Ok(store) => match store.set_rate_limit(rate_limit) {
+                        Ok(()) => Response::RateLimitSet { queue, rate_limit },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
             Request::SetPaused { queue, paused } => {
                 // A pause change is admin config, not new work: it
                 // stays available while draining, like set_max_depth
@@ -1005,7 +1029,15 @@ impl Server {
         }
         let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         for schedule in due {
-            let task = schedule.fired_task(schedule.runs);
+            let mut task = schedule.fired_task(schedule.runs);
+            // Stamp the firing time: the rate-limit bucket's clock is
+            // the task's created_at, and the wait-time stats measure
+            // from it too — a fired task stamped 0 would never
+            // refill the bucket and would report an absurd wait.
+            // (The enqueue dispatch stamps the same way.)
+            if task.created_at == 0 {
+                task.created_at = now;
+            }
             let id = task.id.clone();
             match self.store(&mut stores, &schedule.queue) {
                 Ok(store) => match store.enqueue(task) {
