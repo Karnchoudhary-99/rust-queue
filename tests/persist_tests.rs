@@ -46,6 +46,10 @@ fn journal_append_and_replay_round_trips_all_record_types() {
             id: "t1".into(),
             result: None,
         },
+        Record::PriorityChanged {
+            id: "t1".into(),
+            priority: Priority::Low,
+        },
     ];
     let mut journal = Journal::open(&path).unwrap();
     for record in &records {
@@ -854,6 +858,49 @@ fn paused_state_survives_journal_replay() {
     // The task waited, unclaimed — resume and it claims fine.
     pq.set_paused(false).unwrap();
     assert!(pq.claim(1000, 30).unwrap().is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn priority_change_survives_journal_replay() {
+    let dir = tmpdir("pq-priority-journal");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.enqueue(demo_task("t2")).unwrap();
+        // Demote t1 below t2: a restart must keep the new order.
+        assert_eq!(
+            pq.set_priority("t1", Priority::Normal).unwrap(),
+            Priority::High
+        );
+        // A rejected change journals nothing: a claimed task cannot
+        // move, so the journal has no PriorityChanged for t2.
+        let claimed = pq.claim(1000, 30).unwrap().expect("t2 claimable");
+        assert_eq!(claimed.task.id, "t2");
+        assert!(pq.set_priority("t2", Priority::Low).is_err());
+    } // "crash": drop without checkpoint, journal only
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().get("t1").unwrap().priority, Priority::Normal);
+    // t2's lease lapses at 1030; both are claimable again — t2
+    // (High) still outranks the demoted t1, so the demotion
+    // survived the replay (had t1 kept High, the id tie-break
+    // would have picked t1 first).
+    let claimed = pq.claim(1031, 30).unwrap().expect("t2 claimable");
+    assert_eq!(claimed.task.id, "t2");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn priority_change_survives_checkpoint_snapshot() {
+    let dir = tmpdir("pq-priority-checkpoint");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.set_priority("t1", Priority::Low).unwrap();
+        pq.checkpoint().unwrap();
+    }
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().get("t1").unwrap().priority, Priority::Low);
     let _ = fs::remove_dir_all(&dir);
 }
 

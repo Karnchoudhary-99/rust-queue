@@ -2484,3 +2484,61 @@ fn schedule_firings_are_rate_limited_and_stamped() {
         other => panic!("expected a claimed fired task, got {other:?}"),
     }
 }
+
+#[test]
+fn set_priority_reorders_claims_over_tcp() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for id in ["a", "b", "c"] {
+        let enq = client.request(&Request::Enqueue {
+            queue: "q".into(),
+            task: task(id),
+            delay_secs: 0,
+            ttl_secs: 0,
+        });
+        assert!(matches!(enq, Response::Enqueued { .. }));
+    }
+    // All Normal: "a" would claim first — bump "c" to Critical.
+    let resp = client.request(&Request::SetPriority {
+        queue: "q".into(),
+        id: "c".into(),
+        priority: Priority::Critical,
+    });
+    match resp {
+        Response::PrioritySet {
+            priority,
+            old_priority,
+            ..
+        } => {
+            assert_eq!(old_priority, Priority::Normal);
+            assert_eq!(priority, Priority::Critical);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    let claimed = client.request(&Request::Claim {
+        queue: "q".into(),
+        visibility_timeout_secs: 30,
+    });
+    let claimed_id = match claimed {
+        Response::Claimed { task: Some(c), .. } => c.task.id,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(claimed_id, "c");
+    // A claimed task cannot move; an unknown id is an error too.
+    assert!(matches!(
+        client.request(&Request::SetPriority {
+            queue: "q".into(),
+            id: "c".into(),
+            priority: Priority::Low,
+        }),
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        client.request(&Request::SetPriority {
+            queue: "q".into(),
+            id: "nope".into(),
+            priority: Priority::Low,
+        }),
+        Response::Error { .. }
+    ));
+}
