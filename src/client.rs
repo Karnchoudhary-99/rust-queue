@@ -18,6 +18,7 @@
 use crate::aging::AgingConfig;
 use crate::protocol::{decode_response, encode_request, Request, Response, MAX_LINE_BYTES};
 use crate::queue::{BatchAcked, BatchFailed, ClaimedTask};
+use crate::rate_limit::RateLimit;
 use crate::stats::QueueStats;
 use crate::task::{Task, TaskState};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -60,7 +61,9 @@ pub enum ClientError {
 }
 
 /// Queue depth snapshot, as returned by [`Client::status`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `PartialEq` only, not `Eq`: the rate limit carries an `f64`,
+/// and floats are never `Eq`.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QueueStatus {
     pub queued: usize,
     pub claimed: usize,
@@ -79,6 +82,8 @@ pub struct QueueStatus {
     pub max_depth: Option<usize>,
     /// The priority-aging config, if one is set (`None` = aging off).
     pub aging: Option<AgingConfig>,
+    /// The intake rate limit, if one is set (`None` = unlimited).
+    pub rate_limit: Option<RateLimit>,
     /// Whether the queue is paused: no task can be claimed while
     /// paused.
     pub paused: bool,
@@ -729,6 +734,7 @@ impl Client {
                 in_flight,
                 max_depth,
                 aging,
+                rate_limit,
                 paused,
                 ..
             } => Ok(QueueStatus {
@@ -741,6 +747,7 @@ impl Client {
                 in_flight,
                 max_depth,
                 aging,
+                rate_limit,
                 paused,
             }),
             other => Err(ClientError::UnexpectedResponse {
@@ -791,6 +798,31 @@ impl Client {
             Response::AgingSet { aging, .. } => Ok(aging),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "aging_set",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Set the intake rate limit for `queue` (`None` = unlimited).
+    /// Returns the config the server stored. Creates the queue if
+    /// needed; in durable mode the config is journaled and survives
+    /// restarts. While the limit is in force, enqueues past the
+    /// bucket are rejected with a server error naming the queue as
+    /// rate-limited. An invalid config (rate <= 0, non-finite, or
+    /// burst 0) is rejected by the server with an error.
+    pub fn set_rate_limit(
+        &mut self,
+        queue: &str,
+        rate_limit: Option<RateLimit>,
+    ) -> Result<Option<RateLimit>, ClientError> {
+        let req = Request::SetRateLimit {
+            queue: queue.to_string(),
+            rate_limit,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::RateLimitSet { rate_limit, .. } => Ok(rate_limit),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "rate_limit_set",
                 got: Box::new(other),
             }),
         }
