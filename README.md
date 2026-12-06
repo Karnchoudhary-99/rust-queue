@@ -158,6 +158,23 @@ The roadmap is complete; the pace rule holds the public flip until
   `rq tasks [state] [--limit n] [--offset n]` / `rq inspect <id>`
   on the CLI.
   See [docs/task-listing.md](docs/task-listing.md).
+- [x] Queue statistics & insights (2026-12-06): the wire
+  `queue_stats` op — live depth (queued / claimed / delayed /
+  waiting / dead / results stored), lifetime totals (enqueued /
+  claimed / acked / failed / dead-lettered / expired since this
+  process loaded the queue), wait (created to first claim) and
+  processing (claim start to ack) timing as count / total / min /
+  max with a derived mean, and oldest queued / claimed ages — plus
+  `paused` and `max_depth`. Read-only: an unknown queue answers
+  all-zero stats and is never created, a queue on disk is loaded
+  first so the depth survives restarts, nothing is journaled, and
+  the op stays available while the server drains. Totals and timing
+  samples are in-memory and reset on restart (live depth does not);
+  a task claimed before a restart contributes no processing sample
+  when it acks. `Client::queue_stats` on the typed client,
+  `rq stats` on the CLI, `GET /queues/<name>/stats` on the admin
+  port (loaded queues only).
+  See [docs/queue-stats.md](docs/queue-stats.md).
 
 ## Quick start
 
