@@ -53,6 +53,49 @@ curl -X POST 127.0.0.1:7879/queues/emails/tasks \
   `{"Exponential":{"base_secs":5,"factor":2,"max_secs":300}}`, or
   `{"Jittered":{"inner": …}}` (see [docs/retry-policies.md](retry-policies.md)).
 
+## Queue-management endpoints
+
+| Method & path | Body | Answers |
+|---|---|---|
+| `POST /queues/<name>/pause` | — | 200 `{"queue","paused":true}` |
+| `POST /queues/<name>/resume` | — | 200 `{"queue","paused":false}` |
+| `POST /queues/<name>/rate-limit` | `{"rate_limit": {"rate_per_sec":N,"burst":N}}` or `{"rate_limit": null}` | 200 `{"queue","rate_limit":… or null}` |
+| `POST /queues/<name>/max-depth` | `{"max_depth": N}` or `{"max_depth": null}` | 200 `{"queue","max_depth":… or null}` |
+| `POST /queues/<name>/tasks/<id>/priority` | `{"priority": "High"}` | 200 `{"queue","id","priority","old_priority"}` |
+| `GET /queues/<name>/dead` | — | 200 `{"queue","tasks":[…]}` |
+| `POST /queues/<name>/dead/<id>/requeue` | — | 200 `{"queue","id"}` |
+| `DELETE /queues/<name>/dead/<id>` | — | 200 `{"queue","id"}` |
+| `DELETE /queues/<name>/dead` | — | 200 `{"queue","count":N}` |
+
+```sh
+# Pause intake while a downstream is down; enqueues still land.
+curl -s -X POST 127.0.0.1:7879/queues/emails/pause
+curl -s -X POST 127.0.0.1:7879/queues/emails/resume
+
+# Cap intake at 10 tasks/s with bursts of 20, and cap live tasks at 1000.
+curl -s -X POST 127.0.0.1:7879/queues/emails/rate-limit \
+  -d '{"rate_limit": {"rate_per_sec": 10.0, "burst": 20}}'
+curl -s -X POST 127.0.0.1:7879/queues/emails/max-depth -d '{"max_depth": 1000}'
+
+# Bump a stuck task to the front; retry a dead-lettered one.
+curl -s -X POST 127.0.0.1:7879/queues/emails/tasks/t1/priority \
+  -d '{"priority": "Critical"}'
+curl -s 127.0.0.1:7879/queues/emails/dead
+curl -s -X POST 127.0.0.1:7879/queues/emails/dead/t1/requeue
+```
+
+Notes:
+
+- Pausing stops claims only; producers can still enqueue, and
+  ack/fail keep working, so in-flight work drains. Pausing an
+  unknown queue creates it (paused, empty).
+- Rate limits and max-depth caps are durable in durable mode and
+  survive restarts (see [docs/rate-limiting.md](rate-limiting.md)
+  and [docs/capacity.md](capacity.md)). Invalid configs are 400.
+- Reprioritizing works only on queued tasks (409 for claimed ones).
+- Dead-letter ops mirror the wire ops exactly (see
+  [docs/dead-letter.md](dead-letter.md)); purges are irreversible.
+
 ## Status codes
 
 Wire errors map to the closest HTTP status:

@@ -315,7 +315,8 @@ curl -X POST 127.0.0.1:7879/queues/emails/tasks/welcome-1/ack \
 ```
 
 See [docs/rest-api.md](docs/rest-api.md) for the endpoint table,
-status codes, and the worked example.
+status codes, and the worked example — including queue management
+(pause/resume, rate limits, max depth, reprioritize, dead letters).
 
 ## Dead-letter management
 
