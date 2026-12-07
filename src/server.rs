@@ -58,6 +58,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::Import { .. } => "import",
         Request::Claim { .. } => "claim",
         Request::ClaimMany { .. } => "claim_many",
+        Request::ClaimAny { .. } => "claim_any",
         Request::Expire { .. } => "expire",
         Request::Ack { .. } => "ack",
         Request::AckMany { .. } => "ack_many",
@@ -488,7 +489,7 @@ impl Server {
                 }
             }
             (
-                "claim",
+                "claim" | "claim_any",
                 Response::Claimed {
                     task: Some(task), ..
                 },
@@ -539,6 +540,68 @@ impl Server {
             ("set_priority", Response::PrioritySet { .. }) => self.metrics.inc_priority_changes(),
             ("cancel", Response::Cancelled { .. }) => self.metrics.inc_cancelled(),
             _ => {}
+        }
+    }
+
+    /// One ordered claim attempt across `queues`: the first queue
+    /// with a claimable task wins, and the response names that queue.
+    /// Every name is validated before any claim is attempted, so a
+    /// bad name fails without claiming from an earlier queue; an
+    /// empty list is an error. A paused queue yields nothing and the
+    /// attempt moves on to the next queue, like a single claim on a
+    /// paused queue yields nothing. When no queue has a task the
+    /// answer is an empty claim naming the first queue — the
+    /// `queue` field has no better value then, and the typed client
+    /// ignores it on `None` anyway.
+    fn claim_any_attempt(
+        &self,
+        stores: &mut HashMap<String, Box<dyn QueueStore>>,
+        queues: &[String],
+        visibility_timeout_secs: Option<u64>,
+        now: u64,
+    ) -> Response {
+        if queues.is_empty() {
+            return Response::Error {
+                message: "claim_any needs at least one queue".to_string(),
+            };
+        }
+        for queue in queues {
+            if !valid_queue_name(queue) {
+                return Response::Error {
+                    message: format!("invalid queue name: {queue}"),
+                };
+            }
+        }
+        for queue in queues {
+            match self.store(stores, queue) {
+                Ok(store) => {
+                    let secs =
+                        visibility_timeout_secs.unwrap_or_else(|| store.visibility_timeout_secs());
+                    match store.claim(now, secs) {
+                        Ok(Some(task)) => {
+                            return Response::Claimed {
+                                queue: queue.clone(),
+                                task: Some(task),
+                            };
+                        }
+                        Ok(None) => continue,
+                        Err(e) => {
+                            return Response::Error {
+                                message: e.to_string(),
+                            };
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Response::Error {
+                        message: e.to_string(),
+                    };
+                }
+            }
+        }
+        Response::Claimed {
+            queue: queues[0].clone(),
+            task: None,
         }
     }
 
@@ -640,6 +703,56 @@ impl Server {
         }
     }
 
+    /// Long-poll multi-queue claim: the same wait loop as
+    /// [`claim_with_wait`](Self::claim_with_wait), but each attempt
+    /// tries every queue in order ([`claim_any_attempt`](Self::claim_any_attempt)).
+    /// A task arriving in *any* of the queues serves the claim; the
+    /// metrics count it exactly like a waited single-queue claim.
+    fn claim_any_with_wait(&self, req: Request) -> Response {
+        let (queues, visibility_timeout_secs, wait_secs) = match req {
+            Request::ClaimAny {
+                queues,
+                visibility_timeout_secs,
+                wait_secs,
+            } => (queues, visibility_timeout_secs, wait_secs),
+            _ => unreachable!("claim_any_with_wait called with a non-claim_any request"),
+        };
+        if wait_secs > MAX_WAIT_SECS {
+            return Response::Error {
+                message: format!("wait_secs must be 0..={MAX_WAIT_SECS}"),
+            };
+        }
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        let mut waited = false;
+        loop {
+            let resp = {
+                let now = now_secs();
+                let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+                self.claim_any_attempt(&mut stores, &queues, visibility_timeout_secs, now)
+            };
+            let served = matches!(&resp, Response::Claimed { task: Some(_), .. });
+            if served {
+                if waited {
+                    self.metrics.inc_long_poll_served();
+                }
+                return resp;
+            }
+            // A real error (empty list, bad queue name, journal
+            // failure) will not fix itself by waiting: answer at once.
+            if matches!(resp, Response::Error { .. }) {
+                return resp;
+            }
+            if self.is_draining() || Instant::now() >= deadline {
+                if !self.is_draining() {
+                    self.metrics.inc_long_poll_timeouts();
+                }
+                return resp;
+            }
+            waited = true;
+            std::thread::sleep(LONG_POLL_INTERVAL);
+        }
+    }
+
     /// The request handling itself, split out so [`handle`](Self::handle)
     /// can count every request — including ones that return early.
     fn dispatch(&self, req: Request) -> Response {
@@ -655,6 +768,7 @@ impl Server {
                     | Request::Import { .. }
                     | Request::Claim { .. }
                     | Request::ClaimMany { .. }
+                    | Request::ClaimAny { .. }
                     | Request::Schedule { .. }
             )
         {
@@ -667,13 +781,16 @@ impl Server {
         // must not run under the single lock the rest of dispatch
         // holds for the whole request.
         let wants_wait = match &req {
-            Request::Claim { wait_secs, .. } | Request::ClaimMany { wait_secs, .. } => {
-                *wait_secs > 0
-            }
+            Request::Claim { wait_secs, .. }
+            | Request::ClaimMany { wait_secs, .. }
+            | Request::ClaimAny { wait_secs, .. } => *wait_secs > 0,
             _ => false,
         };
         if wants_wait {
-            return self.claim_with_wait(req);
+            return match req {
+                Request::ClaimAny { .. } => self.claim_any_with_wait(req),
+                _ => self.claim_with_wait(req),
+            };
         }
         let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         match req {
@@ -868,6 +985,11 @@ impl Server {
                     message: e.to_string(),
                 },
             },
+            Request::ClaimAny {
+                queues,
+                visibility_timeout_secs,
+                ..
+            } => self.claim_any_attempt(&mut stores, &queues, visibility_timeout_secs, now),
             Request::Expire { queue } => match self.store(&mut stores, &queue) {
                 Ok(store) => match store.expire(now) {
                     Ok(ids) => Response::Expired { queue, ids },
