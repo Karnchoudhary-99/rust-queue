@@ -598,7 +598,7 @@ impl Client {
     ) -> Result<Option<ClaimedTask>, ClientError> {
         let req = Request::Claim {
             queue: queue.to_string(),
-            visibility_timeout_secs,
+            visibility_timeout_secs: Some(visibility_timeout_secs),
             wait_secs,
         };
         let resp = self.request_with_timeout(&req, Duration::from_secs(wait_secs + 15))?;
@@ -635,7 +635,7 @@ impl Client {
     ) -> Result<Vec<ClaimedTask>, ClientError> {
         let req = Request::ClaimMany {
             queue: queue.to_string(),
-            visibility_timeout_secs,
+            visibility_timeout_secs: Some(visibility_timeout_secs),
             wait_secs,
             count,
         };

@@ -585,8 +585,10 @@ fn rest_get_task(name: &str, id: &str, server: &Server) -> (u16, &'static str, S
 /// 200 with `task: null`, not an error.
 #[derive(Deserialize)]
 struct ClaimBody {
-    #[serde(default = "default_visibility_timeout")]
-    visibility_timeout_secs: u64,
+    /// Omitted means the queue's configured timeout (see
+    /// [`Request::SetVisibilityTimeout`]).
+    #[serde(default)]
+    visibility_timeout_secs: Option<u64>,
     #[serde(default)]
     wait_secs: u64,
 }
@@ -594,7 +596,7 @@ struct ClaimBody {
 impl Default for ClaimBody {
     fn default() -> Self {
         Self {
-            visibility_timeout_secs: default_visibility_timeout(),
+            visibility_timeout_secs: None,
             wait_secs: 0,
         }
     }
@@ -1265,7 +1267,7 @@ mod tests {
         });
         server.handle(Request::Claim {
             queue: "emails".into(),
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
             wait_secs: 0,
         });
         server.handle(Request::Ack {

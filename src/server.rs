@@ -83,6 +83,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::SetAging { .. } => "set_aging",
         Request::SetRateLimit { .. } => "set_rate_limit",
         Request::SetPaused { .. } => "set_paused",
+        Request::SetVisibilityTimeout { .. } => "set_visibility_timeout",
         Request::SetPriority { .. } => "set_priority",
         Request::Authenticate { .. } => "authenticate",
         Request::Shutdown => "shutdown",
@@ -578,8 +579,13 @@ impl Server {
                 let now = now_secs();
                 let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
                 match self.store(&mut stores, &queue) {
+                    // An omitted per-call timeout resolves against
+                    // the queue's configured timeout — the queue
+                    // owns the default, the claim only overrides it.
                     Ok(store) if many => {
-                        match store.claim_many(now, visibility_timeout_secs, count) {
+                        let secs = visibility_timeout_secs
+                            .unwrap_or_else(|| store.visibility_timeout_secs());
+                        match store.claim_many(now, secs, count) {
                             Ok(tasks) => Response::ClaimedMany {
                                 queue: queue.clone(),
                                 tasks,
@@ -589,15 +595,19 @@ impl Server {
                             },
                         }
                     }
-                    Ok(store) => match store.claim(now, visibility_timeout_secs) {
-                        Ok(task) => Response::Claimed {
-                            queue: queue.clone(),
-                            task,
-                        },
-                        Err(e) => Response::Error {
-                            message: e.to_string(),
-                        },
-                    },
+                    Ok(store) => {
+                        let secs = visibility_timeout_secs
+                            .unwrap_or_else(|| store.visibility_timeout_secs());
+                        match store.claim(now, secs) {
+                            Ok(task) => Response::Claimed {
+                                queue: queue.clone(),
+                                task,
+                            },
+                            Err(e) => Response::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
                     Err(e) => Response::Error {
                         message: e.to_string(),
                     },
@@ -824,12 +834,16 @@ impl Server {
                 visibility_timeout_secs,
                 ..
             } => match self.store(&mut stores, &queue) {
-                Ok(store) => match store.claim(now, visibility_timeout_secs) {
-                    Ok(task) => Response::Claimed { queue, task },
-                    Err(e) => Response::Error {
-                        message: e.to_string(),
-                    },
-                },
+                Ok(store) => {
+                    let secs =
+                        visibility_timeout_secs.unwrap_or_else(|| store.visibility_timeout_secs());
+                    match store.claim(now, secs) {
+                        Ok(task) => Response::Claimed { queue, task },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 Err(e) => Response::Error {
                     message: e.to_string(),
                 },
@@ -840,12 +854,16 @@ impl Server {
                 count,
                 ..
             } => match self.store(&mut stores, &queue) {
-                Ok(store) => match store.claim_many(now, visibility_timeout_secs, count) {
-                    Ok(tasks) => Response::ClaimedMany { queue, tasks },
-                    Err(e) => Response::Error {
-                        message: e.to_string(),
-                    },
-                },
+                Ok(store) => {
+                    let secs =
+                        visibility_timeout_secs.unwrap_or_else(|| store.visibility_timeout_secs());
+                    match store.claim_many(now, secs, count) {
+                        Ok(tasks) => Response::ClaimedMany { queue, tasks },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 Err(e) => Response::Error {
                     message: e.to_string(),
                 },
@@ -1024,6 +1042,7 @@ impl Server {
                             aging: store.aging(),
                             rate_limit: store.rate_limit(),
                             paused: store.is_paused(),
+                            visibility_timeout_secs: store.visibility_timeout_secs(),
                         }
                     }
                     Ok(None) => Response::Status {
@@ -1039,6 +1058,7 @@ impl Server {
                         aging: None,
                         rate_limit: None,
                         paused: false,
+                        visibility_timeout_secs: crate::queue::DEFAULT_VISIBILITY_TIMEOUT_SECS,
                     },
                     Err(e) => Response::Error {
                         message: e.to_string(),
@@ -1336,6 +1356,23 @@ impl Server {
                 match self.store(&mut stores, &queue) {
                     Ok(store) => match store.set_paused(paused) {
                         Ok(()) => Response::PausedSet { queue, paused },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            Request::SetVisibilityTimeout { queue, secs } => {
+                // A timeout change is admin config, not new work: it
+                // stays available while draining, like set_paused —
+                // an operator can lengthen a lease mid-shutdown.
+                // An out-of-range timeout is rejected with an error.
+                match self.store(&mut stores, &queue) {
+                    Ok(store) => match store.set_visibility_timeout(secs) {
+                        Ok(()) => Response::VisibilityTimeoutSet { queue, secs },
                         Err(e) => Response::Error {
                             message: e.to_string(),
                         },

@@ -1672,6 +1672,7 @@ fn rate_limit_survives_restore_with_full_burst() {
         rate_limit: RateLimit::new(1.0, 1),
         results: vec![],
         paused: false,
+        visibility_timeout_secs: 30,
     });
     assert_eq!(q.rate_limit(), RateLimit::new(1.0, 1));
     let mut q = q;

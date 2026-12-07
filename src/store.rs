@@ -234,6 +234,15 @@ pub trait QueueStore: Send {
     /// Whether the queue is currently paused.
     fn is_paused(&self) -> bool;
 
+    /// Set the per-queue visibility timeout (seconds) applied to
+    /// claims without an explicit per-call timeout. Durable
+    /// backends journal the change, so it survives a restart. An
+    /// out-of-range timeout (1 s..=24 h) is rejected.
+    fn set_visibility_timeout(&mut self, secs: u64) -> Result<(), StoreError>;
+
+    /// The per-queue visibility timeout (seconds).
+    fn visibility_timeout_secs(&self) -> u64;
+
     /// `(queued, claimed, delayed, waiting, dead)` counts, for status
     /// reporting. `queued` is ready-to-claim tasks only; tasks whose
     /// `not_before` is still in the future are reported as `delayed`,
@@ -424,6 +433,14 @@ impl QueueStore for Queue {
         Queue::is_paused(self)
     }
 
+    fn set_visibility_timeout(&mut self, secs: u64) -> Result<(), StoreError> {
+        Ok(Queue::set_visibility_timeout(self, secs)?)
+    }
+
+    fn visibility_timeout_secs(&self) -> u64 {
+        Queue::visibility_timeout_secs(self)
+    }
+
     fn counts(&self, now: u64) -> QueueCounts {
         count_states(self, now)
     }
@@ -596,6 +613,14 @@ impl QueueStore for PersistentQueue {
 
     fn is_paused(&self) -> bool {
         self.queue().is_paused()
+    }
+
+    fn set_visibility_timeout(&mut self, secs: u64) -> Result<(), StoreError> {
+        Ok(PersistentQueue::set_visibility_timeout(self, secs)?)
+    }
+
+    fn visibility_timeout_secs(&self) -> u64 {
+        self.queue().visibility_timeout_secs()
     }
 
     fn counts(&self, now: u64) -> QueueCounts {
