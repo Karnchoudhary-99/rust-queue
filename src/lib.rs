@@ -21,6 +21,8 @@ pub mod server;
 pub mod stats;
 pub mod store;
 pub mod task;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod worker;
 
 pub use admin::{route as admin_route, serve_admin, serve_admin_addr};
@@ -42,4 +44,6 @@ pub use server::Server;
 pub use stats::{QueueStats, TimingStats};
 pub use store::{QueueCounts, QueueStore, StoreError};
 pub use task::{Priority, Task, TaskState};
+#[cfg(feature = "tls")]
+pub use tls::{TlsClientConfig, TlsError};
 pub use worker::{HandlerError, Worker, WorkerConfig, WorkerError, WorkerShutdown, WorkerStats};
