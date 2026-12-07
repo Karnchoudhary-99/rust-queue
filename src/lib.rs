@@ -6,6 +6,7 @@
 //! to a dead-letter queue.
 pub mod admin;
 pub mod aging;
+pub mod auth;
 pub mod bench;
 pub mod client;
 pub mod metrics;
@@ -24,6 +25,7 @@ pub mod worker;
 
 pub use admin::{route as admin_route, serve_admin, serve_admin_addr};
 pub use aging::AgingConfig;
+pub use auth::{bearer_token, constant_time_eq};
 pub use client::{Client, ClientError, QueueStatus};
 pub use metrics::{Metrics, MetricsSnapshot};
 pub use persist::{Journal, PersistentQueue, Record, Replay, Snapshot};

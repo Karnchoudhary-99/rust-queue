@@ -56,6 +56,12 @@ pub struct Metrics {
     /// unknown dependencies, cycles, over-cap — see
     /// [`Queue::import_tasks`](crate::queue::Queue::import_tasks)).
     import_skipped: AtomicU64,
+    /// Authentication failures: wrong tokens on the wire
+    /// (`authenticate` op) and on the admin endpoint (bad or missing
+    /// `Authorization: Bearer` header), plus requests sent on an
+    /// unauthenticated wire connection. A spike here is someone (or
+    /// something) guessing — alert on it.
+    auth_failures: AtomicU64,
     errors: AtomicU64,
 }
 
@@ -149,6 +155,9 @@ impl Metrics {
     pub fn add_import_skipped(&self, n: u64) {
         self.import_skipped.fetch_add(n, Ordering::Relaxed);
     }
+    pub fn inc_auth_failures(&self) {
+        self.auth_failures.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_errors(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -176,6 +185,7 @@ impl Metrics {
             long_poll_timeouts: self.long_poll_timeouts.load(Ordering::Relaxed),
             imported: self.imported.load(Ordering::Relaxed),
             import_skipped: self.import_skipped.load(Ordering::Relaxed),
+            auth_failures: self.auth_failures.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
@@ -223,6 +233,9 @@ pub struct MetricsSnapshot {
     pub imported: u64,
     /// Tasks skipped by a dump import.
     pub import_skipped: u64,
+    /// Authentication failures (wrong token / missing header /
+    /// unauthenticated connection).
+    pub auth_failures: u64,
     pub errors: u64,
 }
 
@@ -320,6 +333,11 @@ impl MetricsSnapshot {
                 "rust_queue_import_skipped_total",
                 self.import_skipped,
                 "Tasks skipped by a dump import.",
+            ),
+            (
+                "rust_queue_auth_failures_total",
+                self.auth_failures,
+                "Authentication failures (wrong token, missing header, unauthenticated connection).",
             ),
             (
                 "rust_queue_errors_total",

@@ -42,6 +42,8 @@
 //!                                    # an empty queue; a producer enqueues a
 //!                                    # task 1.5s later and the claim returns
 //!                                    # it instead of answering empty
+//! rq auth                            # wire demo: no token / wrong token /
+//!                                    # right token against a protected server
 //! rq reprioritize                    # in-memory demo: a Normal task bumped
 //!                                    # to Critical jumps the queue — and a
 //!                                    # claimed task cannot move
@@ -163,6 +165,14 @@ fn run() -> Result<(), String> {
     // answering empty.
     if command.as_deref() == Some("longpoll") {
         return longpoll_demo();
+    }
+
+    // The auth demo runs against a real protected server on an
+    // ephemeral port: a raw connection that skips authentication, a
+    // typed client with the wrong token, and one with the right
+    // token — showing each outcome in turn.
+    if command.as_deref() == Some("auth") {
+        return auth_demo();
     }
 
     // The reprioritize demo runs on a fresh in-memory queue: three
@@ -824,6 +834,73 @@ fn longpoll_demo() -> Result<(), String> {
     producer
         .join()
         .map_err(|e| format!("producer thread panicked: {e:?}"))??;
+    Ok(())
+}
+
+fn auth_demo() -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    // One token guards the server; the demo token is printed by the
+    // demo itself, so this is a tour of the mechanism, not a secret.
+    let server = rust_queue::Server::in_memory().with_auth_token("demo-token");
+    let metrics = server.metrics();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = server.serve(listener);
+    });
+    let addr_str = addr.to_string();
+
+    // 1. A raw connection that skips authentication: the server
+    // answers an error and closes the connection.
+    let mut stream = std::net::TcpStream::connect(addr).map_err(|e| e.to_string())?;
+    stream
+        .write_all(b"{\"op\":\"ping\"}\n")
+        .map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    println!("no token: {}", line.trim());
+    line.clear();
+    let closed = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    println!(
+        "no token: connection {}",
+        if closed == 0 {
+            "closed"
+        } else {
+            "still open (unexpected)"
+        }
+    );
+
+    // 2. The typed client with the wrong token fails at connect,
+    // before any queue op is attempted.
+    match rust_queue::Client::connect_auth(&addr_str, "wrong-token") {
+        Ok(_) => println!("wrong token: authenticated (unexpected)"),
+        Err(e) => println!("wrong token: {e}"),
+    }
+
+    // 3. The right token works end to end.
+    let mut client =
+        rust_queue::Client::connect_auth(&addr_str, "demo-token").map_err(|e| e.to_string())?;
+    client.ping().map_err(|e| e.to_string())?;
+    println!("right token: ping ok");
+    client
+        .enqueue(
+            "auth-demo",
+            Task::new("t1", "auth-demo", serde_json::json!({"job": "secret"})),
+        )
+        .map_err(|e| e.to_string())?;
+    let claimed = client
+        .claim("auth-demo", 30)
+        .map_err(|e| e.to_string())?
+        .expect("task claimable");
+    client
+        .ack("auth-demo", &claimed.task.id)
+        .map_err(|e| e.to_string())?;
+    println!("right token: enqueue -> claim -> ack ok");
+    println!(
+        "auth failures counted: {}",
+        metrics.snapshot().auth_failures
+    );
     Ok(())
 }
 

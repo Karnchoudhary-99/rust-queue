@@ -70,6 +70,7 @@ Counters (all `rust_queue_*_total`):
 | `long_poll_timeouts` | Long-poll claims that waited the full `wait_secs` and got nothing (`rust_queue_long_poll_timeouts_total`). See [long-polling.md](long-polling.md). |
 | `imported` | Tasks restored by a dump import (`rust_queue_imported_total`). Counts tasks, not import calls — one import of 50 tasks adds 50. See [dump-restore.md](dump-restore.md). |
 | `import_skipped` | Tasks skipped by a dump import (`rust_queue_import_skipped_total`). Counts tasks, not import calls, like `imported`. See [dump-restore.md](dump-restore.md). |
+| `auth_failures` | Authentication failures (`rust_queue_auth_failures_total`): wrong tokens on the wire, requests on an unauthenticated connection, bad or missing `Authorization` headers on the admin port. A spike is someone guessing — alert on it. See [auth.md](auth.md). |
 | `errors` | Requests answered with an `error` response. |
 
 Gauges, one set per loaded queue: `rust_queue_queued`,

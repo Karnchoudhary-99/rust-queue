@@ -83,6 +83,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::SetRateLimit { .. } => "set_rate_limit",
         Request::SetPaused { .. } => "set_paused",
         Request::SetPriority { .. } => "set_priority",
+        Request::Authenticate { .. } => "authenticate",
         Request::Shutdown => "shutdown",
     }
 }
@@ -127,6 +128,12 @@ pub struct Server {
     /// Requests currently inside [`Server::handle`]. The accept loop
     /// waits for this to reach 0 after draining starts.
     in_flight: Arc<AtomicUsize>,
+    /// Shared-secret bearer token, when authentication is enabled
+    /// (see [`Server::with_auth_token`]). `None` means no auth: any
+    /// connection may send any request, as before. The token is
+    /// never logged and never leaves the process except in the
+    /// constant-time comparison in [`Server::authenticate`].
+    auth_token: Option<std::sync::Arc<str>>,
 }
 
 impl Clone for Server {
@@ -140,6 +147,7 @@ impl Clone for Server {
             schedule_path: self.schedule_path.clone(),
             draining: Arc::clone(&self.draining),
             in_flight: Arc::clone(&self.in_flight),
+            auth_token: self.auth_token.clone(),
         }
     }
 }
@@ -171,6 +179,50 @@ impl Server {
             schedule_path: None,
             draining: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            auth_token: None,
+        }
+    }
+
+    /// Enable shared-secret authentication with `token` (see
+    /// `docs/auth.md`). Returns the server so the call chains after
+    /// [`Server::in_memory`] / [`Server::durable`]:
+    ///
+    /// ```no_run
+    /// use rust_queue::Server;
+    /// let _server = Server::in_memory().with_auth_token("hunter2");
+    /// ```
+    ///
+    /// An empty token is rejected: auth that accepts an empty
+    /// secret is auth in name only. When enabled, every wire
+    /// connection must authenticate first and every admin HTTP
+    /// request must carry `Authorization: Bearer <token>`.
+    pub fn with_auth_token(self, token: impl Into<String>) -> Self {
+        let token = token.into();
+        assert!(
+            !token.is_empty(),
+            "auth token must not be empty: a server with an empty token would authenticate anyone who guessed nothing"
+        );
+        Self {
+            auth_token: Some(token.into()),
+            ..self
+        }
+    }
+
+    /// True when a token is configured: wire connections must
+    /// authenticate and admin requests must carry a Bearer header.
+    pub fn requires_auth(&self) -> bool {
+        self.auth_token.is_some()
+    }
+
+    /// Check a presented token against the configured one. When no
+    /// token is configured every token is accepted (auth is off, so
+    /// there is nothing to check against). The comparison is
+    /// constant-time in content — see
+    /// [`crate::auth::constant_time_eq`].
+    pub fn authenticate(&self, token: &str) -> bool {
+        match &self.auth_token {
+            None => true,
+            Some(expected) => crate::auth::constant_time_eq(token, expected),
         }
     }
 
@@ -550,6 +602,19 @@ impl Server {
         let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         match req {
             Request::Ping => Response::Pong,
+            Request::Authenticate { token } => {
+                // No store involved: authenticating must work even
+                // while draining (a worker reconnecting mid-drain
+                // still needs to ack), and must never create a queue.
+                if self.authenticate(&token) {
+                    Response::Authenticated
+                } else {
+                    self.metrics.inc_auth_failures();
+                    Response::Error {
+                        message: "authentication failed".to_string(),
+                    }
+                }
+            }
             Request::Shutdown => {
                 let in_flight = self.request_shutdown();
                 Response::ShuttingDown { in_flight }
@@ -1417,6 +1482,13 @@ impl Server {
         };
         let mut reader = BufReader::new(reader_stream);
         let mut writer = BufWriter::new(stream);
+        // On a protected server a connection starts unauthenticated
+        // and must send `{"op":"authenticate",...}` first: any other
+        // request is rejected and the connection closed, so an
+        // unauthenticated client can never reach a queue op (or even
+        // learn whether a queue name exists). On a server without a
+        // token this starts true and nothing changes.
+        let mut authenticated = !self.requires_auth();
         loop {
             let mut line = Vec::new();
             // Cap the read: at most MAX_LINE_BYTES + 1, so a client that
@@ -1445,7 +1517,38 @@ impl Server {
             }
             let text = String::from_utf8_lossy(&line);
             let response = match decode_request(&text) {
-                Ok(req) => self.handle(req),
+                Ok(req) => {
+                    if authenticated {
+                        self.handle(req)
+                    } else {
+                        match req {
+                            Request::Authenticate { .. } => {
+                                let resp = self.handle(req);
+                                if matches!(resp, Response::Authenticated) {
+                                    authenticated = true;
+                                    resp
+                                } else {
+                                    // Wrong token: the failure is
+                                    // already counted in dispatch.
+                                    // Answer, then close — a guessing
+                                    // client gets one try per
+                                    // connection.
+                                    let _ = write_response(&mut writer, &resp);
+                                    return;
+                                }
+                            }
+                            _ => {
+                                self.metrics.inc_auth_failures();
+                                let resp = Response::Error {
+                                    message: "authentication required: send {\"op\":\"authenticate\",\"token\":\"...\"} first"
+                                        .to_string(),
+                                };
+                                let _ = write_response(&mut writer, &resp);
+                                return;
+                            }
+                        }
+                    }
+                }
                 Err(e) => Response::Error {
                     message: format!("malformed request: {e}"),
                 },

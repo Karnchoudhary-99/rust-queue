@@ -145,14 +145,17 @@ curl -s 127.0.0.1:7879/queues/emails/tasks
   with `/` in them cannot be addressed by the item endpoints — use
   URL-safe ids (the wire protocol has no such restriction).
 - Like the rest of the admin endpoint, this is an operator API, not
-  a public one: bind it to localhost and put auth in front of it if
-  it ever leaves the box.
+  a public one: bind it to localhost, and set a token
+  (`rq-server --auth-token …`, see [auth.md](auth.md)) if it ever
+  leaves the box — with a token set, every endpoint requires
+  `Authorization: Bearer <token>`.
 
 ## Honest limitations
 
-- No auth on the admin port — anyone who can reach it can enqueue,
-  ack, or fail tasks. (Same limitation as the rest of the admin
-  endpoint; see the module docs in `src/admin.rs`.)
+- No auth on the admin port unless a token is set (`rq-server
+  --auth-token …`): without one, anyone who can reach it can
+  enqueue, ack, or fail tasks. (Same limitation as the rest of the
+  admin endpoint; see the module docs in `src/admin.rs`.)
 - No bulk claim over HTTP yet (`claim_many` is wire-only); claim one
   task per request.
 - No pagination cursor: `offset` paging can skip or repeat tasks if

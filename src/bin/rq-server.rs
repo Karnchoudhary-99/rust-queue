@@ -6,6 +6,8 @@
 //! rq-server --data-dir ./data             # durable: queues survive restarts
 //! rq-server --admin-addr 127.0.0.1:7879   # also serve /healthz, /metrics, /queues
 //! rq-server --drain-timeout-secs 60       # wait up to 60 s for in-flight work on shutdown
+//! rq-server --auth-token hunter2           # require the token on every wire connection
+//!                                          # and every admin request (or set RQ_AUTH_TOKEN)
 //! ```
 //!
 //! Clients speak newline-delimited JSON (see `docs/wire-protocol.md`).
@@ -14,14 +16,18 @@
 //! requests finish, then the server exits. Ctrl-C still stops the
 //! server abruptly; in durable mode every mutation was already
 //! `fsync`ed, so no queued task is lost.
+//!
+//! Authentication (see `docs/auth.md`) is a shared secret: with a
+//! token set, wire clients authenticate first (`Client::connect_auth`,
+//! `rq-worker --auth-token …`) and admin clients send
+//! `Authorization: Bearer <token>`. The token is never logged.
 use rust_queue::{serve_admin_addr, Server};
 use std::env;
 use std::process::ExitCode;
 use std::time::Duration;
 
 fn usage() -> String {
-    "usage: rq-server [--addr <host:port>] [--data-dir <path>] [--admin-addr <host:port>] [--drain-timeout-secs <n>]"
-        .to_string()
+    "usage: rq-server [--addr <host:port>] [--data-dir <path>] [--admin-addr <host:port>] [--drain-timeout-secs <n>] [--auth-token <token>]".to_string()
 }
 
 fn run() -> Result<(), String> {
@@ -30,6 +36,10 @@ fn run() -> Result<(), String> {
     let mut data_dir: Option<String> = None;
     let mut admin_addr: Option<String> = None;
     let mut drain_timeout_secs: u64 = 30;
+    // The flag wins over the environment, so a one-off token does
+    // not have to be exported into the shell. The token itself is
+    // never printed anywhere.
+    let mut auth_token: Option<String> = env::var("RQ_AUTH_TOKEN").ok();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -52,6 +62,10 @@ fn run() -> Result<(), String> {
                     .parse()
                     .map_err(|_| "--drain-timeout-secs needs seconds")?;
             }
+            "--auth-token" => {
+                i += 1;
+                auth_token = Some(args.get(i).ok_or("--auth-token needs a token")?.clone());
+            }
             "--help" | "-h" => {
                 println!("{}", usage());
                 return Ok(());
@@ -69,6 +83,19 @@ fn run() -> Result<(), String> {
             eprintln!("rq-server: in-memory mode (tasks vanish on exit)");
             Server::in_memory()
         }
+    };
+    let server = match auth_token {
+        Some(token) if !token.is_empty() => {
+            eprintln!("rq-server: auth enabled — wire + admin require a token");
+            server.with_auth_token(token)
+        }
+        Some(_) => {
+            return Err(
+                "empty auth token: set a non-empty --auth-token or RQ_AUTH_TOKEN, or omit it for no auth"
+                    .to_string(),
+            );
+        }
+        None => server,
     };
     server.start_scheduler();
     if let Some(admin_addr) = admin_addr {

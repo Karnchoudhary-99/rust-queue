@@ -39,6 +39,11 @@
 //! server-side for a task instead of polling every `--poll-ms`, so an
 //! idle worker makes one request per N seconds instead of two per
 //! second. See `docs/long-polling.md`.
+//!
+//! Protected servers: `--auth-token <token>` (or the `RQ_TOKEN`
+//! environment variable) authenticates the worker — and its
+//! heartbeat thread — against a server started with
+//! `rq-server --auth-token …`. See `docs/auth.md`.
 use rust_queue::{Client, HandlerError, Task, Worker, WorkerConfig};
 use std::env;
 use std::process::{Command, ExitCode};
@@ -56,10 +61,11 @@ struct Args {
     stop_file: Option<String>,
     heartbeat_secs: Option<u64>,
     long_poll_secs: Option<u64>,
+    auth_token: Option<String>,
 }
 
 fn usage() -> String {
-    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N] [--stop-file <path>] [--heartbeat-secs N] [--long-poll-secs N]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy\n  --stop-file <path> drains the worker gracefully when the file appears (current task finishes, then it exits)\n  --heartbeat-secs N renews the claim every N seconds while a task runs, so a slow handler keeps its lease; pick N well under --visibility-timeout\n  --long-poll-secs N waits up to N seconds server-side for a task instead of polling every --poll-ms (max 20); the worker does not sleep after an empty long-poll".to_string()
+    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N] [--stop-file <path>] [--heartbeat-secs N] [--long-poll-secs N] [--auth-token <token>]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy\n  --stop-file <path> drains the worker gracefully when the file appears (current task finishes, then it exits)\n  --heartbeat-secs N renews the claim every N seconds while a task runs, so a slow handler keeps its lease; pick N well under --visibility-timeout\n  --long-poll-secs N waits up to N seconds server-side for a task instead of polling every --poll-ms (max 20); the worker does not sleep after an empty long-poll\n  --auth-token <token> authenticates against a protected server (or set RQ_TOKEN)".to_string()
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -76,6 +82,9 @@ fn parse_args() -> Result<Args, String> {
         stop_file: None,
         heartbeat_secs: None,
         long_poll_secs: None,
+        // The flag wins over the environment, so a one-off token
+        // does not have to be exported into the shell.
+        auth_token: env::var("RQ_TOKEN").ok(),
     };
     let mut i = 0;
     while i < raw.len() {
@@ -138,6 +147,10 @@ fn parse_args() -> Result<Args, String> {
                 }
                 args.long_poll_secs = Some(secs);
             }
+            "--auth-token" => {
+                i += 1;
+                args.auth_token = Some(raw.get(i).ok_or("--auth-token needs a token")?.clone());
+            }
             "--help" | "-h" => {
                 println!("{}", usage());
                 std::process::exit(0);
@@ -199,7 +212,10 @@ fn run() -> Result<(), String> {
             );
         }
     }
-    let client = Client::connect(&args.addr).map_err(|e| e.to_string())?;
+    let client = match &args.auth_token {
+        Some(token) => Client::connect_auth(&args.addr, token).map_err(|e| e.to_string())?,
+        None => Client::connect(&args.addr).map_err(|e| e.to_string())?,
+    };
     let config = WorkerConfig {
         queue: args.queue.clone(),
         visibility_timeout_secs: args.visibility_timeout_secs,
@@ -209,6 +225,7 @@ fn run() -> Result<(), String> {
         stop_file: args.stop_file.map(std::path::PathBuf::from),
         heartbeat_secs: args.heartbeat_secs.map(Duration::from_secs),
         long_poll_secs: args.long_poll_secs.map(Duration::from_secs),
+        auth_token: args.auth_token.clone(),
         ..WorkerConfig::default()
     };
     let mode = match &args.exec {

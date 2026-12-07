@@ -86,6 +86,12 @@ println!("acked={} failed={} dead={}", stats.acked, stats.failed, stats.dead);
   so a job slower than the visibility timeout keeps its lease
   instead of being reclaimed mid-work. Pick an interval well under
   the timeout. See [claim-heartbeat.md](claim-heartbeat.md).
+- Protected servers: `WorkerConfig.auth_token` (`--auth-token` on
+  the CLI, or the `RQ_TOKEN` environment variable) authenticates
+  the worker — and its heartbeat thread, which opens its own
+  connection — against a server started with
+  `rq-server --auth-token …`. Connect the main client with
+  `Client::connect_auth`. See [auth.md](auth.md).
 
 ## `rq-worker`: the CLI consumer
 
