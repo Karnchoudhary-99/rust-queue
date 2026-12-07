@@ -106,6 +106,12 @@ pub enum Record {
     /// resuming never replays claims, so the queued tasks are
     /// claimable again exactly as they were.
     PausedSet { paused: bool },
+    /// The per-queue visibility timeout changed (see
+    /// [`Queue::set_visibility_timeout`](crate::queue::Queue::set_visibility_timeout)).
+    /// Replay just sets the field — a timeout change never drops
+    /// or resurrects tasks, and tasks already claimed keep the
+    /// deadline they were claimed with.
+    VisibilityTimeoutSet { secs: u64 },
     /// A queued task's priority changed (see
     /// [`Queue::set_priority`](crate::queue::Queue::set_priority)).
     /// Replay just sets the field — the task's `created_at` is
@@ -729,6 +735,28 @@ impl PersistentQueue {
         Ok(())
     }
 
+    /// Set the per-queue visibility timeout, journaling the change
+    /// first so it survives a restart (and is captured by the next
+    /// checkpoint's snapshot). An out-of-range timeout is rejected
+    /// before anything is journaled, so a rejected change leaves
+    /// no record a replay would choke on.
+    pub fn set_visibility_timeout(&mut self, secs: u64) -> Result<(), PersistError> {
+        if !(crate::queue::MIN_VISIBILITY_TIMEOUT_SECS..=crate::queue::MAX_VISIBILITY_TIMEOUT_SECS)
+            .contains(&secs)
+        {
+            return Err(QueueError::InvalidVisibilityTimeout(format!(
+                "visibility_timeout_secs must be {}..={}, got {secs}",
+                crate::queue::MIN_VISIBILITY_TIMEOUT_SECS,
+                crate::queue::MAX_VISIBILITY_TIMEOUT_SECS
+            ))
+            .into());
+        }
+        self.journal
+            .append(&Record::VisibilityTimeoutSet { secs })?;
+        self.queue.set_visibility_timeout(secs)?;
+        Ok(())
+    }
+
     /// Change a queued task's priority, journaling the change first
     /// so it survives a restart (and is captured by the next
     /// checkpoint's snapshot — the priority rides on the task
@@ -818,6 +846,18 @@ pub struct Snapshot {
     /// old snapshots still load unpaused.
     #[serde(default)]
     pub paused: bool,
+    /// Per-queue visibility timeout at checkpoint time. Defaults
+    /// to [`DEFAULT_VISIBILITY_TIMEOUT_SECS`](crate::queue::DEFAULT_VISIBILITY_TIMEOUT_SECS)
+    /// for snapshots written before the timeout existed, so old
+    /// snapshots still load with the historical 30 s behaviour.
+    #[serde(default = "default_visibility_timeout_secs")]
+    pub visibility_timeout_secs: u64,
+}
+
+/// Default for [`Snapshot::visibility_timeout_secs`]: the
+/// historical 30 s claim lease.
+fn default_visibility_timeout_secs() -> u64 {
+    crate::queue::DEFAULT_VISIBILITY_TIMEOUT_SECS
 }
 
 impl Snapshot {
@@ -832,6 +872,7 @@ impl Snapshot {
             rate_limit: queue.rate_limit(),
             results: queue.stored_results(),
             paused: queue.is_paused(),
+            visibility_timeout_secs: queue.visibility_timeout_secs(),
         }
     }
 

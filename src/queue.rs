@@ -1459,9 +1459,7 @@ impl Queue {
             rate_limit: snap.rate_limit,
             limiter,
             paused: snap.paused,
-            // Until the snapshot carries the timeout (persist
-            // commit), a restored queue starts on the default.
-            visibility_timeout_secs: DEFAULT_VISIBILITY_TIMEOUT_SECS,
+            visibility_timeout_secs: snap.visibility_timeout_secs,
             // A restored queue starts with fresh stats: the
             // snapshot carries no counters or claim starts, so the
             // totals count what happens after the restore, and a
@@ -1653,6 +1651,10 @@ impl Queue {
             }
             Record::PausedSet { paused } => {
                 self.paused = *paused;
+                Ok(())
+            }
+            Record::VisibilityTimeoutSet { secs } => {
+                self.set_visibility_timeout(*secs)?;
                 Ok(())
             }
         }
