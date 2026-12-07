@@ -2487,9 +2487,14 @@ fn set_rate_limit_round_trip_and_enqueue_rejected_when_empty() {
     let server = Server::in_memory();
     let addr = start_server(server.clone());
     let mut client = Client::connect(&addr);
+    // 0.1/s, burst 1: the bucket refills a tenth of a token per
+    // second, so the second enqueue — milliseconds later — still
+    // finds it empty even if the two enqueues straddle a second
+    // boundary (the 1/s version flaked exactly that way on CI: a
+    // straddle refilled the whole token).
     let set = client.request(&Request::SetRateLimit {
         queue: "q".into(),
-        rate_limit: RateLimit::new(1.0, 1),
+        rate_limit: RateLimit::new(0.1, 1),
     });
     assert!(matches!(
         set,
@@ -2515,7 +2520,7 @@ fn set_rate_limit_round_trip_and_enqueue_rejected_when_empty() {
     });
     match limited {
         Response::Error { message } => assert!(
-            message.contains("is rate-limited (1/s)"),
+            message.contains("is rate-limited (0.1/s)"),
             "unexpected error: {message}"
         ),
         other => panic!("expected rate-limited error, got {other:?}"),
