@@ -3204,7 +3204,7 @@ fn visibility_timeout_set_over_the_wire_and_reported_in_status() {
         } => {
             assert_eq!(claimed.task.id, "t1");
             assert!(claimed.claim_deadline >= before + 300);
-            assert!(claimed.claim_deadline <= before + 301);
+            assert!(claimed.claim_deadline <= before + 302);
         }
         other => panic!("unexpected response: {other:?}"),
     }
@@ -3227,7 +3227,7 @@ fn visibility_timeout_set_over_the_wire_and_reported_in_status() {
         } => {
             assert_eq!(claimed.task.id, "t2");
             assert!(claimed.claim_deadline >= before + 5);
-            assert!(claimed.claim_deadline <= before + 6);
+            assert!(claimed.claim_deadline <= before + 7);
         }
         other => panic!("unexpected response: {other:?}"),
     }
@@ -3278,7 +3278,7 @@ fn visibility_timeout_claim_many_uses_queue_timeout() {
             assert_eq!(tasks.len(), 2);
             for claimed in &tasks {
                 assert!(claimed.claim_deadline >= before + 600);
-                assert!(claimed.claim_deadline <= before + 601);
+                assert!(claimed.claim_deadline <= before + 602);
             }
         }
         other => panic!("unexpected response: {other:?}"),

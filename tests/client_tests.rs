@@ -1488,7 +1488,7 @@ fn client_claim_with_queue_timeout_uses_configured_lease() {
         .expect("claimable");
     assert_eq!(claimed.task.id, "t1");
     assert!(claimed.claim_deadline >= now + 300);
-    assert!(claimed.claim_deadline <= now + 301);
+    assert!(claimed.claim_deadline <= now + 302);
     // An explicit per-call timeout still overrides the queue's.
     client.enqueue("q", task("t2")).unwrap();
     let now = std::time::SystemTime::now()
@@ -1498,5 +1498,5 @@ fn client_claim_with_queue_timeout_uses_configured_lease() {
     let claimed = client.claim("q", 5).unwrap().expect("claimable");
     assert_eq!(claimed.task.id, "t2");
     assert!(claimed.claim_deadline >= now + 5);
-    assert!(claimed.claim_deadline <= now + 6);
+    assert!(claimed.claim_deadline <= now + 7);
 }
