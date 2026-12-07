@@ -251,6 +251,12 @@ pub enum Request {
     /// Discard one dead-lettered task permanently. Answered by
     /// [`Response::DeadDiscarded`], or an error when unknown.
     DiscardDead { queue: String, id: String },
+    /// Cancel one queued task permanently (it never runs). Answered
+    /// by [`Response::Cancelled`], or an error when the id is
+    /// unknown (including dead-lettered or acked) or the task is
+    /// claimed. A removal, not new work, so it stays available while
+    /// the server is draining. See `docs/task-cancellation.md`.
+    Cancel { queue: String, id: String },
     /// Drop every dead-lettered task. Answered by
     /// [`Response::DeadPurged`].
     PurgeDead { queue: String },
@@ -586,6 +592,11 @@ pub enum Response {
     },
     /// A dead-lettered task was discarded permanently.
     DeadDiscarded {
+        queue: String,
+        id: String,
+    },
+    /// A queued task was cancelled permanently (it never runs).
+    Cancelled {
         queue: String,
         id: String,
     },
