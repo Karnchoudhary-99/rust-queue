@@ -59,7 +59,9 @@
 //!
 //! Anything else is 404; non-GET methods are 405. This is an
 //! operator endpoint, not a public API: bind it to localhost (the
-//! default) and put auth in front of it if it ever leaves the box.
+//! default), and set a token (`rq-server --auth-token …`, see
+//! `docs/auth.md`) if it ever leaves the box — with a token set,
+//! every endpoint here requires `Authorization: Bearer <token>`.
 use crate::protocol::{Request, Response};
 use crate::retry::RetryPolicy;
 use crate::server::Server;
@@ -1122,8 +1124,11 @@ fn serve_conn(mut stream: TcpStream, server: &Server) {
         return;
     };
     // Drain headers until the blank line (bounded by the reader),
-    // remembering Content-Length so a body can be read afterwards.
+    // remembering Content-Length so a body can be read afterwards,
+    // and the Authorization header for the auth check below.
+    // Header names are case-insensitive.
     let mut content_length: usize = 0;
+    let mut auth_header: Option<String> = None;
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -1137,8 +1142,37 @@ fn serve_conn(mut stream: TcpStream, server: &Server) {
                 } else if let Some(v) = line.strip_prefix("content-length:") {
                     content_length = v.trim().parse().unwrap_or(0);
                 }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.trim().eq_ignore_ascii_case("authorization") {
+                        auth_header = Some(value.trim().to_string());
+                    }
+                }
             }
             Err(_) => return,
+        }
+    }
+    // On a protected server every admin request must carry
+    // `Authorization: Bearer <token>` — including /healthz and
+    // /metrics, so a misconfigured load balancer fails loudly
+    // instead of silently scraping an unguarded endpoint. Checked
+    // before the body is read, so an unauthorized client never gets
+    // the server to do work for it.
+    if server.requires_auth() {
+        let ok = auth_header
+            .as_deref()
+            .and_then(crate::auth::bearer_token)
+            .map(|token| server.authenticate(token))
+            .unwrap_or(false);
+        if !ok {
+            server.metrics().inc_auth_failures();
+            let body = r#"{"error":"unauthorized"}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            return;
         }
     }
     // Read the body, if any. Over the cap the request is rejected
@@ -1163,6 +1197,7 @@ fn serve_conn(mut stream: TcpStream, server: &Server) {
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
