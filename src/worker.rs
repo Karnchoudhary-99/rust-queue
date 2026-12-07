@@ -139,6 +139,15 @@ pub struct WorkerConfig {
     /// at most [`MAX_WAIT_SECS`](crate::protocol::MAX_WAIT_SECS)
     /// seconds; the server rejects anything longer.
     pub long_poll_secs: Option<Duration>,
+    /// Shared-secret token for a protected server (see
+    /// `docs/auth.md`). `None` (the default) means no auth. When
+    /// set, the worker's main client must already be authenticated
+    /// (connect with [`Client::connect_auth`](crate::client::Client::connect_auth)),
+    /// and the heartbeat thread authenticates its own connection
+    /// with the same token — without it, extensions on a protected
+    /// server would be rejected and long handlers would lose their
+    /// claim mid-work.
+    pub auth_token: Option<String>,
 }
 
 impl WorkerConfig {
@@ -162,6 +171,7 @@ impl Default for WorkerConfig {
             stop_file: None,
             heartbeat_secs: None,
             long_poll_secs: None,
+            auth_token: None,
         }
     }
 }
@@ -271,8 +281,13 @@ impl Worker {
         let queue = self.config.queue.clone();
         let id = id.to_string();
         let extra = self.config.visibility_timeout_secs;
+        let auth_token = self.config.auth_token.clone();
         let handle = std::thread::spawn(move || {
-            let mut hb = match Client::connect(&addr) {
+            let hb = match &auth_token {
+                Some(token) => Client::connect_auth(&addr, token),
+                None => Client::connect(&addr),
+            };
+            let mut hb = match hb {
                 Ok(client) => client,
                 Err(e) => {
                     eprintln!("rq-worker: heartbeat connect failed: {e}");
