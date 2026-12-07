@@ -1459,3 +1459,44 @@ fn client_cancel_round_trip() {
     assert_eq!(stats.total_cancelled, 1);
     assert_eq!(stats.total_enqueued, 2);
 }
+
+#[test]
+fn client_set_visibility_timeout_and_status_reports_it() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    assert_eq!(client.status("q").unwrap().visibility_timeout_secs, 30);
+    assert_eq!(client.set_visibility_timeout("q", 300).unwrap(), 300);
+    assert_eq!(client.status("q").unwrap().visibility_timeout_secs, 300);
+    // Out of range is a server error and leaves the timeout alone.
+    assert!(client.set_visibility_timeout("q", 0).is_err());
+    assert_eq!(client.status("q").unwrap().visibility_timeout_secs, 300);
+}
+
+#[test]
+fn client_claim_with_queue_timeout_uses_configured_lease() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client.set_visibility_timeout("q", 300).unwrap();
+    client.enqueue("q", task("t1")).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claimed = client
+        .claim_with_queue_timeout("q")
+        .unwrap()
+        .expect("claimable");
+    assert_eq!(claimed.task.id, "t1");
+    assert!(claimed.claim_deadline >= now + 300);
+    assert!(claimed.claim_deadline <= now + 301);
+    // An explicit per-call timeout still overrides the queue's.
+    client.enqueue("q", task("t2")).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claimed = client.claim("q", 5).unwrap().expect("claimable");
+    assert_eq!(claimed.task.id, "t2");
+    assert!(claimed.claim_deadline >= now + 5);
+    assert!(claimed.claim_deadline <= now + 6);
+}

@@ -167,6 +167,9 @@ pub struct QueueStatus {
     /// Whether the queue is paused: no task can be claimed while
     /// paused.
     pub paused: bool,
+    /// The per-queue visibility timeout (seconds) applied to claims
+    /// without an explicit per-call timeout.
+    pub visibility_timeout_secs: u64,
 }
 
 /// A blocking client for one rust-queue server connection.
@@ -649,6 +652,52 @@ impl Client {
         }
     }
 
+    /// Claim the highest-priority ready task using the queue's
+    /// configured visibility timeout (see
+    /// [`Client::set_visibility_timeout`]) instead of an explicit
+    /// per-call timeout. `None` when the queue is empty or every
+    /// task is claimed/delayed.
+    pub fn claim_with_queue_timeout(
+        &mut self,
+        queue: &str,
+    ) -> Result<Option<ClaimedTask>, ClientError> {
+        let req = Request::Claim {
+            queue: queue.to_string(),
+            visibility_timeout_secs: None,
+            wait_secs: 0,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Claimed { task, .. } => Ok(task),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "claimed",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Claim up to `count` ready tasks using the queue's configured
+    /// visibility timeout (see [`Client::set_visibility_timeout`]).
+    /// The list is shorter than `count` when fewer tasks are ready.
+    pub fn claim_many_with_queue_timeout(
+        &mut self,
+        queue: &str,
+        count: usize,
+    ) -> Result<Vec<ClaimedTask>, ClientError> {
+        let req = Request::ClaimMany {
+            queue: queue.to_string(),
+            visibility_timeout_secs: None,
+            wait_secs: 0,
+            count,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::ClaimedMany { tasks, .. } => Ok(tasks),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "claimed_many",
+                got: Box::new(other),
+            }),
+        }
+    }
+
     /// Drop every task in `queue` whose TTL has passed, on demand.
     /// Returns the ids removed. (The server also sweeps once a
     /// second on its own, so this is mainly for tests and for
@@ -1052,6 +1101,7 @@ impl Client {
                 aging,
                 rate_limit,
                 paused,
+                visibility_timeout_secs,
                 ..
             } => Ok(QueueStatus {
                 queued,
@@ -1065,6 +1115,7 @@ impl Client {
                 aging,
                 rate_limit,
                 paused,
+                visibility_timeout_secs,
             }),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "status",
@@ -1158,6 +1209,26 @@ impl Client {
             Response::PausedSet { paused, .. } => Ok(paused),
             other => Err(ClientError::UnexpectedResponse {
                 expected: "paused_set",
+                got: Box::new(other),
+            }),
+        }
+    }
+
+    /// Set the per-queue visibility timeout (seconds) for `queue`:
+    /// the lease applied to claims that do not carry an explicit
+    /// per-call timeout. Returns the timeout the server stored.
+    /// Creates the queue if needed; in durable mode the timeout is
+    /// journaled and survives restarts. Out of range (1 s..=24 h)
+    /// is rejected by the server with an error.
+    pub fn set_visibility_timeout(&mut self, queue: &str, secs: u64) -> Result<u64, ClientError> {
+        let req = Request::SetVisibilityTimeout {
+            queue: queue.to_string(),
+            secs,
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::VisibilityTimeoutSet { secs, .. } => Ok(secs),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "visibility_timeout_set",
                 got: Box::new(other),
             }),
         }
