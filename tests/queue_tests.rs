@@ -2048,3 +2048,38 @@ fn cancel_frees_capacity_and_id_can_be_reused() {
     q.enqueue(task("a")).unwrap();
     assert_eq!(q.len(), 2);
 }
+
+#[test]
+fn visibility_timeout_defaults_to_thirty_seconds() {
+    let q = Queue::new("q");
+    assert_eq!(
+        q.visibility_timeout_secs(),
+        rust_queue::queue::DEFAULT_VISIBILITY_TIMEOUT_SECS
+    );
+    assert_eq!(rust_queue::queue::DEFAULT_VISIBILITY_TIMEOUT_SECS, 30);
+}
+
+#[test]
+fn set_visibility_timeout_accepts_the_full_range() {
+    let mut q = Queue::new("q");
+    q.set_visibility_timeout(1).unwrap();
+    assert_eq!(q.visibility_timeout_secs(), 1);
+    q.set_visibility_timeout(86_400).unwrap();
+    assert_eq!(q.visibility_timeout_secs(), 86_400);
+    q.set_visibility_timeout(300).unwrap();
+    assert_eq!(q.visibility_timeout_secs(), 300);
+}
+
+#[test]
+fn set_visibility_timeout_rejects_zero_and_over_a_day() {
+    let mut q = Queue::new("q");
+    for bad in [0, 86_401, u64::MAX] {
+        let err = q.set_visibility_timeout(bad).unwrap_err();
+        assert!(
+            matches!(err, QueueError::InvalidVisibilityTimeout(_)),
+            "expected InvalidVisibilityTimeout for {bad}, got {err}"
+        );
+    }
+    // A rejected change leaves the previous timeout untouched.
+    assert_eq!(q.visibility_timeout_secs(), 30);
+}
