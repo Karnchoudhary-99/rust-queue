@@ -78,8 +78,28 @@ pub struct Task {
     /// decodable.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Free-form labels for grouping and filtering tasks (see
+    /// [`Queue::list_tasks`](crate::queue::Queue::list_tasks)):
+    /// a team name, a tenant, a job kind — whatever the producer
+    /// uses to find a task again later. Empty by default; at most
+    /// [`MAX_LABELS`] labels, each at most [`MAX_LABEL_LEN`]
+    /// characters, enforced at enqueue time (see
+    /// [`Task::label_error`](Self::label_error)). `#[serde(default)]`
+    /// keeps old journals and snapshots (written before this field
+    /// existed) decodable.
+    #[serde(default)]
+    pub labels: Vec<String>,
     pub created_at: u64,
 }
+
+/// Maximum labels on one task: enough to tag a team, a tenant, a
+/// job kind, and a few more — a task carrying more is a taxonomy,
+/// not a label set.
+pub const MAX_LABELS: usize = 10;
+
+/// Maximum length of one label, in characters: a label is a short
+/// tag, not a sentence.
+pub const MAX_LABEL_LEN: usize = 64;
 
 impl Task {
     pub fn new(
@@ -101,8 +121,57 @@ impl Task {
             retry_policy: RetryPolicy::default(),
             depends_on: Vec::new(),
             idempotency_key: None,
+            labels: Vec::new(),
             created_at: 0,
         }
+    }
+
+    /// Attach labels (see the [`labels`](Self::labels) field).
+    /// Labels are sorted and deduplicated, and empty labels are
+    /// dropped — so the same set in any order, or with repeats,
+    /// always stores identically. The count / length limits are
+    /// enforced at enqueue time, not here: a builder cannot fail,
+    /// and the queue is the authority on what it accepts (see
+    /// [`Task::label_error`](Self::label_error)).
+    pub fn with_labels(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let mut labels: Vec<String> = labels
+            .into_iter()
+            .map(Into::into)
+            .filter(|l| !l.is_empty())
+            .collect();
+        labels.sort();
+        labels.dedup();
+        self.labels = labels;
+        self
+    }
+
+    /// The label problem with this task, if any: more than
+    /// [`MAX_LABELS`] labels, or any label longer than
+    /// [`MAX_LABEL_LEN`] characters. `None` means the labels are
+    /// fine. Enqueue paths call this (see
+    /// [`Queue::validate_tasks`](crate::queue::Queue::validate_tasks));
+    /// an import skips a task with a label problem instead of
+    /// failing the whole restore.
+    pub fn label_error(&self) -> Option<String> {
+        if self.labels.len() > MAX_LABELS {
+            return Some(format!(
+                "task {} has {} labels, max is {MAX_LABELS}",
+                self.id,
+                self.labels.len()
+            ));
+        }
+        if let Some(long) = self
+            .labels
+            .iter()
+            .find(|l| l.chars().count() > MAX_LABEL_LEN)
+        {
+            return Some(format!(
+                "task {} label {long:?} is {} characters, max is {MAX_LABEL_LEN}",
+                self.id,
+                long.chars().count()
+            ));
+        }
+        None
     }
 
     /// Attach an idempotency key (see the
@@ -285,5 +354,48 @@ mod tests {
         .unwrap();
         assert_eq!(t.expires_at, 0);
         assert!(!t.is_expired(u64::MAX));
+    }
+    #[test]
+    fn labels_builder_sorts_dedups_and_drops_empties() {
+        let t = task().with_labels(["zeta", "alpha", "zeta", "", "beta"]);
+        assert_eq!(t.labels, vec!["alpha", "beta", "zeta"]);
+    }
+
+    #[test]
+    fn label_error_none_when_within_bounds() {
+        let t = task().with_labels(["team-a", "tenant-1"]);
+        assert_eq!(t.label_error(), None);
+        let t = task().with_labels((0..10).map(|i| format!("l{i}")));
+        assert_eq!(t.label_error(), None);
+    }
+
+    #[test]
+    fn label_error_too_many_labels() {
+        let t = task().with_labels((0..11).map(|i| format!("l{i}")));
+        let err = t.label_error().expect("11 labels is over the limit");
+        assert!(err.contains("11 labels"), "got {err}");
+    }
+
+    #[test]
+    fn label_error_too_long_label() {
+        let long = "x".repeat(65);
+        let t = task().with_labels(["ok", long.as_str()]);
+        let err = t.label_error().expect("65 chars is over the limit");
+        assert!(err.contains("65 characters"), "got {err}");
+        // Exactly 64 is fine.
+        let t = task().with_labels(["x".repeat(64).as_str()]);
+        assert_eq!(t.label_error(), None);
+    }
+
+    #[test]
+    fn old_json_without_labels_still_decodes() {
+        // Journals/snapshots written before `labels` existed must
+        // keep loading: the field defaults to no labels.
+        let t: Task = serde_json::from_str(
+            r#"{"id":"t1","queue":"q","payload":null,"priority":"Normal","state":"Queued","not_before":0,"attempts":0,"max_attempts":3,"claim_deadline":0,"created_at":0}"#,
+        )
+        .unwrap();
+        assert!(t.labels.is_empty());
+        assert_eq!(t.label_error(), None);
     }
 }

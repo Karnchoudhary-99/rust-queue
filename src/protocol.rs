@@ -151,14 +151,18 @@ pub enum Request {
     GetResult { queue: String, id: String },
     /// List tasks in `queue` for inspection, oldest first. `state`
     /// filters by lifecycle state (`None` = every task, live and
-    /// dead-lettered); `limit`/`offset` paginate (defaults 100/0).
-    /// Answered by [`Response::TaskList`] with the page and the
-    /// filtered `total`. Read-only: an unknown queue lists empty and
-    /// the queue is not created. See `docs/task-listing.md`.
+    /// dead-lettered); `label` filters by one label (`None` = every
+    /// task, whatever its labels); `limit`/`offset` paginate
+    /// (defaults 100/0). Answered by [`Response::TaskList`] with
+    /// the page and the filtered `total`. Read-only: an unknown
+    /// queue lists empty and the queue is not created. See
+    /// `docs/task-listing.md` and `docs/task-labels.md`.
     ListTasks {
         queue: String,
         #[serde(default)]
         state: Option<TaskState>,
+        #[serde(default)]
+        label: Option<String>,
         #[serde(default = "default_list_limit")]
         limit: usize,
         #[serde(default)]
@@ -770,12 +774,14 @@ mod tests {
             Request::ListTasks {
                 queue: "emails".into(),
                 state: Some(TaskState::Queued),
+                label: Some("team-a".to_string()),
                 limit: 10,
                 offset: 0,
             },
             Request::ListTasks {
                 queue: "emails".into(),
                 state: None,
+                label: None,
                 limit: 100,
                 offset: 0,
             },
@@ -950,6 +956,22 @@ mod tests {
                 assert_eq!(max_attempts, 3);
                 assert_eq!(retry_policy, None);
                 assert_eq!(interval_secs, 60);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn list_tasks_label_defaults_to_none_and_parses_when_given() {
+        let req = decode_request(r#"{"op":"list_tasks","queue":"q"}"#).unwrap();
+        match req {
+            Request::ListTasks { label, .. } => assert_eq!(label, None),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        let req = decode_request(r#"{"op":"list_tasks","queue":"q","label":"team-a"}"#).unwrap();
+        match req {
+            Request::ListTasks { label, .. } => {
+                assert_eq!(label.as_deref(), Some("team-a"))
             }
             other => panic!("unexpected variant: {other:?}"),
         }

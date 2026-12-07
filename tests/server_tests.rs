@@ -2135,6 +2135,7 @@ fn list_tasks_over_tcp_filters_and_paginates() {
         client.request(&Request::ListTasks {
             queue: "q".into(),
             state,
+            label: None,
             limit,
             offset,
         })
@@ -2302,6 +2303,7 @@ fn list_and_get_on_unknown_queue_do_not_create_it() {
         server.handle(Request::ListTasks {
             queue: "never-seen".into(),
             state: None,
+            label: None,
             limit: 100,
             offset: 0,
         }),
@@ -2348,6 +2350,7 @@ fn list_tasks_sees_durable_state_after_restart() {
     match server2.handle(Request::ListTasks {
         queue: "jobs".into(),
         state: None,
+        label: None,
         limit: 100,
         offset: 0,
     }) {
@@ -2484,9 +2487,14 @@ fn set_rate_limit_round_trip_and_enqueue_rejected_when_empty() {
     let server = Server::in_memory();
     let addr = start_server(server.clone());
     let mut client = Client::connect(&addr);
+    // 0.1/s, burst 1: the bucket refills a tenth of a token per
+    // second, so the second enqueue — milliseconds later — still
+    // finds it empty even if the two enqueues straddle a second
+    // boundary (the 1/s version flaked exactly that way on CI: a
+    // straddle refilled the whole token).
     let set = client.request(&Request::SetRateLimit {
         queue: "q".into(),
-        rate_limit: RateLimit::new(1.0, 1),
+        rate_limit: RateLimit::new(0.1, 1),
     });
     assert!(matches!(
         set,
@@ -2512,7 +2520,7 @@ fn set_rate_limit_round_trip_and_enqueue_rejected_when_empty() {
     });
     match limited {
         Response::Error { message } => assert!(
-            message.contains("is rate-limited (1/s)"),
+            message.contains("is rate-limited (0.1/s)"),
             "unexpected error: {message}"
         ),
         other => panic!("expected rate-limited error, got {other:?}"),
@@ -3280,6 +3288,57 @@ fn visibility_timeout_claim_many_uses_queue_timeout() {
                 assert!(claimed.claim_deadline >= before + 600);
                 assert!(claimed.claim_deadline <= before + 602);
             }
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+#[test]
+fn list_tasks_label_filter_over_the_wire() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for (id, labels) in [
+        ("a", vec!["team-a", "fast"]),
+        ("b", vec!["team-b"]),
+        ("c", vec!["team-a"]),
+    ] {
+        let mut t = task(id);
+        t.labels = labels.into_iter().map(str::to_string).collect();
+        client.request(&Request::Enqueue {
+            queue: "emails".into(),
+            task: t,
+            delay_secs: 0,
+            ttl_secs: 0,
+        });
+    }
+    // No label: all three.
+    match client.request(&Request::ListTasks {
+        queue: "emails".into(),
+        state: None,
+        label: None,
+        limit: 100,
+        offset: 0,
+    }) {
+        Response::TaskList { tasks, total, .. } => {
+            assert_eq!(total, 3);
+            assert_eq!(tasks.len(), 3);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // Label: only team-a, in enqueue order.
+    match client.request(&Request::ListTasks {
+        queue: "emails".into(),
+        state: None,
+        label: Some("team-a".to_string()),
+        limit: 100,
+        offset: 0,
+    }) {
+        Response::TaskList { tasks, total, .. } => {
+            assert_eq!(total, 2);
+            assert_eq!(
+                tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                vec!["a", "c"]
+            );
         }
         other => panic!("unexpected response: {other:?}"),
     }

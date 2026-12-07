@@ -9,8 +9,10 @@ task's payload and retry state look like.
 ## How it works
 
 - **List.** The wire `list_tasks` op takes `queue`, an optional
-  `state` filter (`Queued` | `Claimed` | `Done` | `Dead`), and
-  `limit` / `offset` for pagination (defaults 100 / 0). It answers
+  `state` filter (`Queued` | `Claimed` | `Done` | `Dead`), an
+  optional `label` filter (one exact label — see
+  [task-labels.md](task-labels.md)), and `limit` / `offset` for
+  pagination (defaults 100 / 0). It answers
   `task_list` with the page of tasks (oldest first — `(created_at,
   id)` order, so pages are stable while the queue is unchanged) and
   `total`, the filtered count before pagination, so a caller can page
@@ -25,8 +27,9 @@ task's payload and retry state look like.
   `Option<Task>`. The store seam has the same two methods
   (`QueueStore::list_tasks` / `get_task`), so library users on either
   backend get the same view.
-- **CLI.** `rq tasks [state] [--limit n] [--offset n]` lists tasks
-  oldest first with state, priority, attempts, and payload;
+- **CLI.** `rq tasks [state] [--limit n] [--offset n] [--label x]`
+  lists tasks oldest first with state, priority, labels, attempts,
+  and payload;
   `rq inspect <id>` prints one task as pretty JSON. Both work on the
   in-memory demo and on `--data-dir` durable queues.
 

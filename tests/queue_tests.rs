@@ -1224,7 +1224,7 @@ fn list_tasks_returns_all_oldest_first() {
     q.enqueue(a).unwrap();
     q.enqueue(b).unwrap();
     q.enqueue(c).unwrap();
-    let (page, total) = q.list_tasks(None, 10, 0);
+    let (page, total) = q.list_tasks(None, None, 10, 0);
     assert_eq!(total, 3);
     assert_eq!(
         page.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
@@ -1243,19 +1243,19 @@ fn list_tasks_filters_by_state() {
     q.enqueue(claimed).unwrap();
     q.claim(100, 30).unwrap();
     dead_lettered(&mut q, "dead", 1);
-    let (_, total) = q.list_tasks(None, 10, 0);
+    let (_, total) = q.list_tasks(None, None, 10, 0);
     assert_eq!(total, 3);
-    let (page, total) = q.list_tasks(Some(TaskState::Queued), 10, 0);
+    let (page, total) = q.list_tasks(Some(TaskState::Queued), None, 10, 0);
     assert_eq!(total, 1);
     assert_eq!(page[0].id, "queued");
-    let (page, total) = q.list_tasks(Some(TaskState::Claimed), 10, 0);
+    let (page, total) = q.list_tasks(Some(TaskState::Claimed), None, 10, 0);
     assert_eq!(total, 1);
     assert_eq!(page[0].id, "claimed");
-    let (page, total) = q.list_tasks(Some(TaskState::Dead), 10, 0);
+    let (page, total) = q.list_tasks(Some(TaskState::Dead), None, 10, 0);
     assert_eq!(total, 1);
     assert_eq!(page[0].id, "dead");
     // Acked tasks leave the queue, so a Done filter never matches.
-    let (_, total) = q.list_tasks(Some(TaskState::Done), 10, 0);
+    let (_, total) = q.list_tasks(Some(TaskState::Done), None, 10, 0);
     assert_eq!(total, 0);
 }
 
@@ -1267,21 +1267,21 @@ fn list_tasks_paginates() {
         t.created_at = 10 + i as u64;
         q.enqueue(t).unwrap();
     }
-    let (page, total) = q.list_tasks(None, 2, 0);
+    let (page, total) = q.list_tasks(None, None, 2, 0);
     assert_eq!(total, 5);
     assert_eq!(page.len(), 2);
     assert_eq!(page[0].id, "t0");
     assert_eq!(page[1].id, "t1");
-    let (page, total) = q.list_tasks(None, 2, 2);
+    let (page, total) = q.list_tasks(None, None, 2, 2);
     assert_eq!(total, 5);
     assert_eq!(
         page.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
         vec!["t2", "t3"]
     );
-    let (page, _) = q.list_tasks(None, 2, 4);
+    let (page, _) = q.list_tasks(None, None, 2, 4);
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, "t4");
-    let (page, total) = q.list_tasks(None, 2, 5);
+    let (page, total) = q.list_tasks(None, None, 2, 5);
     assert_eq!(total, 5);
     assert!(page.is_empty());
 }
@@ -2083,4 +2083,98 @@ fn set_visibility_timeout_rejects_zero_and_over_a_day() {
     }
     // A rejected change leaves the previous timeout untouched.
     assert_eq!(q.visibility_timeout_secs(), 30);
+}
+
+#[test]
+fn enqueue_rejects_invalid_labels() {
+    let mut q = Queue::new("q");
+    let too_many =
+        Task::new("a", "q", serde_json::json!({})).with_labels((0..11).map(|i| format!("l{i}")));
+    assert!(matches!(
+        q.enqueue(too_many),
+        Err(QueueError::InvalidLabels(_))
+    ));
+    let too_long =
+        Task::new("b", "q", serde_json::json!({})).with_labels(["x".repeat(65).as_str()]);
+    assert!(matches!(
+        q.enqueue(too_long),
+        Err(QueueError::InvalidLabels(_))
+    ));
+    // Nothing landed, and a valid labelled task still enqueues.
+    assert!(q.is_empty());
+    q.enqueue(Task::new("c", "q", serde_json::json!({})).with_labels(["team-a", "fast"]))
+        .unwrap();
+    assert_eq!(q.len(), 1);
+    assert_eq!(
+        q.get("c").unwrap().labels,
+        vec!["fast".to_string(), "team-a".to_string()]
+    );
+}
+
+#[test]
+fn enqueue_many_rejects_the_whole_batch_on_bad_labels() {
+    let mut q = Queue::new("q");
+    let bad = Task::new("bad", "q", serde_json::json!({})).with_labels(["x".repeat(65).as_str()]);
+    let err = q.enqueue_many(vec![task("a"), bad]).unwrap_err();
+    assert!(matches!(err, QueueError::InvalidLabels(_)));
+    assert!(q.is_empty());
+}
+
+#[test]
+fn import_skips_invalid_labels_and_lands_the_rest() {
+    let mut q = Queue::new("q");
+    let good = Task::new("good", "q", serde_json::json!({})).with_labels(["team-a"]);
+    let bad =
+        Task::new("bad", "q", serde_json::json!({})).with_labels((0..11).map(|i| format!("l{i}")));
+    let outcome = q.import_tasks(vec![good, bad], 100);
+    assert_eq!(outcome.imported, vec!["good".to_string()]);
+    assert_eq!(outcome.skipped.len(), 1);
+    assert_eq!(outcome.skipped[0].0, "bad");
+    assert!(
+        outcome.skipped[0].1.contains("labels"),
+        "got {:?}",
+        outcome.skipped
+    );
+    assert_eq!(q.len(), 1);
+}
+
+#[test]
+fn list_tasks_filters_by_label() {
+    let mut q = Queue::new("q");
+    q.enqueue(Task::new("a", "q", serde_json::json!({})).with_labels(["team-a", "fast"]))
+        .unwrap();
+    q.enqueue(Task::new("b", "q", serde_json::json!({})).with_labels(["team-b"]))
+        .unwrap();
+    q.enqueue(Task::new("c", "q", serde_json::json!({})).with_labels(["team-a"]))
+        .unwrap();
+    q.enqueue(Task::new("d", "q", serde_json::json!({})))
+        .unwrap();
+    // No label filter: everything.
+    let (page, total) = q.list_tasks(None, None, 10, 0);
+    assert_eq!(total, 4);
+    assert_eq!(page.len(), 4);
+    // Label filter: only the matching tasks, oldest first.
+    let (page, total) = q.list_tasks(None, Some("team-a"), 10, 0);
+    assert_eq!(total, 2);
+    assert_eq!(
+        page.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec!["a", "c"]
+    );
+    // Label + state compose: claimed tasks with the label.
+    let claimed = q.claim(100, 30).unwrap();
+    assert_eq!(claimed.task.id, "a");
+    let (page, total) = q.list_tasks(Some(TaskState::Claimed), Some("team-a"), 10, 0);
+    assert_eq!(total, 1);
+    assert_eq!(page[0].id, "a");
+    let (_, total) = q.list_tasks(Some(TaskState::Queued), Some("team-a"), 10, 0);
+    assert_eq!(total, 1);
+    // An unknown label lists empty, and pagination applies after
+    // the filter, so the total is the filtered count.
+    let (page, total) = q.list_tasks(None, Some("nope"), 10, 0);
+    assert_eq!(total, 0);
+    assert!(page.is_empty());
+    let (page, total) = q.list_tasks(None, Some("team-a"), 1, 1);
+    assert_eq!(total, 2);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, "c");
 }

@@ -16,7 +16,7 @@ rq-server --data-dir ./data --admin-addr 127.0.0.1:7879
 |---|---|---|
 | `POST /queues/<name>/tasks` | task JSON (below) | 201 `{"queue","id","duplicate":false}` |
 | `POST /queues/<name>/tasks/batch` | `{"tasks":[…],"delay_secs":0,"ttl_secs":0}` | 201 `{"queue","ids":[…]}` |
-| `GET /queues/<name>/tasks?state=&limit=&offset=` | — | 200 `{"queue","tasks":[…],"total":N}` |
+| `GET /queues/<name>/tasks?state=&label=&limit=&offset=` | — | 200 `{"queue","tasks":[…],"total":N}` |
 | `GET /queues/<name>/tasks/<id>` | — | 200 task JSON, or 404 |
 | `POST /queues/<name>/claim` | `{"visibility_timeout_secs":30,"wait_secs":0}` (both optional; an omitted `visibility_timeout_secs` uses the queue's configured timeout — see [visibility-timeout.md](visibility-timeout.md)) | 200 `{"queue","task":… or null}` |
 | `POST /queues/<name>/tasks/<id>/ack` | optional `{"result": …}` | 200 `{"queue","id","result_stored":bool}` |

@@ -34,6 +34,8 @@ pub enum QueueError {
     InvalidRateLimit(String),
     #[error("invalid aging config: {0}")]
     InvalidAging(String),
+    #[error("invalid labels: {0}")]
+    InvalidLabels(String),
     #[error("invalid claim extension: {0}")]
     InvalidExtension(String),
     #[error("invalid visibility timeout: {0}")]
@@ -505,6 +507,11 @@ impl Queue {
         for task in tasks {
             if self.tasks.contains_key(&task.id) || !seen.insert(task.id.clone()) {
                 return Err(QueueError::Duplicate(task.id.clone(), self.name.clone()));
+            }
+        }
+        for task in tasks {
+            if let Some(reason) = task.label_error() {
+                return Err(QueueError::InvalidLabels(reason));
             }
         }
         for task in tasks {
@@ -1079,16 +1086,18 @@ impl Queue {
 
     /// List tasks for inspection, oldest first. `state` filters by
     /// lifecycle state (`None` = every task, live and
-    /// dead-lettered); `limit`/`offset` paginate the filtered list.
-    /// Returns `(page, total)`: the page of tasks and the filtered
-    /// count before pagination, so callers can page through a big
-    /// queue. A `Done` filter always finds nothing: acked tasks leave
-    /// the queue (see [`Queue::result`] for finished tasks).
-    /// Ordering is deterministic — `(created_at, id)` — so pages are
-    /// stable while the queue is unchanged.
+    /// dead-lettered); `label` filters by one label (`None` = every
+    /// task, whatever its labels); `limit`/`offset` paginate the
+    /// filtered list. Returns `(page, total)`: the page of tasks
+    /// and the filtered count before pagination, so callers can page
+    /// through a big queue. A `Done` filter always finds nothing:
+    /// acked tasks leave the queue (see [`Queue::result`] for
+    /// finished tasks). Ordering is deterministic — `(created_at,
+    /// id)` — so pages are stable while the queue is unchanged.
     pub fn list_tasks(
         &self,
         state: Option<TaskState>,
+        label: Option<&str>,
         limit: usize,
         offset: usize,
     ) -> (Vec<Task>, usize) {
@@ -1097,6 +1106,7 @@ impl Queue {
             .values()
             .chain(self.dead.iter())
             .filter(|t| state.is_none_or(|s| t.state == s))
+            .filter(|t| label.is_none_or(|l| t.labels.iter().any(|x| x == l)))
             .collect();
         all.sort_by_key(|t| (t.created_at, t.id.clone()));
         let total = all.len();
@@ -1124,7 +1134,7 @@ impl Queue {
     /// so it must not survive a restore. Acked tasks export
     /// nothing: they have left the queue (see [`Queue::result`]).
     pub fn dump(&self) -> Vec<Task> {
-        self.list_tasks(None, usize::MAX, 0).0
+        self.list_tasks(None, None, usize::MAX, 0).0
     }
 
     /// Restore tasks previously exported by [`Queue::dump`] (or
@@ -1141,6 +1151,9 @@ impl Queue {
     ///   is skipped: the queue already has that work;
     /// - an expired task (`expires_at` already passed) is skipped:
     ///   it could never be claimed again anyway;
+    /// - a task with invalid labels (more than [`MAX_LABELS`](crate::task::MAX_LABELS),
+    ///   or a label longer than [`MAX_LABEL_LEN`](crate::task::MAX_LABEL_LEN)) is skipped:
+    ///   the queue would reject it on enqueue too;
     /// - a task in state `Done` is skipped: finished work is not a
     ///   task, and re-running it would be a surprise;
     /// - a task whose dependency is unknown — not in the queue and
@@ -1189,6 +1202,10 @@ impl Queue {
             }
             if task.is_expired(now) {
                 skipped.push((id, "task is expired".to_string()));
+                continue;
+            }
+            if let Some(reason) = task.label_error() {
+                skipped.push((id, reason));
                 continue;
             }
             if self.tasks.contains_key(&id)
