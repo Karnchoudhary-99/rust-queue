@@ -10,6 +10,9 @@
 //! rq --data-dir ./data dead   # list dead-lettered tasks
 //! rq --data-dir ./data requeue <id>  # requeue a dead task (fresh attempts)
 //! rq --data-dir ./data discard <id>  # drop one dead task permanently
+//! rq --data-dir ./data cancel <id>   # cancel a queued task permanently
+//!                                    # (it never runs; a claimed task
+//!                                    # cannot be cancelled)
 //! rq --data-dir ./data purge-dead    # drop all dead-lettered tasks
 //! rq --data-dir ./data purge         # drop every task in the queue
 //! rq --data-dir ./data expire       # drop tasks whose TTL has passed
@@ -50,6 +53,9 @@
 //! rq reprioritize                    # in-memory demo: a Normal task bumped
 //!                                    # to Critical jumps the queue — and a
 //!                                    # claimed task cannot move
+//! rq cancel-demo                     # in-memory demo: a queued task is
+//!                                    # cancelled and never runs — and a
+//!                                    # claimed task cannot be cancelled
 //! rq chain                           # in-memory demo: extract -> transform -> load
 //! rq retry exponential:5:2:300       # in-memory demo: fail one task repeatedly,
 //!                                    # printing the growing retry delay
@@ -193,6 +199,13 @@ fn run() -> Result<(), String> {
     // claimed first — plus the guard: a claimed task cannot move.
     if command.as_deref() == Some("reprioritize") {
         return reprioritize_demo(now);
+    }
+
+    // The cancel demo runs on a fresh in-memory queue: three tasks,
+    // the middle one cancelled before any claim — plus the guard: a
+    // claimed task cannot be cancelled.
+    if command.as_deref() == Some("cancel-demo") {
+        return cancel_demo(now);
     }
 
     // The concurrent-worker demo runs against a real server on an
@@ -442,6 +455,17 @@ fn run_admin(
             let id = arg.ok_or("discard needs a task id")?;
             let task = store.discard_dead(id).map_err(|e| e.to_string())?;
             println!("discarded dead task {}", task.id);
+            Ok(())
+        }
+        "cancel" => {
+            // `rq cancel <id>` withdraws a queued task permanently:
+            // it never runs. A claimed task cannot be cancelled (its
+            // worker holds the lease); a dead task is discarded with
+            // `discard` instead. In durable mode the cancellation is
+            // journaled, so it survives restarts.
+            let id = arg.ok_or("cancel needs a task id")?;
+            let task = store.cancel(id).map_err(|e| e.to_string())?;
+            println!("cancelled task {}", task.id);
             Ok(())
         }
         "purge-dead" => {
@@ -805,6 +829,33 @@ fn reprioritize_demo(now: u64) -> Result<(), String> {
         "next claim is {} (FIFO among the remaining Normals)",
         claimed.task.id
     );
+    Ok(())
+}
+
+fn cancel_demo(now: u64) -> Result<(), String> {
+    let mut q = Queue::new("cancel-demo");
+    for (i, job) in ["alpha", "beta", "gamma"].iter().enumerate() {
+        q.enqueue(Task::new(
+            format!("task-{i}"),
+            "cancel-demo",
+            serde_json::json!({"job": job}),
+        ))
+        .map_err(|e| e.to_string())?;
+    }
+    println!("queued task-0, task-1, task-2");
+    let cancelled = q.cancel("task-1").map_err(|e| e.to_string())?;
+    println!("cancelled {} (it never runs)", cancelled.id);
+    let claimed = q.claim(now, 30).expect("task claimable");
+    println!("claimed {} first", claimed.task.id);
+    // A claimed task cannot be cancelled: its worker holds the
+    // lease, and withdrawing it would strand the work.
+    match q.cancel(&claimed.task.id) {
+        Ok(_) => println!("{} cancelled (unexpected)", claimed.task.id),
+        Err(e) => println!("{} cannot be cancelled while claimed: {e}", claimed.task.id),
+    }
+    q.ack(&claimed.task.id).map_err(|e| e.to_string())?;
+    let claimed = q.claim(now, 30).expect("task claimable");
+    println!("next claim is {} (task-1 never appears)", claimed.task.id);
     Ok(())
 }
 
