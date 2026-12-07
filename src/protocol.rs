@@ -314,6 +314,17 @@ pub enum Request {
     /// drain timeout elapses). Answered by
     /// [`Response::ShuttingDown`]. See `docs/graceful-shutdown.md`.
     Shutdown,
+    /// Authenticate this connection with the server's shared secret
+    /// (see `docs/auth.md`). Answered by
+    /// [`Response::Authenticated`] when the token matches — or when
+    /// the server has no token configured, in which case any token
+    /// (including an empty one) authenticates. A wrong token on a
+    /// protected server answers an error, and the connection is
+    /// closed. On a protected server this must be the first request
+    /// on the connection: anything else is rejected and the
+    /// connection closed. The typed client sends this for you
+    /// ([`Client::connect_auth`](crate::client::Client::connect_auth)).
+    Authenticate { token: String },
 }
 
 fn default_max_attempts() -> u32 {
@@ -590,6 +601,10 @@ pub enum Response {
         live: usize,
         dead: usize,
     },
+    /// A connection authenticated successfully (see
+    /// [`Request::Authenticate`]). The connection may now send any
+    /// other request.
+    Authenticated,
     Error {
         message: String,
     },
@@ -785,6 +800,9 @@ mod tests {
                 paused: false,
             },
             Request::Shutdown,
+            Request::Authenticate {
+                token: "hunter2".into(),
+            },
         ];
         for req in requests {
             let line = encode_request(&req);
@@ -1066,6 +1084,7 @@ mod tests {
                 live: 3,
                 dead: 2,
             },
+            Response::Authenticated,
             Response::Error {
                 message: "boom".into(),
             },
