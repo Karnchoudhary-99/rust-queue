@@ -36,6 +36,8 @@ pub enum QueueError {
     InvalidAging(String),
     #[error("invalid claim extension: {0}")]
     InvalidExtension(String),
+    #[error("invalid visibility timeout: {0}")]
+    InvalidVisibilityTimeout(String),
 }
 
 impl From<QueueError> for String {
@@ -58,6 +60,18 @@ pub enum EnqueueOutcome {
 /// a lease longer than this is holding a task, not processing one —
 /// split the work or raise `max_attempts` instead.
 pub const MAX_CLAIM_EXTENSION_SECS: u64 = 86_400;
+
+/// Default visibility timeout (seconds) for a claimed task: the
+/// claim expires and the task becomes claimable again after this
+/// long when the queue has no per-queue timeout configured (see
+/// [`Queue::set_visibility_timeout`]).
+pub const DEFAULT_VISIBILITY_TIMEOUT_SECS: u64 = 30;
+
+/// Bounds for a per-queue visibility timeout: 1 second (a worker
+/// that cannot finish in a second should not claim) to 24 hours
+/// (a claim longer than a day is a stuck worker, not a lease).
+pub const MIN_VISIBILITY_TIMEOUT_SECS: u64 = 1;
+pub const MAX_VISIBILITY_TIMEOUT_SECS: u64 = 86_400;
 
 /// `(id, message)` pairs for the ids a batch operation failed on —
 /// the id and the server's reason (`task t1 not found`, `task t1 is
@@ -129,6 +143,11 @@ pub struct Queue {
     /// submitting, workers just get nothing new until the queue is
     /// resumed. See [`Queue::set_paused`].
     paused: bool,
+    /// Visibility timeout (seconds) applied to claims that do not
+    /// carry an explicit per-call timeout (see
+    /// [`Queue::set_visibility_timeout`]). Defaults to
+    /// [`DEFAULT_VISIBILITY_TIMEOUT_SECS`].
+    visibility_timeout_secs: u64,
     /// Claim start times (epoch seconds) for currently claimed
     /// tasks, by id — the start of the processing-time sample an
     /// ack records (see [`Queue::stats`]). A task claimed before a
@@ -167,6 +186,7 @@ impl Queue {
             rate_limit: None,
             limiter: RateLimiter::new(),
             paused: false,
+            visibility_timeout_secs: DEFAULT_VISIBILITY_TIMEOUT_SECS,
             claimed_at: HashMap::new(),
             total_enqueued: 0,
             total_claimed: 0,
@@ -306,6 +326,34 @@ impl Queue {
     /// so a restart replays the same paused state.
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+    }
+
+    /// The visibility timeout (seconds) applied to claims that do
+    /// not carry an explicit per-call timeout.
+    pub fn visibility_timeout_secs(&self) -> u64 {
+        self.visibility_timeout_secs
+    }
+
+    /// Set the visibility timeout (seconds) for claims that do not
+    /// carry an explicit per-call timeout. A worker that neither
+    /// acks nor extends within the timeout loses the claim and the
+    /// task becomes claimable again, so the timeout should exceed
+    /// the slowest expected task. Valid range is 1 s to 24 h
+    /// ([`MAX_VISIBILITY_TIMEOUT_SECS`]); anything else is
+    /// rejected, so a typo cannot silently strand work for days.
+    /// Changing the timeout affects only future claims — a task
+    /// already claimed keeps the deadline it was claimed with.
+    /// Callers that persist the queue should journal the change
+    /// (see [`Record::VisibilityTimeoutSet`](crate::persist::Record::VisibilityTimeoutSet))
+    /// so a restart replays the same timeout.
+    pub fn set_visibility_timeout(&mut self, secs: u64) -> Result<(), QueueError> {
+        if !(MIN_VISIBILITY_TIMEOUT_SECS..=MAX_VISIBILITY_TIMEOUT_SECS).contains(&secs) {
+            return Err(QueueError::InvalidVisibilityTimeout(format!(
+                "visibility_timeout_secs must be {MIN_VISIBILITY_TIMEOUT_SECS}..={MAX_VISIBILITY_TIMEOUT_SECS}, got {secs}"
+            )));
+        }
+        self.visibility_timeout_secs = secs;
+        Ok(())
     }
 
     /// Set (or clear, with `None`) the live-task cap. The cap counts
@@ -1411,6 +1459,9 @@ impl Queue {
             rate_limit: snap.rate_limit,
             limiter,
             paused: snap.paused,
+            // Until the snapshot carries the timeout (persist
+            // commit), a restored queue starts on the default.
+            visibility_timeout_secs: DEFAULT_VISIBILITY_TIMEOUT_SECS,
             // A restored queue starts with fresh stats: the
             // snapshot carries no counters or claim starts, so the
             // totals count what happens after the restore, and a
