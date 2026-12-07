@@ -76,6 +76,7 @@ fn op_name(req: &Request) -> &'static str {
         Request::ListDead { .. } => "list_dead",
         Request::RequeueDead { .. } => "requeue_dead",
         Request::DiscardDead { .. } => "discard_dead",
+        Request::Cancel { .. } => "cancel",
         Request::PurgeDead { .. } => "purge_dead",
         Request::PurgeQueue { .. } => "purge_queue",
         Request::SetMaxDepth { .. } => "set_max_depth",
@@ -535,6 +536,7 @@ impl Server {
             }
             ("set_paused", Response::PausedSet { .. }) => self.metrics.inc_pause_changes(),
             ("set_priority", Response::PrioritySet { .. }) => self.metrics.inc_priority_changes(),
+            ("cancel", Response::Cancelled { .. }) => self.metrics.inc_cancelled(),
             _ => {}
         }
     }
@@ -1242,6 +1244,22 @@ impl Server {
                     message: e.to_string(),
                 },
             },
+            Request::Cancel { queue, id } => {
+                // A removal, not new work: it stays available while
+                // draining, like the dead-letter ops — a producer
+                // withdrawing work mid-shutdown must not be stuck.
+                match self.store(&mut stores, &queue) {
+                    Ok(store) => match store.cancel(&id) {
+                        Ok(task) => Response::Cancelled { queue, id: task.id },
+                        Err(e) => Response::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
             Request::PurgeDead { queue } => match self.store(&mut stores, &queue) {
                 Ok(store) => match store.purge_dead() {
                     Ok(count) => Response::DeadPurged { queue, count },

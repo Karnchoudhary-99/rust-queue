@@ -43,6 +43,9 @@ pub struct Metrics {
     /// Task reprioritizations granted (see
     /// [`Queue::set_priority`](crate::queue::Queue::set_priority)).
     priority_changes: AtomicU64,
+    /// Tasks cancelled (see
+    /// [`Queue::cancel`](crate::queue::Queue::cancel)).
+    cancelled: AtomicU64,
     /// Long-poll claims that waited and were served a task (see
     /// `docs/long-polling.md`).
     long_poll_served: AtomicU64,
@@ -142,6 +145,10 @@ impl Metrics {
     pub fn inc_priority_changes(&self) {
         self.priority_changes.fetch_add(1, Ordering::Relaxed);
     }
+    /// A task cancellation granted.
+    pub fn inc_cancelled(&self) {
+        self.cancelled.fetch_add(1, Ordering::Relaxed);
+    }
     /// A long-poll claim that waited and was served a task.
     pub fn inc_long_poll_served(&self) {
         self.long_poll_served.fetch_add(1, Ordering::Relaxed);
@@ -195,6 +202,7 @@ impl Metrics {
             claims_extended: self.claims_extended.load(Ordering::Relaxed),
             pause_changes: self.pause_changes.load(Ordering::Relaxed),
             priority_changes: self.priority_changes.load(Ordering::Relaxed),
+            cancelled: self.cancelled.load(Ordering::Relaxed),
             long_poll_served: self.long_poll_served.load(Ordering::Relaxed),
             long_poll_timeouts: self.long_poll_timeouts.load(Ordering::Relaxed),
             imported: self.imported.load(Ordering::Relaxed),
@@ -240,6 +248,8 @@ pub struct MetricsSnapshot {
     pub pause_changes: u64,
     /// Task reprioritizations granted.
     pub priority_changes: u64,
+    /// Tasks cancelled.
+    pub cancelled: u64,
     /// Long-poll claims that waited and were served a task.
     pub long_poll_served: u64,
     /// Long-poll claims that waited the full `wait_secs` and got
@@ -333,6 +343,11 @@ impl MetricsSnapshot {
                 "rust_queue_priority_changes_total",
                 self.priority_changes,
                 "Task reprioritizations granted.",
+            ),
+            (
+                "rust_queue_cancelled_total",
+                self.cancelled,
+                "Tasks cancelled.",
             ),
             (
                 "rust_queue_long_poll_served_total",
@@ -499,6 +514,18 @@ mod tests {
         assert!(m
             .render_prometheus()
             .contains("rust_queue_priority_changes_total 1\n"));
+    }
+
+    #[test]
+    fn cancelled_counter_renders() {
+        let m = Metrics::new();
+        m.inc_cancelled();
+        m.inc_cancelled();
+        let snap = m.snapshot();
+        assert_eq!(snap.cancelled, 2);
+        assert!(m
+            .render_prometheus()
+            .contains("rust_queue_cancelled_total 2\n"));
     }
 
     #[test]
