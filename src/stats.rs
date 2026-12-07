@@ -110,6 +110,11 @@ pub struct QueueStats {
     /// Tasks dropped by the expiry sweep since this process loaded
     /// the queue. Resets on restart.
     pub total_expired: u64,
+    /// Tasks cancelled since this process loaded the queue (see
+    /// [`Queue::cancel`](crate::queue::Queue::cancel)). Resets on
+    /// restart.
+    #[serde(default)]
+    pub total_cancelled: u64,
     /// Wait distribution: created to first claim, in seconds.
     pub wait: TimingStats,
     /// Processing distribution: claim start to ack, in seconds.
@@ -154,6 +159,7 @@ impl QueueStats {
             total_failed: 0,
             total_dead_lettered: 0,
             total_expired: 0,
+            total_cancelled: 0,
             wait: TimingStats::default(),
             processing: TimingStats::default(),
             oldest_queued_age_secs: None,

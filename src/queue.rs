@@ -146,6 +146,7 @@ pub struct Queue {
     total_failed: u64,
     total_dead_lettered: u64,
     total_expired: u64,
+    total_cancelled: u64,
     /// Wait-time samples (created to first claim) and processing
     /// samples (claim start to ack), in whole seconds. Recorded by
     /// [`Queue::claim`] and [`Queue::ack_with_result`].
@@ -173,6 +174,7 @@ impl Queue {
             total_failed: 0,
             total_dead_lettered: 0,
             total_expired: 0,
+            total_cancelled: 0,
             wait_stats: TimingStats::default(),
             processing_stats: TimingStats::default(),
         }
@@ -404,6 +406,7 @@ impl Queue {
             total_failed: self.total_failed,
             total_dead_lettered: self.total_dead_lettered,
             total_expired: self.total_expired,
+            total_cancelled: self.total_cancelled,
             wait: self.wait_stats,
             processing: self.processing_stats,
             oldest_queued_age_secs,
@@ -737,6 +740,32 @@ impl Queue {
         let old = task.priority;
         task.priority = priority;
         Ok(old)
+    }
+
+    /// Cancel a queued task: remove it from the queue permanently
+    /// and return it. Only a task that is still `Queued` can be
+    /// cancelled — a delayed task counts (it was never claimed), a
+    /// task waiting on dependencies counts too. A claimed task is
+    /// already being worked on, so it is rejected with
+    /// [`QueueError::NotQueued`]; a dead-lettered, acked, or unknown
+    /// id is [`QueueError::NotFound`] (dead tasks have their own
+    /// removal, [`Queue::discard_dead`]). Cancellation is final: the
+    /// task never runs, and nothing about it is kept — unlike an
+    /// ack, no result is stored. The lifetime counter
+    /// [`QueueStats::total_cancelled`](crate::stats::QueueStats::total_cancelled)
+    /// counts it, so an operator can see how often producers
+    /// withdraw work.
+    pub fn cancel(&mut self, id: &str) -> Result<Task, QueueError> {
+        let task = self
+            .tasks
+            .get(id)
+            .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        if task.state != TaskState::Queued {
+            return Err(QueueError::NotQueued(id.into()));
+        }
+        let task = self.tasks.remove(id).expect("task was just found");
+        self.total_cancelled += 1;
+        Ok(task)
     }
 
     /// The task [`claim`](Self::claim) would pick right now, without
@@ -1394,6 +1423,7 @@ impl Queue {
             total_failed: 0,
             total_dead_lettered: 0,
             total_expired: 0,
+            total_cancelled: 0,
             wait_stats: TimingStats::default(),
             processing_stats: TimingStats::default(),
         }
