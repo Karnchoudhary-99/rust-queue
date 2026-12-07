@@ -19,6 +19,7 @@ durable mode a queue is a directory.
 | `op` | Fields | Meaning |
 | --- | --- | --- |
 | `ping` | — | Liveness check. |
+| `authenticate` | `token` | Authenticate this connection with the server's shared secret. On a protected server this must be the first request on the connection: anything else is rejected and the connection closed; a wrong token is answered with an error and the connection closed. Answers `authenticated`. On a server with no token configured, any token authenticates. See [auth.md](auth.md). |
 | `enqueue` | `queue`, `task`, `delay_secs` (default 0), `ttl_secs` (default 0) | Enqueue `task` in `queue`. The server overwrites the task's `queue` field with the request's queue, and stamps `created_at` with the current time when the client left it at 0. Duplicate ids are rejected. A non-zero `delay_secs` sets `not_before = now + delay_secs`, so the task is unclaimable until then (see [scheduled-jobs.md](scheduled-jobs.md)). A non-zero `ttl_secs` sets `expires_at = now + ttl_secs`, after which the task is dropped by the expiry sweep (see [task-ttl.md](task-ttl.md)). When the task carries an `idempotency_key` that already exists in the queue, nothing new is stored and the answer is the original task's id with `duplicate: true` (see [idempotency.md](idempotency.md)). |
 | `enqueue_many` | `queue`, `tasks`, `delay_secs` (default 0), `ttl_secs` (default 0) | Enqueue several tasks atomically (all or none — a duplicate id anywhere rejects the whole batch). `delay_secs` / `ttl_secs` apply to every task. Answers `enqueued_many` with the ids in batch order. See [task-ttl.md](task-ttl.md). |
 | `import` | `queue`, `tasks` (array) | Restore tasks previously exported by `dump` (or built the same way) into `queue`, creating it if needed. Unlike `enqueue_many` the batch is *not* atomic: each task is judged on its own — duplicates, expired tasks, `Done` tasks, unknown dependencies, dependency cycles, and over-cap live tasks are skipped with a reason, and the answer is `imported` with the ids that landed and the ids skipped with a reason. A task whose `created_at` is 0 is stamped with the server's current time. In durable mode the landing set is journaled as one `Imported` record and survives restarts and checkpoints. New work, so it is rejected while the server is draining. See [dump-restore.md](dump-restore.md). |
@@ -107,9 +108,12 @@ queued task is still claimable afterwards.
 
 ## Honest limitations
 
-- **No authentication, no TLS.** The server binds `127.0.0.1` by
-  default and trusts every client that can connect. Do not expose it
-  to an untrusted network.
+- **No TLS.** The server binds `127.0.0.1` by default. Authentication
+  exists — a shared-secret token (`rq-server --auth-token …`, see
+  [auth.md](auth.md)) guards every wire connection and every admin
+  request — but the token travels in cleartext, so do not expose the
+  server to an untrusted network without a TLS-terminating proxy in
+  front of it.
 - **One global lock.** All queues share a single `Mutex`, locked for
   the duration of one request. Concurrent clients are correct, but
   requests never run in parallel; throughput is bounded by that lock

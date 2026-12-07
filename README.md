@@ -240,6 +240,23 @@ The roadmap is complete; the pace rule holds the public flip until
   `queued: N tasks` seeding line went to stdout and broke the
   redirected JSON — it now goes to stderr for `dump`). See
   [docs/dump-restore.md](docs/dump-restore.md).
+- [x] Shared-secret authentication (2026-12-07): one token guards a
+  server — `rq-server --auth-token <token>` (or `RQ_AUTH_TOKEN`).
+  Every wire connection must authenticate first (`authenticate` op,
+  before any other request; a wrong token gets one try per
+  connection, then it is closed), and every admin HTTP request must
+  carry `Authorization: Bearer <token>` (including `/healthz` and
+  `/metrics`). No token set means no auth — existing clients keep
+  working unchanged. `Client::connect_auth` / `Client::authenticate`
+  on the typed client; `WorkerConfig.auth_token` /
+  `rq-worker --auth-token` (or `RQ_TOKEN`) for workers, including
+  the heartbeat thread's own connection. Token comparison is
+  constant-time in content; failures count as
+  `rust_queue_auth_failures_total`. The token is never logged and
+  never written to the journal. TLS is still absent — the token
+  travels in cleartext, so localhost + a TLS proxy for anything
+  beyond the box. `rq auth` demos the three outcomes. See
+  [docs/auth.md](docs/auth.md).
 
 ## Quick start
 
