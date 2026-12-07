@@ -71,6 +71,8 @@ Counters (all `rust_queue_*_total`):
 | `imported` | Tasks restored by a dump import (`rust_queue_imported_total`). Counts tasks, not import calls — one import of 50 tasks adds 50. See [dump-restore.md](dump-restore.md). |
 | `import_skipped` | Tasks skipped by a dump import (`rust_queue_import_skipped_total`). Counts tasks, not import calls, like `imported`. See [dump-restore.md](dump-restore.md). |
 | `auth_failures` | Authentication failures (`rust_queue_auth_failures_total`): wrong tokens on the wire, requests on an unauthenticated connection, bad or missing `Authorization` headers on the admin port. A spike is someone guessing — alert on it. See [auth.md](auth.md). |
+| `tls_handshakes` | TLS handshakes completed (`rust_queue_tls_handshakes_total`). See [tls.md](tls.md). |
+| `tls_handshake_failures` | TLS handshakes that failed before any request was served (`rust_queue_tls_handshake_failures_total`): plain client, wrong CA, expired cert. A spike is a misconfigured client — or a probe. See [tls.md](tls.md). |
 | `errors` | Requests answered with an `error` response. |
 
 Gauges, one set per loaded queue: `rust_queue_queued`,

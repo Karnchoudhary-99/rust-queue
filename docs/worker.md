@@ -92,6 +92,12 @@ println!("acked={} failed={} dead={}", stats.acked, stats.failed, stats.dead);
   connection — against a server started with
   `rq-server --auth-token …`. Connect the main client with
   `Client::connect_auth`. See [auth.md](auth.md).
+- TLS servers: `WorkerConfig.tls` (`--tls-ca` on the CLI, plus
+  `--tls-server-name` when the certificate is not for `localhost`)
+  connects the worker — and its heartbeat thread — over TLS to a
+  server started with `rq-server --tls-cert … --tls-key …`.
+  Connect the main client with `Client::connect_tls`. See
+  [tls.md](tls.md).
 
 ## `rq-worker`: the CLI consumer
 

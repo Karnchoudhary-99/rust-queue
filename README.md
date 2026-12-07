@@ -253,10 +253,30 @@ The roadmap is complete; the pace rule holds the public flip until
   the heartbeat thread's own connection. Token comparison is
   constant-time in content; failures count as
   `rust_queue_auth_failures_total`. The token is never logged and
-  never written to the journal. TLS is still absent — the token
-  travels in cleartext, so localhost + a TLS proxy for anything
-  beyond the box. `rq auth` demos the three outcomes. See
-  [docs/auth.md](docs/auth.md).
+  never written to the journal. The token travels in cleartext
+  unless TLS is on — see the TLS entry below. `rq auth` demos the
+  three outcomes. See [docs/auth.md](docs/auth.md).
+- [x] TLS on the wire protocol (2026-12-07): the NDJSON wire
+  protocol inside a TLS 1.2+ session (rustls, ring, default
+  feature — `--no-default-features` keeps the std-only build).
+  `rq-server --tls-cert/--tls-key` serves TLS (PEM chain + key,
+  both flags together or neither; a bad file fails at startup
+  instead of serving plain by accident), `Client::connect_tls` /
+  `connect_timeout_tls` / `connect_tls_auth` (+ timeout variants)
+  connect to it, and `WorkerConfig.tls` / `rq-worker --tls-ca`
+  (+ `--tls-server-name`) covers the worker and its heartbeat
+  thread. The client trusts exactly the CA file it is given (a CA
+  bundle, or the server's own self-signed certificate) — there is
+  deliberately no skip-verification mode. The handshake runs
+  explicitly at connect time (10 s timeout), so a plain client on
+  a TLS port, a wrong CA, a name mismatch, or a TLS client on a
+  plain port all fail closed before any queue op. Counted as
+  `rust_queue_tls_handshakes_total` /
+  `rust_queue_tls_handshake_failures_total`. The admin HTTP port
+  stays plain (localhost or a proxy), and there is no mTLS — auth
+  is still the shared secret, now inside the encrypted session.
+  `rq tls` demos the three outcomes (plain / wrong CA / right CA).
+  See [docs/tls.md](docs/tls.md).
 
 ## Quick start
 
@@ -285,12 +305,15 @@ for the format, recovery procedure, and honest limitations.
 ```sh
 cargo run --bin rq-server                     # in-memory, 127.0.0.1:7878
 cargo run --bin rq-server -- --data-dir ./data  # durable: queues survive restarts
+cargo run --bin rq-server -- --tls-cert server.crt --tls-key server.key  # TLS on the wire port
 ```
 
 Clients speak newline-delimited JSON — one request per line, one
 response per line (`ping`, `enqueue`, `claim`, `ack`, `fail`, `status`).
 See [docs/wire-protocol.md](docs/wire-protocol.md) for the full op table
-and a live `nc` example.
+and a live `nc` example. TLS clients use
+`Client::connect_tls` (`rq-worker --tls-ca …`); see
+[docs/tls.md](docs/tls.md).
 
 ## Worker client + CLI
 
