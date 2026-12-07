@@ -3065,3 +3065,84 @@ fn admin_requires_bearer_token_when_auth_is_set() {
 fn empty_auth_token_is_rejected() {
     let _ = Server::in_memory().with_auth_token("");
 }
+
+#[test]
+fn cancel_over_the_wire() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for id in ["a", "b"] {
+        let resp = client.request(&Request::Enqueue {
+            queue: "q".into(),
+            task: task(id),
+            delay_secs: 0,
+            ttl_secs: 0,
+        });
+        assert!(matches!(resp, Response::Enqueued { .. }), "got {resp:?}");
+    }
+    // Cancel a: the wire answer names the queue and the id.
+    let resp = client.request(&Request::Cancel {
+        queue: "q".into(),
+        id: "a".into(),
+    });
+    assert!(
+        matches!(resp, Response::Cancelled { ref queue, ref id } if queue == "q" && id == "a"),
+        "got {resp:?}"
+    );
+    // The next claim skips the cancelled task.
+    let resp = client.request(&Request::Claim {
+        queue: "q".into(),
+        wait_secs: 0,
+        visibility_timeout_secs: 30,
+    });
+    assert!(
+        matches!(resp, Response::Claimed { task: Some(ref t), .. } if t.task.id == "b"),
+        "got {resp:?}"
+    );
+    // A claimed task cannot be cancelled, and an unknown id is an
+    // error — both over the same connection, no reconnect needed.
+    let resp = client.request(&Request::Cancel {
+        queue: "q".into(),
+        id: "b".into(),
+    });
+    assert!(
+        matches!(resp, Response::Error { ref message } if message.contains("is not queued")),
+        "got {resp:?}"
+    );
+    let resp = client.request(&Request::Cancel {
+        queue: "q".into(),
+        id: "nope".into(),
+    });
+    assert!(
+        matches!(resp, Response::Error { ref message } if message.contains("not found")),
+        "got {resp:?}"
+    );
+}
+
+#[test]
+fn cancel_stays_available_while_draining() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for id in ["t1", "t2"] {
+        client.request(&Request::Enqueue {
+            queue: "emails".into(),
+            task: task(id),
+            delay_secs: 0,
+            ttl_secs: 0,
+        });
+    }
+    assert!(matches!(
+        client.request(&Request::Shutdown),
+        Response::ShuttingDown { .. }
+    ));
+    // New work is rejected, but withdrawing queued work is a
+    // removal, not new work — it still goes through mid-shutdown.
+    let resp = client.request(&Request::Cancel {
+        queue: "emails".into(),
+        id: "t2".into(),
+    });
+    assert!(matches!(resp, Response::Cancelled { .. }), "got {resp:?}");
+    let status = client.request(&Request::Status {
+        queue: "emails".into(),
+    });
+    assert!(matches!(status, Response::Status { queued: 1, .. }));
+}

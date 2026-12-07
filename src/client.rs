@@ -987,6 +987,23 @@ impl Client {
         }
     }
 
+    /// Cancel one queued task permanently (it never runs). An error
+    /// when the id is unknown (including dead-lettered or acked) or
+    /// the task is claimed.
+    pub fn cancel(&mut self, queue: &str, id: &str) -> Result<(), ClientError> {
+        let req = Request::Cancel {
+            queue: queue.to_string(),
+            id: id.to_string(),
+        };
+        match Self::ok_or_server(self.request(&req)?)? {
+            Response::Cancelled { .. } => Ok(()),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "cancelled",
+                got: Box::new(other),
+            }),
+        }
+    }
+
     /// Drop every dead-lettered task. Returns how many were dropped.
     pub fn purge_dead(&mut self, queue: &str) -> Result<usize, ClientError> {
         let req = Request::PurgeDead {

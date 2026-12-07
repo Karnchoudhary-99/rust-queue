@@ -1983,3 +1983,68 @@ fn dump_is_a_json_array_that_imports_back() {
     assert!(outcome.skipped.is_empty());
     assert_eq!(dst.claim(100, 30).unwrap().task.id, "a");
 }
+
+#[test]
+fn cancel_removes_queued_task_and_counts_it() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.enqueue(task("b")).unwrap();
+    let cancelled = q.cancel("a").unwrap();
+    assert_eq!(cancelled.id, "a");
+    assert_eq!(q.len(), 1);
+    assert!(q.get("a").is_none());
+    // The cancelled task never runs: nothing is claimable but b.
+    assert_eq!(q.claim(100, 30).unwrap().task.id, "b");
+    assert_eq!(q.stats(100).total_cancelled, 1);
+}
+
+#[test]
+fn cancel_delayed_and_dependency_blocked_tasks() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("later").with_delay(500)).unwrap();
+    // Delayed is still Queued — it was never claimed, so it can go.
+    assert!(q.cancel("later").is_ok());
+    assert_eq!(q.stats(100).total_cancelled, 1);
+    // A task blocked on an unfinished dependency is Queued too.
+    q.enqueue(task("dep")).unwrap();
+    q.enqueue(task("child").with_depends_on(vec!["dep".to_string()]))
+        .unwrap();
+    assert!(q.cancel("child").is_ok());
+    assert_eq!(q.len(), 1);
+}
+
+#[test]
+fn cancel_rejects_claimed_unknown_and_dead_tasks() {
+    let mut q = Queue::new("q");
+    q.enqueue(task("a")).unwrap();
+    q.enqueue(task("d").with_max_attempts(1)).unwrap();
+    let claimed = q.claim(100, 30).unwrap();
+    // Claimed: already being worked on — cancelling would strand
+    // the worker, so it is NotQueued, not NotFound.
+    assert!(matches!(
+        q.cancel(&claimed.task.id),
+        Err(QueueError::NotQueued(_))
+    ));
+    // Unknown id: nothing to cancel.
+    assert!(matches!(q.cancel("nope"), Err(QueueError::NotFound(_))));
+    // Dead-lettered: not in the live map — discard_dead owns it.
+    let doomed = q.claim(100, 30).unwrap();
+    assert_eq!(doomed.task.id, "d");
+    assert_eq!(q.fail(&doomed.task.id, 100, 0).unwrap(), TaskState::Dead);
+    assert!(matches!(q.cancel("d"), Err(QueueError::NotFound(_))));
+    assert_eq!(q.stats(100).total_cancelled, 0);
+}
+
+#[test]
+fn cancel_frees_capacity_and_id_can_be_reused() {
+    let mut q = Queue::new("q");
+    q.set_max_depth(Some(1));
+    q.enqueue(task("a")).unwrap();
+    assert!(q.enqueue(task("b")).is_err()); // full
+    q.cancel("a").unwrap();
+    q.enqueue(task("b")).unwrap();
+    // The cancelled id is gone, so it can be enqueued again.
+    q.set_max_depth(None);
+    q.enqueue(task("a")).unwrap();
+    assert_eq!(q.len(), 2);
+}

@@ -182,6 +182,12 @@ pub trait QueueStore: Send {
     /// Discard one dead-lettered task permanently.
     fn discard_dead(&mut self, id: &str) -> Result<Task, StoreError>;
 
+    /// Cancel one queued task permanently (see
+    /// [`Queue::cancel`](crate::queue::Queue::cancel)). Durable
+    /// backends journal the cancellation, so it survives a restart.
+    /// Fails for an unknown id or a claimed task.
+    fn cancel(&mut self, id: &str) -> Result<Task, StoreError>;
+
     /// Drop every dead-lettered task. Returns how many were dropped.
     fn purge_dead(&mut self) -> Result<usize, StoreError>;
 
@@ -368,6 +374,10 @@ impl QueueStore for Queue {
         Ok(Queue::discard_dead(self, id)?)
     }
 
+    fn cancel(&mut self, id: &str) -> Result<Task, StoreError> {
+        Ok(Queue::cancel(self, id)?)
+    }
+
     fn purge_dead(&mut self) -> Result<usize, StoreError> {
         Ok(Queue::purge_dead(self))
     }
@@ -538,6 +548,10 @@ impl QueueStore for PersistentQueue {
 
     fn discard_dead(&mut self, id: &str) -> Result<Task, StoreError> {
         Ok(PersistentQueue::discard_dead(self, id)?)
+    }
+
+    fn cancel(&mut self, id: &str) -> Result<Task, StoreError> {
+        Ok(PersistentQueue::cancel(self, id)?)
     }
 
     fn purge_dead(&mut self) -> Result<usize, StoreError> {

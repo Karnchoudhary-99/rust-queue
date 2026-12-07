@@ -66,6 +66,7 @@ Counters (all `rust_queue_*_total`):
 | `claims_extended` | Claim extensions granted (`rust_queue_claims_extended_total`). See [claim-heartbeat.md](claim-heartbeat.md). |
 | `pause_changes` | Queue pause/resume changes (`rust_queue_pause_changes_total`). Counts both directions — a pause and a resume are each one change. See [queue-pause.md](queue-pause.md). |
 | `priority_changes` | Task reprioritizations granted (`rust_queue_priority_changes_total`). See [reprioritize.md](reprioritize.md). |
+| `cancelled` | Tasks cancelled (`rust_queue_cancelled_total`). See [task-cancellation.md](task-cancellation.md). |
 | `long_poll_served` | Long-poll claims that waited and were served a task (`rust_queue_long_poll_served_total`). A claim that finds a task on the first try does not count. See [long-polling.md](long-polling.md). |
 | `long_poll_timeouts` | Long-poll claims that waited the full `wait_secs` and got nothing (`rust_queue_long_poll_timeouts_total`). See [long-polling.md](long-polling.md). |
 | `imported` | Tasks restored by a dump import (`rust_queue_imported_total`). Counts tasks, not import calls — one import of 50 tasks adds 50. See [dump-restore.md](dump-restore.md). |

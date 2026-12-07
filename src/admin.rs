@@ -28,6 +28,9 @@
 //!   oldest first.
 //! - `GET /queues/<name>/tasks/<id>` — fetch one task (404 when
 //!   unknown or already acked).
+//! - `DELETE /queues/<name>/tasks/<id>` — cancel a queued task
+//!   permanently (404 when unknown or already acked, 409 when
+//!   claimed).
 //! - `POST /queues/<name>/claim` — claim the highest-priority ready
 //!   task (`{"visibility_timeout_secs":30,"wait_secs":0}`); 200 with
 //!   `"task": null` when nothing is ready.
@@ -330,10 +333,12 @@ fn rest_route(
             _ => method_not_allowed(),
         });
     }
-    // `/queues/<name>/tasks/<id>` — fetch one task (GET).
+    // `/queues/<name>/tasks/<id>` — fetch one task (GET) or cancel
+    // it (DELETE).
     if segments.len() == 4 && segments[2] == "tasks" {
         return Some(match method {
             "GET" => rest_get_task(name, segments[3].as_str(), server),
+            "DELETE" => rest_cancel_task(name, segments[3].as_str(), server),
             _ => method_not_allowed(),
         });
     }
@@ -989,6 +994,30 @@ fn rest_requeue_dead(name: &str, id: &str, server: &Server) -> (u16, &'static st
             500,
             JSON,
             error_json("unexpected response from requeue dead"),
+        ),
+    }
+}
+
+/// `DELETE /queues/<name>/tasks/<id>` — cancel a queued task
+/// permanently (it never runs). Answers 200 with
+/// `{"queue","id"}`; an unknown id is 404, a claimed task is 409
+/// (see [`error_status`]).
+fn rest_cancel_task(name: &str, id: &str, server: &Server) -> (u16, &'static str, String) {
+    const JSON: &str = "application/json";
+    match server.handle(Request::Cancel {
+        queue: name.to_string(),
+        id: id.to_string(),
+    }) {
+        Response::Cancelled { queue, id } => (
+            200,
+            JSON,
+            serde_json::json!({"queue": queue, "id": id}).to_string(),
+        ),
+        Response::Error { message } => (error_status(&message), JSON, error_json(&message)),
+        _ => (
+            500,
+            JSON,
+            error_json("unexpected response from cancel task"),
         ),
     }
 }
@@ -2130,6 +2159,29 @@ mod tests {
         let (status, resp) = http(addr, "GET /queues/emails/dead HTTP/1.1\r\nHost: x\r\n\r\n");
         assert_eq!(status, 200);
         assert!(resp.contains(r#""tasks":[]"#));
+    }
+
+    #[test]
+    fn delete_task_cancels_queued_task() {
+        let server = seeded_server();
+        // t2 is queued (t1 was claimed by the seed); cancelling it
+        // answers 200 and the task is gone for good.
+        let (status, _, body) = route("DELETE", "/queues/emails/tasks/t2", "", &server);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["queue"], "emails");
+        assert_eq!(parsed["id"], "t2");
+        let (status, _, _) = route("GET", "/queues/emails/tasks/t2", "", &server);
+        assert_eq!(status, 404);
+        // Unknown id: 404. Claimed task (t1): 409 — it is being
+        // worked on, so it cannot be withdrawn.
+        let (status, _, _) = route("DELETE", "/queues/emails/tasks/nope", "", &server);
+        assert_eq!(status, 404);
+        let (status, _, _) = route("DELETE", "/queues/emails/tasks/t1", "", &server);
+        assert_eq!(status, 409);
+        // The claimed task is untouched: it can still be acked.
+        let (status, _, _) = route("POST", "/queues/emails/tasks/t1/ack", "", &server);
+        assert_eq!(status, 200);
     }
 
     #[test]

@@ -290,6 +290,18 @@ The roadmap is complete; the pace rule holds the public flip until
   `rq-worker --concurrency N` on the CLI; `rq concurrent` demos
   the wall-clock difference. See
   [docs/concurrent-worker.md](docs/concurrent-worker.md).
+- [x] Task cancellation (2026-12-07): the wire `cancel` op removes
+  a queued task permanently — it never runs, its id is freed, and
+  the capacity it held is freed too. Only queued tasks can be
+  cancelled (delayed and dependency-blocked count): claimed tasks
+  are rejected (`task … is not queued`), dead-lettered/acked ids
+  are unknown. The cancellation is journaled in durable mode and
+  survives restarts and checkpoints, counted as
+  `rust_queue_cancelled_total` and in the queue's lifetime
+  `total_cancelled`, and stays available while the server drains.
+  `Client::cancel`, `DELETE /queues/<name>/tasks/<id>` on the admin
+  endpoint, `rq cancel <id>` on the CLI; `rq cancel-demo` demos
+  the flow. See [docs/task-cancellation.md](docs/task-cancellation.md).
 
 ## Quick start
 

@@ -43,6 +43,7 @@ durable mode a queue is a directory.
 | `list_dead` | `queue` | List dead-lettered tasks, oldest first. Read-only: an unknown queue lists empty and is **not** created (a queue that exists on disk is loaded first). See [dead-letter.md](dead-letter.md). |
 | `requeue_dead` | `queue`, `id` | Move a dead task back to the queue with a fresh retry budget (`attempts` reset to 0). Unknown ids, or an id a live task has reused, are errors. |
 | `discard_dead` | `queue`, `id` | Drop one dead-lettered task permanently. Unknown ids are an error. |
+| `cancel` | `queue`, `id` | Cancel one queued task permanently (it never runs); answers `cancelled` with the queue and the id. Only a queued task can be cancelled — a claimed task, or an unknown/dead-lettered/acked id, is an error. In durable mode the cancellation is journaled and survives restarts and checkpoints. A removal, so it stays available while draining; see [task-cancellation.md](task-cancellation.md). |
 | `purge_dead` | `queue` | Drop every dead-lettered task; reports how many were dropped. |
 | `purge_queue` | `queue` | Drop every task in the queue (live + dead); reports `(live, dead)` counts. |
 | `set_max_depth` | `queue`, `max_depth` (number or `null`) | Set the live-task cap for the queue (`null` = unlimited, the default); creates the queue if needed. Answers `max_depth_set` with the cap stored. In durable mode the change is journaled and survives restarts and checkpoints. Enqueues past the cap are rejected with an error; see [capacity.md](capacity.md). |

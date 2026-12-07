@@ -62,6 +62,7 @@ curl -X POST 127.0.0.1:7879/queues/emails/tasks \
 | `POST /queues/<name>/rate-limit` | `{"rate_limit": {"rate_per_sec":N,"burst":N}}` or `{"rate_limit": null}` | 200 `{"queue","rate_limit":… or null}` |
 | `POST /queues/<name>/max-depth` | `{"max_depth": N}` or `{"max_depth": null}` | 200 `{"queue","max_depth":… or null}` |
 | `POST /queues/<name>/tasks/<id>/priority` | `{"priority": "High"}` | 200 `{"queue","id","priority","old_priority"}` |
+| `DELETE /queues/<name>/tasks/<id>` | — | 200 `{"queue","id"}` (404 unknown, 409 claimed) |
 | `GET /queues/<name>/dead` | — | 200 `{"queue","tasks":[…]}` |
 | `POST /queues/<name>/dead/<id>/requeue` | — | 200 `{"queue","id"}` |
 | `DELETE /queues/<name>/dead/<id>` | — | 200 `{"queue","id"}` |
