@@ -3287,3 +3287,54 @@ fn visibility_timeout_claim_many_uses_queue_timeout() {
         other => panic!("unexpected response: {other:?}"),
     }
 }
+
+#[test]
+fn list_tasks_label_filter_over_the_wire() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for (id, labels) in [
+        ("a", vec!["team-a", "fast"]),
+        ("b", vec!["team-b"]),
+        ("c", vec!["team-a"]),
+    ] {
+        let mut t = task(id);
+        t.labels = labels.into_iter().map(str::to_string).collect();
+        client.request(&Request::Enqueue {
+            queue: "emails".into(),
+            task: t,
+            delay_secs: 0,
+            ttl_secs: 0,
+        });
+    }
+    // No label: all three.
+    match client.request(&Request::ListTasks {
+        queue: "emails".into(),
+        state: None,
+        label: None,
+        limit: 100,
+        offset: 0,
+    }) {
+        Response::TaskList { tasks, total, .. } => {
+            assert_eq!(total, 3);
+            assert_eq!(tasks.len(), 3);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // Label: only team-a, in enqueue order.
+    match client.request(&Request::ListTasks {
+        queue: "emails".into(),
+        state: None,
+        label: Some("team-a".to_string()),
+        limit: 100,
+        offset: 0,
+    }) {
+        Response::TaskList { tasks, total, .. } => {
+            assert_eq!(total, 2);
+            assert_eq!(
+                tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                vec!["a", "c"]
+            );
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+}

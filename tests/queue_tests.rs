@@ -2137,3 +2137,44 @@ fn import_skips_invalid_labels_and_lands_the_rest() {
     );
     assert_eq!(q.len(), 1);
 }
+
+#[test]
+fn list_tasks_filters_by_label() {
+    let mut q = Queue::new("q");
+    q.enqueue(Task::new("a", "q", serde_json::json!({})).with_labels(["team-a", "fast"]))
+        .unwrap();
+    q.enqueue(Task::new("b", "q", serde_json::json!({})).with_labels(["team-b"]))
+        .unwrap();
+    q.enqueue(Task::new("c", "q", serde_json::json!({})).with_labels(["team-a"]))
+        .unwrap();
+    q.enqueue(Task::new("d", "q", serde_json::json!({})))
+        .unwrap();
+    // No label filter: everything.
+    let (page, total) = q.list_tasks(None, None, 10, 0);
+    assert_eq!(total, 4);
+    assert_eq!(page.len(), 4);
+    // Label filter: only the matching tasks, oldest first.
+    let (page, total) = q.list_tasks(None, Some("team-a"), 10, 0);
+    assert_eq!(total, 2);
+    assert_eq!(
+        page.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec!["a", "c"]
+    );
+    // Label + state compose: claimed tasks with the label.
+    let claimed = q.claim(100, 30).unwrap();
+    assert_eq!(claimed.task.id, "a");
+    let (page, total) = q.list_tasks(Some(TaskState::Claimed), Some("team-a"), 10, 0);
+    assert_eq!(total, 1);
+    assert_eq!(page[0].id, "a");
+    let (_, total) = q.list_tasks(Some(TaskState::Queued), Some("team-a"), 10, 0);
+    assert_eq!(total, 1);
+    // An unknown label lists empty, and pagination applies after
+    // the filter, so the total is the filtered count.
+    let (page, total) = q.list_tasks(None, Some("nope"), 10, 0);
+    assert_eq!(total, 0);
+    assert!(page.is_empty());
+    let (page, total) = q.list_tasks(None, Some("team-a"), 1, 1);
+    assert_eq!(total, 2);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, "c");
+}
