@@ -44,6 +44,13 @@
 //! environment variable) authenticates the worker — and its
 //! heartbeat thread — against a server started with
 //! `rq-server --auth-token …`. See `docs/auth.md`.
+//!
+//! TLS servers: `--tls-ca <path>` connects over TLS to a server
+//! started with `rq-server --tls-cert … --tls-key …` (the CA file
+//! is the server's CA, or its self-signed certificate;
+//! `--tls-server-name <name>` when the certificate is not for
+//! `localhost`). The heartbeat thread uses the same TLS settings.
+//! See `docs/tls.md`.
 use rust_queue::{Client, HandlerError, Task, Worker, WorkerConfig};
 use std::env;
 use std::process::{Command, ExitCode};
@@ -62,10 +69,12 @@ struct Args {
     heartbeat_secs: Option<u64>,
     long_poll_secs: Option<u64>,
     auth_token: Option<String>,
+    tls_ca: Option<String>,
+    tls_server_name: Option<String>,
 }
 
 fn usage() -> String {
-    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N] [--stop-file <path>] [--heartbeat-secs N] [--long-poll-secs N] [--auth-token <token>]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy\n  --stop-file <path> drains the worker gracefully when the file appears (current task finishes, then it exits)\n  --heartbeat-secs N renews the claim every N seconds while a task runs, so a slow handler keeps its lease; pick N well under --visibility-timeout\n  --long-poll-secs N waits up to N seconds server-side for a task instead of polling every --poll-ms (max 20); the worker does not sleep after an empty long-poll\n  --auth-token <token> authenticates against a protected server (or set RQ_TOKEN)".to_string()
+    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N] [--stop-file <path>] [--heartbeat-secs N] [--long-poll-secs N] [--auth-token <token>] [--tls-ca <path>] [--tls-server-name <name>]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy\n  --stop-file <path> drains the worker gracefully when the file appears (current task finishes, then it exits)\n  --heartbeat-secs N renews the claim every N seconds while a task runs, so a slow handler keeps its lease; pick N well under --visibility-timeout\n  --long-poll-secs N waits up to N seconds server-side for a task instead of polling every --poll-ms (max 20); the worker does not sleep after an empty long-poll\n  --auth-token <token> authenticates against a protected server (or set RQ_TOKEN)\n  --tls-ca <path> connects over TLS, trusting this CA (or the server's self-signed cert); --tls-server-name <name> overrides the expected server name (default localhost)".to_string()
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -85,6 +94,8 @@ fn parse_args() -> Result<Args, String> {
         // The flag wins over the environment, so a one-off token
         // does not have to be exported into the shell.
         auth_token: env::var("RQ_TOKEN").ok(),
+        tls_ca: None,
+        tls_server_name: None,
     };
     let mut i = 0;
     while i < raw.len() {
@@ -151,6 +162,15 @@ fn parse_args() -> Result<Args, String> {
                 i += 1;
                 args.auth_token = Some(raw.get(i).ok_or("--auth-token needs a token")?.clone());
             }
+            "--tls-ca" => {
+                i += 1;
+                args.tls_ca = Some(raw.get(i).ok_or("--tls-ca needs a path")?.clone());
+            }
+            "--tls-server-name" => {
+                i += 1;
+                args.tls_server_name =
+                    Some(raw.get(i).ok_or("--tls-server-name needs a name")?.clone());
+            }
             "--help" | "-h" => {
                 println!("{}", usage());
                 std::process::exit(0);
@@ -212,6 +232,39 @@ fn run() -> Result<(), String> {
             );
         }
     }
+    // TLS is a compile-time feature: a binary built without it has
+    // no TLS code at all, so passing the flags there is an error,
+    // not a silent plain connection.
+    #[cfg(feature = "tls")]
+    let tls: Option<rust_queue::TlsClientConfig> = match (&args.tls_ca, &args.tls_server_name) {
+        (Some(ca), name) => {
+            let mut config = rust_queue::TlsClientConfig::new(ca);
+            if let Some(name) = name {
+                config = config.with_server_name(name);
+            }
+            Some(config)
+        }
+        (None, Some(_)) => {
+            return Err("--tls-server-name needs --tls-ca".to_string());
+        }
+        (None, None) => None,
+    };
+    #[cfg(not(feature = "tls"))]
+    if args.tls_ca.is_some() || args.tls_server_name.is_some() {
+        return Err("this build has no TLS support (rebuild with default features)".to_string());
+    }
+    #[cfg(feature = "tls")]
+    let client = match (&tls, &args.auth_token) {
+        (Some(tls), Some(token)) => {
+            Client::connect_tls_auth(&args.addr, tls, token).map_err(|e| e.to_string())?
+        }
+        (Some(tls), None) => Client::connect_tls(&args.addr, tls).map_err(|e| e.to_string())?,
+        (None, Some(token)) => {
+            Client::connect_auth(&args.addr, token).map_err(|e| e.to_string())?
+        }
+        (None, None) => Client::connect(&args.addr).map_err(|e| e.to_string())?,
+    };
+    #[cfg(not(feature = "tls"))]
     let client = match &args.auth_token {
         Some(token) => Client::connect_auth(&args.addr, token).map_err(|e| e.to_string())?,
         None => Client::connect(&args.addr).map_err(|e| e.to_string())?,
@@ -226,6 +279,8 @@ fn run() -> Result<(), String> {
         heartbeat_secs: args.heartbeat_secs.map(Duration::from_secs),
         long_poll_secs: args.long_poll_secs.map(Duration::from_secs),
         auth_token: args.auth_token.clone(),
+        #[cfg(feature = "tls")]
+        tls,
         ..WorkerConfig::default()
     };
     let mode = match &args.exec {
