@@ -1176,3 +1176,27 @@ fn import_of_nothing_journals_nothing() {
     assert_eq!(pq.queue().len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cancelled_task_stays_cancelled_across_reopen() {
+    let dir = tmpdir("pq-cancel");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.enqueue(demo_task("t2")).unwrap();
+        let cancelled = pq.cancel("t1").unwrap();
+        assert_eq!(cancelled.id, "t1");
+        // A claimed task cannot be cancelled, and the rejection
+        // journals nothing — the task is still there after reopen.
+        let claimed = pq.claim(1_000_000, 30).unwrap().unwrap();
+        assert_eq!(claimed.task.id, "t2");
+        assert!(pq.cancel("t2").is_err());
+    } // "crash": drop without checkpoint
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    // len() counts Queued tasks only, and t2 is claimed — so check
+    // presence directly instead of the count.
+    assert!(pq.queue().get("t1").is_none());
+    assert!(pq.queue().get("t2").is_some());
+    assert_eq!(pq.queue().get("t2").unwrap().state, TaskState::Claimed);
+    let _ = fs::remove_dir_all(&dir);
+}

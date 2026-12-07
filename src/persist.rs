@@ -67,6 +67,11 @@ pub enum Record {
     DeadRequeued { task: Task },
     /// One dead-lettered task was discarded permanently.
     DeadDiscarded { id: String },
+    /// One queued task was cancelled (see
+    /// [`Queue::cancel`](crate::queue::Queue::cancel)). Replay
+    /// removes it from the live tasks; the task was queued when the
+    /// record was written, so replay finds it there.
+    Cancelled { id: String },
     /// The whole dead-letter list was purged.
     DeadPurged,
     /// Tasks whose TTL passed were dropped by an expiry sweep.
@@ -561,6 +566,27 @@ impl PersistentQueue {
         self.journal
             .append(&Record::DeadDiscarded { id: id.into() })?;
         Ok(self.queue.discard_dead(id)?)
+    }
+
+    /// Cancel one queued task permanently, journaling first so the
+    /// cancellation survives a restart (and is captured by the next
+    /// checkpoint's snapshot — the task is simply absent from it).
+    /// An unknown id, or a claimed task, is rejected before anything
+    /// is journaled, so a rejected cancel leaves no record a replay
+    /// would choke on. Returns the cancelled task.
+    pub fn cancel(&mut self, id: &str) -> Result<Task, PersistError> {
+        let task = self
+            .queue
+            .get(id)
+            .ok_or_else(|| QueueError::NotFound(id.into()))?;
+        if task.state != TaskState::Queued {
+            // A claimed task is already being worked on; a
+            // dead-lettered task is not in the live map at all, so it
+            // hit NotFound above.
+            return Err(QueueError::NotQueued(id.into()).into());
+        }
+        self.journal.append(&Record::Cancelled { id: id.into() })?;
+        Ok(self.queue.cancel(id)?)
     }
 
     /// Purge the whole dead-letter list, journaling first.

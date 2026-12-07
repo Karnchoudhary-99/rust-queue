@@ -1557,6 +1557,16 @@ impl Queue {
                 self.dead.remove(pos);
                 Ok(())
             }
+            Record::Cancelled { id } => {
+                // Replay removes the task from the live map: it was
+                // queued when the record was written, so it is there
+                // (and still Queued — nothing else could have moved
+                // it between the enqueue and the cancel records).
+                self.tasks
+                    .remove(id)
+                    .ok_or_else(|| QueueError::NotFound(id.clone()))?;
+                Ok(())
+            }
             Record::DeadPurged => {
                 self.dead.clear();
                 Ok(())
