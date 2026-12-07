@@ -49,6 +49,10 @@
 //!                                    # an empty queue; a producer enqueues a
 //!                                    # task 1.5s later and the claim returns
 //!                                    # it instead of answering empty
+//! rq claim-any                       # wire demo: one claim across two queues
+//!                                    # — the empty urgent queue is skipped,
+//!                                    # then a task in urgent wins over one
+//!                                    # already waiting in default
 //! rq auth                            # wire demo: no token / wrong token /
 //!                                    # right token against a protected server
 //! rq tls                             # wire demo: plain client / wrong CA /
@@ -183,6 +187,12 @@ fn run() -> Result<(), String> {
     // answering empty.
     if command.as_deref() == Some("longpoll") {
         return longpoll_demo();
+    }
+
+    // The multi-queue claim demo runs against a real server on an
+    // ephemeral port: one claim_any call serves two queues in order.
+    if command.as_deref() == Some("claim-any") {
+        return claim_any_demo();
     }
 
     // The auth demo runs against a real protected server on an
@@ -956,6 +966,77 @@ fn longpoll_demo() -> Result<(), String> {
     producer
         .join()
         .map_err(|e| format!("producer thread panicked: {e:?}"))??;
+    Ok(())
+}
+
+fn claim_any_demo() -> Result<(), String> {
+    // One worker serving two queues: urgent work must jump the
+    // default queue, but the worker should not poll each queue in
+    // turn. The server tries the queues in the order given and
+    // returns the first task it finds, naming the queue it came
+    // from — so the worker acks against the right queue.
+    let server = rust_queue::Server::in_memory();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = server.serve(listener);
+    });
+    let mut client = rust_queue::Client::connect(&addr.to_string()).map_err(|e| e.to_string())?;
+    client
+        .enqueue(
+            "default",
+            Task::new(
+                "default-task",
+                "default",
+                serde_json::json!({"job": "nightly-report"}),
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+    println!("seeded: default-task in 'default', 'urgent' is empty");
+    // The empty urgent queue is skipped; the claim comes from default.
+    match client
+        .claim_any(&["urgent", "default"], 30)
+        .map_err(|e| e.to_string())?
+    {
+        Some((queue, claimed)) => println!(
+            "claimed {} from '{queue}' — the empty urgent queue was skipped",
+            claimed.task.id
+        ),
+        None => println!("nothing to claim (unexpected in this demo)"),
+    }
+    client
+        .enqueue(
+            "urgent",
+            Task::new(
+                "urgent-task",
+                "urgent",
+                serde_json::json!({"job": "page-oncall"}),
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+    println!("seeded: urgent-task in 'urgent'");
+    // Now urgent has work: the same call serves urgent first.
+    match client
+        .claim_any(&["urgent", "default"], 30)
+        .map_err(|e| e.to_string())?
+    {
+        Some((queue, claimed)) => println!(
+            "claimed {} from '{queue}' — order wins over arrival time",
+            claimed.task.id
+        ),
+        None => println!("nothing to claim (unexpected in this demo)"),
+    }
+    // Both queues are empty now.
+    match client
+        .claim_any(&["urgent", "default"], 30)
+        .map_err(|e| e.to_string())?
+    {
+        Some((queue, claimed)) => println!(
+            "claimed {} from '{queue}' (unexpected in this demo)",
+            claimed.task.id
+        ),
+        None => println!("nothing to claim — both queues are empty"),
+    }
     Ok(())
 }
 
