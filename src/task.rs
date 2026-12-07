@@ -355,4 +355,47 @@ mod tests {
         assert_eq!(t.expires_at, 0);
         assert!(!t.is_expired(u64::MAX));
     }
+    #[test]
+    fn labels_builder_sorts_dedups_and_drops_empties() {
+        let t = task().with_labels(["zeta", "alpha", "zeta", "", "beta"]);
+        assert_eq!(t.labels, vec!["alpha", "beta", "zeta"]);
+    }
+
+    #[test]
+    fn label_error_none_when_within_bounds() {
+        let t = task().with_labels(["team-a", "tenant-1"]);
+        assert_eq!(t.label_error(), None);
+        let t = task().with_labels((0..10).map(|i| format!("l{i}")));
+        assert_eq!(t.label_error(), None);
+    }
+
+    #[test]
+    fn label_error_too_many_labels() {
+        let t = task().with_labels((0..11).map(|i| format!("l{i}")));
+        let err = t.label_error().expect("11 labels is over the limit");
+        assert!(err.contains("11 labels"), "got {err}");
+    }
+
+    #[test]
+    fn label_error_too_long_label() {
+        let long = "x".repeat(65);
+        let t = task().with_labels(["ok", long.as_str()]);
+        let err = t.label_error().expect("65 chars is over the limit");
+        assert!(err.contains("65 characters"), "got {err}");
+        // Exactly 64 is fine.
+        let t = task().with_labels(["x".repeat(64).as_str()]);
+        assert_eq!(t.label_error(), None);
+    }
+
+    #[test]
+    fn old_json_without_labels_still_decodes() {
+        // Journals/snapshots written before `labels` existed must
+        // keep loading: the field defaults to no labels.
+        let t: Task = serde_json::from_str(
+            r#"{"id":"t1","queue":"q","payload":null,"priority":"Normal","state":"Queued","not_before":0,"attempts":0,"max_attempts":3,"claim_deadline":0,"created_at":0}"#,
+        )
+        .unwrap();
+        assert!(t.labels.is_empty());
+        assert_eq!(t.label_error(), None);
+    }
 }
