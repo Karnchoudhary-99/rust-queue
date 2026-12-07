@@ -261,6 +261,260 @@ fn long_poll_claim_returns_immediately_when_task_ready() {
 }
 
 #[test]
+fn claim_any_serves_first_non_empty_queue_in_order() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for (queue, id) in [("default", "default-task"), ("urgent", "urgent-task")] {
+        assert!(matches!(
+            client.request(&Request::Enqueue {
+                queue: queue.into(),
+                task: Task::new(id, queue, serde_json::json!({"job": id})),
+                delay_secs: 0,
+                ttl_secs: 0,
+            }),
+            Response::Enqueued { .. }
+        ));
+    }
+    // Both queues have work: the first queue in the list wins,
+    // even though default's task was enqueued first.
+    match client.request(&Request::ClaimAny {
+        queues: vec!["urgent".into(), "default".into()],
+        visibility_timeout_secs: Some(30),
+        wait_secs: 0,
+    }) {
+        Response::Claimed {
+            queue,
+            task: Some(c),
+        } => {
+            assert_eq!(queue, "urgent");
+            assert_eq!(c.task.id, "urgent-task");
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // Urgent is empty now: the claim falls through to default.
+    match client.request(&Request::ClaimAny {
+        queues: vec!["urgent".into(), "default".into()],
+        visibility_timeout_secs: Some(30),
+        wait_secs: 0,
+    }) {
+        Response::Claimed {
+            queue,
+            task: Some(c),
+        } => {
+            assert_eq!(queue, "default");
+            assert_eq!(c.task.id, "default-task");
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // Both empty: an empty claim names the first queue.
+    match client.request(&Request::ClaimAny {
+        queues: vec!["urgent".into(), "default".into()],
+        visibility_timeout_secs: Some(30),
+        wait_secs: 0,
+    }) {
+        Response::Claimed { queue, task: None } => assert_eq!(queue, "urgent"),
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+#[test]
+fn claim_any_respects_priority_within_the_winning_queue() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for (id, priority) in [("low", Priority::Low), ("high", Priority::High)] {
+        assert!(matches!(
+            client.request(&Request::Enqueue {
+                queue: "jobs".into(),
+                task: task(id).with_priority(priority),
+                delay_secs: 0,
+                ttl_secs: 0,
+            }),
+            Response::Enqueued { .. }
+        ));
+    }
+    match client.request(&Request::ClaimAny {
+        queues: vec!["jobs".into()],
+        visibility_timeout_secs: Some(30),
+        wait_secs: 0,
+    }) {
+        Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "high"),
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+#[test]
+fn claim_any_skips_a_paused_queue() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for (queue, id) in [("urgent", "urgent-task"), ("default", "default-task")] {
+        assert!(matches!(
+            client.request(&Request::Enqueue {
+                queue: queue.into(),
+                task: Task::new(id, queue, serde_json::json!({"job": id})),
+                delay_secs: 0,
+                ttl_secs: 0,
+            }),
+            Response::Enqueued { .. }
+        ));
+    }
+    assert!(matches!(
+        client.request(&Request::SetPaused {
+            queue: "urgent".into(),
+            paused: true,
+        }),
+        Response::PausedSet { paused: true, .. }
+    ));
+    // The paused queue is skipped, not an error: default serves.
+    match client.request(&Request::ClaimAny {
+        queues: vec!["urgent".into(), "default".into()],
+        visibility_timeout_secs: Some(30),
+        wait_secs: 0,
+    }) {
+        Response::Claimed {
+            queue,
+            task: Some(c),
+        } => {
+            assert_eq!(queue, "default");
+            assert_eq!(c.task.id, "default-task");
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // Resume: the urgent task is claimable again.
+    assert!(matches!(
+        client.request(&Request::SetPaused {
+            queue: "urgent".into(),
+            paused: false,
+        }),
+        Response::PausedSet { paused: false, .. }
+    ));
+    match client.request(&Request::ClaimAny {
+        queues: vec!["urgent".into(), "default".into()],
+        visibility_timeout_secs: Some(30),
+        wait_secs: 0,
+    }) {
+        Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "urgent-task"),
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+#[test]
+fn claim_any_rejects_empty_list_and_bad_name_before_claiming() {
+    let server = Server::in_memory();
+    let metrics = server.metrics();
+    let addr = start_server(server);
+    let mut client = Client::connect(&addr);
+    assert!(matches!(
+        client.request(&Request::Enqueue {
+            queue: "ok".into(),
+            task: task("t1"),
+            delay_secs: 0,
+            ttl_secs: 0,
+        }),
+        Response::Enqueued { .. }
+    ));
+    assert!(matches!(
+        client.request(&Request::ClaimAny {
+            queues: vec![],
+            visibility_timeout_secs: Some(30),
+            wait_secs: 0,
+        }),
+        Response::Error { .. }
+    ));
+    // The bad name is second: validation runs before any claim, so
+    // the task in "ok" is still queued afterwards.
+    assert!(matches!(
+        client.request(&Request::ClaimAny {
+            queues: vec!["ok".into(), "bad/name".into()],
+            visibility_timeout_secs: Some(30),
+            wait_secs: 0,
+        }),
+        Response::Error { .. }
+    ));
+    match client.request(&Request::Claim {
+        queue: "ok".into(),
+        wait_secs: 0,
+        visibility_timeout_secs: Some(30),
+    }) {
+        Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "t1"),
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // wait_secs above the 20s cap is rejected, like on claim.
+    assert!(matches!(
+        client.request(&Request::ClaimAny {
+            queues: vec!["ok".into()],
+            visibility_timeout_secs: Some(30),
+            wait_secs: 21,
+        }),
+        Response::Error { .. }
+    ));
+    assert_eq!(metrics.snapshot().claimed, 1);
+    assert_eq!(metrics.snapshot().errors, 3);
+}
+
+#[test]
+fn long_poll_claim_any_returns_task_enqueued_mid_wait() {
+    let server = Server::in_memory();
+    let metrics = server.metrics();
+    let addr = start_server(server);
+    let start = std::time::Instant::now();
+    // The claim waits on its own connection for work in *either*
+    // queue; the producer enqueues into the second one.
+    let waiter = thread::spawn(move || {
+        let mut client = Client::connect(&addr);
+        client.request(&Request::ClaimAny {
+            queues: vec!["a".into(), "b".into()],
+            wait_secs: 5,
+            visibility_timeout_secs: Some(30),
+        })
+    });
+    thread::sleep(Duration::from_millis(600));
+    let mut producer = Client::connect(&addr);
+    assert!(matches!(
+        producer.request(&Request::Enqueue {
+            queue: "b".into(),
+            task: task("late"),
+            delay_secs: 0,
+            ttl_secs: 0,
+        }),
+        Response::Enqueued { .. }
+    ));
+    match waiter.join().expect("waiter thread") {
+        Response::Claimed {
+            queue,
+            task: Some(c),
+        } => {
+            assert_eq!(queue, "b");
+            assert_eq!(c.task.id, "late");
+        }
+        other => panic!("unexpected claim response: {other:?}"),
+    }
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_millis(500), "waited {waited:?}");
+    assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+    assert_eq!(metrics.snapshot().long_poll_served, 1);
+    assert_eq!(metrics.snapshot().long_poll_timeouts, 0);
+    assert_eq!(metrics.snapshot().claimed, 1);
+}
+
+#[test]
+fn long_poll_claim_any_times_out_empty() {
+    let server = Server::in_memory();
+    let metrics = server.metrics();
+    let addr = start_server(server);
+    let mut client = Client::connect(&addr);
+    let start = std::time::Instant::now();
+    let resp = client.request(&Request::ClaimAny {
+        queues: vec!["a".into(), "b".into()],
+        wait_secs: 2,
+        visibility_timeout_secs: Some(30),
+    });
+    assert!(matches!(resp, Response::Claimed { task: None, .. }));
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(metrics.snapshot().long_poll_served, 0);
+    assert_eq!(metrics.snapshot().long_poll_timeouts, 1);
+}
+
+#[test]
 fn wait_secs_above_cap_is_an_error() {
     let addr = start_server(Server::in_memory());
     let mut client = Client::connect(&addr);

@@ -10,7 +10,9 @@ instead of at the next poll.
 ## How it works
 
 `claim` and `claim_many` take an optional `wait_secs` (default 0, which
-keeps the old behaviour: answer at once):
+keeps the old behaviour: answer at once), and so does `claim_any` —
+which waits for a task in *any* of its queues (see
+[multi-queue-claim.md](multi-queue-claim.md)):
 
 ```json
 -> {"op":"claim","queue":"emails","wait_secs":10}

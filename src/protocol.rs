@@ -118,6 +118,26 @@ pub enum Request {
         wait_secs: u64,
         count: usize,
     },
+    /// Claim the highest-priority ready task from the first queue
+    /// in `queues` that has one — the queues are tried in the order
+    /// given, so list the urgent queue first. Answered by
+    /// [`Response::Claimed`], whose `queue` names the queue the task
+    /// actually came from. `wait_secs` works like on
+    /// [`Request::Claim`]: the server waits for a task to become
+    /// claimable in *any* of the queues before answering `None`.
+    /// `visibility_timeout_secs` works like on [`Request::Claim`]:
+    /// omitted means each queue's own configured timeout. An empty
+    /// list is rejected, and every name is validated before any
+    /// claim is attempted, so a bad name cannot claim from an
+    /// earlier queue and then fail. See
+    /// `docs/multi-queue-claim.md`.
+    ClaimAny {
+        queues: Vec<String>,
+        #[serde(default)]
+        visibility_timeout_secs: Option<u64>,
+        #[serde(default)]
+        wait_secs: u64,
+    },
     /// Drop every task in `queue` whose TTL has passed. Answered by
     /// [`Response::Expired`]. The server also sweeps expired tasks
     /// automatically once a second, so this op is mainly for tests
@@ -936,6 +956,35 @@ mod tests {
             Request::ClaimMany { wait_secs, .. } => assert_eq!(wait_secs, 10),
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn claim_any_decodes_queues_and_defaults() {
+        let req =
+            decode_request(r#"{"op":"claim_any","queues":["urgent","default"],"wait_secs":5}"#)
+                .unwrap();
+        match req {
+            Request::ClaimAny {
+                queues,
+                visibility_timeout_secs,
+                wait_secs,
+            } => {
+                assert_eq!(queues, vec!["urgent".to_string(), "default".to_string()]);
+                assert_eq!(visibility_timeout_secs, None);
+                assert_eq!(wait_secs, 5);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        // The op round-trips through encode too.
+        let req = Request::ClaimAny {
+            queues: vec!["a".to_string()],
+            visibility_timeout_secs: Some(60),
+            wait_secs: 0,
+        };
+        let line = encode_request(&req);
+        assert!(line.contains("\"op\":\"claim_any\""));
+        let back = decode_request(&line).unwrap();
+        assert_eq!(encode_request(&back), line);
     }
 
     #[test]

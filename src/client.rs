@@ -698,6 +698,46 @@ impl Client {
         }
     }
 
+    /// Claim the highest-priority ready task from the first queue in
+    /// `queues` that has one, or `None` when every queue is empty or
+    /// every task is claimed/delayed. Returns the queue the task
+    /// came from with the claim — ack/fail need that queue name.
+    /// See `docs/multi-queue-claim.md`.
+    pub fn claim_any(
+        &mut self,
+        queues: &[&str],
+        visibility_timeout_secs: u64,
+    ) -> Result<Option<(String, ClaimedTask)>, ClientError> {
+        self.claim_any_wait(queues, visibility_timeout_secs, 0)
+    }
+
+    /// Like [`Client::claim_any`], but waits up to `wait_secs`
+    /// seconds for a task to become claimable in *any* of the queues
+    /// before answering `None` (long-polling — see
+    /// `docs/long-polling.md`). The read timeout for this one call
+    /// is raised to `wait_secs + 15` s so the socket does not time
+    /// out while the server waits, then restored.
+    pub fn claim_any_wait(
+        &mut self,
+        queues: &[&str],
+        visibility_timeout_secs: u64,
+        wait_secs: u64,
+    ) -> Result<Option<(String, ClaimedTask)>, ClientError> {
+        let req = Request::ClaimAny {
+            queues: queues.iter().map(|q| q.to_string()).collect(),
+            visibility_timeout_secs: Some(visibility_timeout_secs),
+            wait_secs,
+        };
+        let resp = self.request_with_timeout(&req, Duration::from_secs(wait_secs + 15))?;
+        match Self::ok_or_server(resp)? {
+            Response::Claimed { queue, task } => Ok(task.map(|t| (queue, t))),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "claimed",
+                got: Box::new(other),
+            }),
+        }
+    }
+
     /// Drop every task in `queue` whose TTL has passed, on demand.
     /// Returns the ids removed. (The server also sweeps once a
     /// second on its own, so this is mainly for tests and for
