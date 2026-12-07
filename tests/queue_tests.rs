@@ -2084,3 +2084,56 @@ fn set_visibility_timeout_rejects_zero_and_over_a_day() {
     // A rejected change leaves the previous timeout untouched.
     assert_eq!(q.visibility_timeout_secs(), 30);
 }
+
+#[test]
+fn enqueue_rejects_invalid_labels() {
+    let mut q = Queue::new("q");
+    let too_many =
+        Task::new("a", "q", serde_json::json!({})).with_labels((0..11).map(|i| format!("l{i}")));
+    assert!(matches!(
+        q.enqueue(too_many),
+        Err(QueueError::InvalidLabels(_))
+    ));
+    let too_long =
+        Task::new("b", "q", serde_json::json!({})).with_labels(["x".repeat(65).as_str()]);
+    assert!(matches!(
+        q.enqueue(too_long),
+        Err(QueueError::InvalidLabels(_))
+    ));
+    // Nothing landed, and a valid labelled task still enqueues.
+    assert!(q.is_empty());
+    q.enqueue(Task::new("c", "q", serde_json::json!({})).with_labels(["team-a", "fast"]))
+        .unwrap();
+    assert_eq!(q.len(), 1);
+    assert_eq!(
+        q.get("c").unwrap().labels,
+        vec!["fast".to_string(), "team-a".to_string()]
+    );
+}
+
+#[test]
+fn enqueue_many_rejects_the_whole_batch_on_bad_labels() {
+    let mut q = Queue::new("q");
+    let bad = Task::new("bad", "q", serde_json::json!({})).with_labels(["x".repeat(65).as_str()]);
+    let err = q.enqueue_many(vec![task("a"), bad]).unwrap_err();
+    assert!(matches!(err, QueueError::InvalidLabels(_)));
+    assert!(q.is_empty());
+}
+
+#[test]
+fn import_skips_invalid_labels_and_lands_the_rest() {
+    let mut q = Queue::new("q");
+    let good = Task::new("good", "q", serde_json::json!({})).with_labels(["team-a"]);
+    let bad =
+        Task::new("bad", "q", serde_json::json!({})).with_labels((0..11).map(|i| format!("l{i}")));
+    let outcome = q.import_tasks(vec![good, bad], 100);
+    assert_eq!(outcome.imported, vec!["good".to_string()]);
+    assert_eq!(outcome.skipped.len(), 1);
+    assert_eq!(outcome.skipped[0].0, "bad");
+    assert!(
+        outcome.skipped[0].1.contains("labels"),
+        "got {:?}",
+        outcome.skipped
+    );
+    assert_eq!(q.len(), 1);
+}
