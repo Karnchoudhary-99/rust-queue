@@ -1224,7 +1224,7 @@ fn list_tasks_returns_all_oldest_first() {
     q.enqueue(a).unwrap();
     q.enqueue(b).unwrap();
     q.enqueue(c).unwrap();
-    let (page, total) = q.list_tasks(None, 10, 0);
+    let (page, total) = q.list_tasks(None, None, 10, 0);
     assert_eq!(total, 3);
     assert_eq!(
         page.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
@@ -1243,19 +1243,19 @@ fn list_tasks_filters_by_state() {
     q.enqueue(claimed).unwrap();
     q.claim(100, 30).unwrap();
     dead_lettered(&mut q, "dead", 1);
-    let (_, total) = q.list_tasks(None, 10, 0);
+    let (_, total) = q.list_tasks(None, None, 10, 0);
     assert_eq!(total, 3);
-    let (page, total) = q.list_tasks(Some(TaskState::Queued), 10, 0);
+    let (page, total) = q.list_tasks(Some(TaskState::Queued), None, 10, 0);
     assert_eq!(total, 1);
     assert_eq!(page[0].id, "queued");
-    let (page, total) = q.list_tasks(Some(TaskState::Claimed), 10, 0);
+    let (page, total) = q.list_tasks(Some(TaskState::Claimed), None, 10, 0);
     assert_eq!(total, 1);
     assert_eq!(page[0].id, "claimed");
-    let (page, total) = q.list_tasks(Some(TaskState::Dead), 10, 0);
+    let (page, total) = q.list_tasks(Some(TaskState::Dead), None, 10, 0);
     assert_eq!(total, 1);
     assert_eq!(page[0].id, "dead");
     // Acked tasks leave the queue, so a Done filter never matches.
-    let (_, total) = q.list_tasks(Some(TaskState::Done), 10, 0);
+    let (_, total) = q.list_tasks(Some(TaskState::Done), None, 10, 0);
     assert_eq!(total, 0);
 }
 
@@ -1267,21 +1267,21 @@ fn list_tasks_paginates() {
         t.created_at = 10 + i as u64;
         q.enqueue(t).unwrap();
     }
-    let (page, total) = q.list_tasks(None, 2, 0);
+    let (page, total) = q.list_tasks(None, None, 2, 0);
     assert_eq!(total, 5);
     assert_eq!(page.len(), 2);
     assert_eq!(page[0].id, "t0");
     assert_eq!(page[1].id, "t1");
-    let (page, total) = q.list_tasks(None, 2, 2);
+    let (page, total) = q.list_tasks(None, None, 2, 2);
     assert_eq!(total, 5);
     assert_eq!(
         page.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
         vec!["t2", "t3"]
     );
-    let (page, _) = q.list_tasks(None, 2, 4);
+    let (page, _) = q.list_tasks(None, None, 2, 4);
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, "t4");
-    let (page, total) = q.list_tasks(None, 2, 5);
+    let (page, total) = q.list_tasks(None, None, 2, 5);
     assert_eq!(total, 5);
     assert!(page.is_empty());
 }

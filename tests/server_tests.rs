@@ -2135,6 +2135,7 @@ fn list_tasks_over_tcp_filters_and_paginates() {
         client.request(&Request::ListTasks {
             queue: "q".into(),
             state,
+            label: None,
             limit,
             offset,
         })
@@ -2302,6 +2303,7 @@ fn list_and_get_on_unknown_queue_do_not_create_it() {
         server.handle(Request::ListTasks {
             queue: "never-seen".into(),
             state: None,
+            label: None,
             limit: 100,
             offset: 0,
         }),
@@ -2348,6 +2350,7 @@ fn list_tasks_sees_durable_state_after_restart() {
     match server2.handle(Request::ListTasks {
         queue: "jobs".into(),
         state: None,
+        label: None,
         limit: 100,
         offset: 0,
     }) {

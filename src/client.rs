@@ -893,9 +893,23 @@ impl Client {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<Task>, usize), ClientError> {
+        self.list_tasks_with_label(queue, state, None, limit, offset)
+    }
+
+    /// Like [`Client::list_tasks`], but only tasks carrying `label`
+    /// are returned (see `docs/task-labels.md`).
+    pub fn list_tasks_with_label(
+        &mut self,
+        queue: &str,
+        state: Option<TaskState>,
+        label: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Task>, usize), ClientError> {
         let req = Request::ListTasks {
             queue: queue.to_string(),
             state,
+            label: label.map(str::to_string),
             limit,
             offset,
         };

@@ -395,7 +395,7 @@ fn run_admin(
                     ));
                 }
             };
-            let (page, total) = store.list_tasks(state, limit, offset);
+            let (page, total) = store.list_tasks(state, None, limit, offset);
             if page.is_empty() {
                 println!("no tasks (total {total})");
             } else {

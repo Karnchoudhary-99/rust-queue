@@ -139,13 +139,14 @@ pub trait QueueStore: Send {
 
     /// List tasks for inspection (see
     /// [`Queue::list_tasks`](crate::queue::Queue::list_tasks)):
-    /// filtered by state, oldest first, paginated. Returns
-    /// `(page, total)` — the page and the filtered count before
-    /// pagination. Read-only: nothing is journaled, so listing is
-    /// free in durable mode too.
+    /// filtered by state and by one label, oldest first,
+    /// paginated. Returns `(page, total)` — the page and the
+    /// filtered count before pagination. Read-only: nothing is
+    /// journaled, so listing is free in durable mode too.
     fn list_tasks(
         &self,
         state: Option<TaskState>,
+        label: Option<&str>,
         limit: usize,
         offset: usize,
     ) -> (Vec<Task>, usize);
@@ -349,10 +350,11 @@ impl QueueStore for Queue {
     fn list_tasks(
         &self,
         state: Option<TaskState>,
+        label: Option<&str>,
         limit: usize,
         offset: usize,
     ) -> (Vec<Task>, usize) {
-        Queue::list_tasks(self, state, limit, offset)
+        Queue::list_tasks(self, state, label, limit, offset)
     }
 
     fn get_task(&self, id: &str) -> Option<Task> {
@@ -533,10 +535,11 @@ impl QueueStore for PersistentQueue {
     fn list_tasks(
         &self,
         state: Option<TaskState>,
+        label: Option<&str>,
         limit: usize,
         offset: usize,
     ) -> (Vec<Task>, usize) {
-        self.queue().list_tasks(state, limit, offset)
+        self.queue().list_tasks(state, label, limit, offset)
     }
 
     fn get_task(&self, id: &str) -> Option<Task> {

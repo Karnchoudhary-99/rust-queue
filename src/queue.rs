@@ -1086,16 +1086,18 @@ impl Queue {
 
     /// List tasks for inspection, oldest first. `state` filters by
     /// lifecycle state (`None` = every task, live and
-    /// dead-lettered); `limit`/`offset` paginate the filtered list.
-    /// Returns `(page, total)`: the page of tasks and the filtered
-    /// count before pagination, so callers can page through a big
-    /// queue. A `Done` filter always finds nothing: acked tasks leave
-    /// the queue (see [`Queue::result`] for finished tasks).
-    /// Ordering is deterministic — `(created_at, id)` — so pages are
-    /// stable while the queue is unchanged.
+    /// dead-lettered); `label` filters by one label (`None` = every
+    /// task, whatever its labels); `limit`/`offset` paginate the
+    /// filtered list. Returns `(page, total)`: the page of tasks
+    /// and the filtered count before pagination, so callers can page
+    /// through a big queue. A `Done` filter always finds nothing:
+    /// acked tasks leave the queue (see [`Queue::result`] for
+    /// finished tasks). Ordering is deterministic — `(created_at,
+    /// id)` — so pages are stable while the queue is unchanged.
     pub fn list_tasks(
         &self,
         state: Option<TaskState>,
+        label: Option<&str>,
         limit: usize,
         offset: usize,
     ) -> (Vec<Task>, usize) {
@@ -1104,6 +1106,7 @@ impl Queue {
             .values()
             .chain(self.dead.iter())
             .filter(|t| state.is_none_or(|s| t.state == s))
+            .filter(|t| label.is_none_or(|l| t.labels.iter().any(|x| x == l)))
             .collect();
         all.sort_by_key(|t| (t.created_at, t.id.clone()));
         let total = all.len();
@@ -1131,7 +1134,7 @@ impl Queue {
     /// so it must not survive a restore. Acked tasks export
     /// nothing: they have left the queue (see [`Queue::result`]).
     pub fn dump(&self) -> Vec<Task> {
-        self.list_tasks(None, usize::MAX, 0).0
+        self.list_tasks(None, None, usize::MAX, 0).0
     }
 
     /// Restore tasks previously exported by [`Queue::dump`] (or

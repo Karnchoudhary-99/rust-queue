@@ -89,6 +89,8 @@ const MAX_BODY_BYTES: usize = 1_048_576;
 struct Query {
     /// `state=Queued|Claimed|Done|Dead` filter for task listings.
     state: Option<crate::task::TaskState>,
+    /// `label=<label>` filter for task listings.
+    label: Option<String>,
     /// `limit=N` page size for task listings.
     limit: Option<usize>,
     /// `offset=N` page start for task listings.
@@ -108,6 +110,7 @@ fn parse_query(raw: &str) -> Query {
             "state" => {
                 q.state = serde_json::from_value(serde_json::Value::String(v)).ok();
             }
+            "label" => q.label = Some(v),
             "limit" => q.limit = v.parse().ok(),
             "offset" => q.offset = v.parse().unwrap_or(0),
             _ => {}
@@ -538,6 +541,7 @@ fn rest_list_tasks(name: &str, query: &Query, server: &Server) -> (u16, &'static
     match server.handle(Request::ListTasks {
         queue: name.to_string(),
         state: query.state,
+        label: query.label.clone(),
         limit: query.limit.unwrap_or(100),
         offset: query.offset,
     }) {

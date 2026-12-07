@@ -1145,6 +1145,7 @@ impl Server {
             Request::ListTasks {
                 queue,
                 state,
+                label,
                 limit,
                 offset,
             } => {
@@ -1155,7 +1156,8 @@ impl Server {
                 // when this is needed.
                 match self.store_if_exists(&mut stores, &queue) {
                     Ok(Some(store)) => {
-                        let (tasks, total) = store.list_tasks(state, limit, offset);
+                        let (tasks, total) =
+                            store.list_tasks(state, label.as_deref(), limit, offset);
                         Response::TaskList {
                             queue,
                             tasks,
@@ -1225,7 +1227,7 @@ impl Server {
                 // dump.
                 match self.store_if_exists(&mut stores, &queue) {
                     Ok(Some(store)) => {
-                        let (tasks, total) = store.list_tasks(None, limit, offset);
+                        let (tasks, total) = store.list_tasks(None, None, limit, offset);
                         Response::Dumped {
                             queue,
                             tasks,
