@@ -40,6 +40,12 @@
 //! idle worker makes one request per N seconds instead of two per
 //! second. See `docs/long-polling.md`.
 //!
+//! Parallel handlers: `--concurrency N` runs N handler threads, each
+//! with its own connection, so slow tasks overlap instead of queueing
+//! behind each other (`--max-tasks` is a soft cap there: up to N-1
+//! extra tasks may slip past it). A drain still finishes every
+//! in-flight task. See `docs/concurrent-worker.md`.
+//!
 //! Protected servers: `--auth-token <token>` (or the `RQ_TOKEN`
 //! environment variable) authenticates the worker — and its
 //! heartbeat thread — against a server started with
@@ -68,13 +74,14 @@ struct Args {
     stop_file: Option<String>,
     heartbeat_secs: Option<u64>,
     long_poll_secs: Option<u64>,
+    concurrency: usize,
     auth_token: Option<String>,
     tls_ca: Option<String>,
     tls_server_name: Option<String>,
 }
 
 fn usage() -> String {
-    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N] [--stop-file <path>] [--heartbeat-secs N] [--long-poll-secs N] [--auth-token <token>] [--tls-ca <path>] [--tls-server-name <name>]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy\n  --stop-file <path> drains the worker gracefully when the file appears (current task finishes, then it exits)\n  --heartbeat-secs N renews the claim every N seconds while a task runs, so a slow handler keeps its lease; pick N well under --visibility-timeout\n  --long-poll-secs N waits up to N seconds server-side for a task instead of polling every --poll-ms (max 20); the worker does not sleep after an empty long-poll\n  --auth-token <token> authenticates against a protected server (or set RQ_TOKEN)\n  --tls-ca <path> connects over TLS, trusting this CA (or the server's self-signed cert); --tls-server-name <name> overrides the expected server name (default localhost)".to_string()
+    "usage: rq-worker [--addr <host:port>] --queue <name> (--exec <cmd...> | --dry-run) [--max-tasks N] [--poll-ms 500] [--visibility-timeout 30] [--backoff N] [--stop-file <path>] [--heartbeat-secs N] [--long-poll-secs N] [--concurrency N] [--auth-token <token>] [--tls-ca <path>] [--tls-server-name <name>]\n  --backoff N overrides each task's retry policy with a fixed N-second delay; omit it to use the task policy\n  --stop-file <path> drains the worker gracefully when the file appears (current task finishes, then it exits)\n  --heartbeat-secs N renews the claim every N seconds while a task runs, so a slow handler keeps its lease; pick N well under --visibility-timeout\n  --long-poll-secs N waits up to N seconds server-side for a task instead of polling every --poll-ms (max 20); the worker does not sleep after an empty long-poll\n  --concurrency N runs N handler threads at once (default 1); each thread has its own connection, and a drain still finishes every in-flight task\n  --auth-token <token> authenticates against a protected server (or set RQ_TOKEN)\n  --tls-ca <path> connects over TLS, trusting this CA (or the server's self-signed cert); --tls-server-name <name> overrides the expected server name (default localhost)".to_string()
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -91,6 +98,7 @@ fn parse_args() -> Result<Args, String> {
         stop_file: None,
         heartbeat_secs: None,
         long_poll_secs: None,
+        concurrency: 1,
         // The flag wins over the environment, so a one-off token
         // does not have to be exported into the shell.
         auth_token: env::var("RQ_TOKEN").ok(),
@@ -158,6 +166,18 @@ fn parse_args() -> Result<Args, String> {
                 }
                 args.long_poll_secs = Some(secs);
             }
+            "--concurrency" => {
+                i += 1;
+                let v = raw.get(i).ok_or("--concurrency needs a number")?;
+                let n: usize = v.parse().map_err(|_| "--concurrency needs a number")?;
+                if n == 0 || n > rust_queue::MAX_CONCURRENCY {
+                    return Err(format!(
+                        "--concurrency must be 1..={}",
+                        rust_queue::MAX_CONCURRENCY
+                    ));
+                }
+                args.concurrency = n;
+            }
             "--auth-token" => {
                 i += 1;
                 args.auth_token = Some(raw.get(i).ok_or("--auth-token needs a token")?.clone());
@@ -194,7 +214,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
-fn exec_handler(cmd: Vec<String>) -> impl FnMut(&Task) -> Result<(), HandlerError> {
+fn exec_handler(cmd: Vec<String>) -> impl Fn(&Task) -> Result<(), HandlerError> {
     move |task: &Task| {
         let payload = serde_json::to_string(&task.payload).unwrap_or_default();
         let status = Command::new(&cmd[0])
@@ -278,6 +298,7 @@ fn run() -> Result<(), String> {
         stop_file: args.stop_file.map(std::path::PathBuf::from),
         heartbeat_secs: args.heartbeat_secs.map(Duration::from_secs),
         long_poll_secs: args.long_poll_secs.map(Duration::from_secs),
+        concurrency: args.concurrency,
         auth_token: args.auth_token.clone(),
         #[cfg(feature = "tls")]
         tls,
@@ -292,14 +313,24 @@ fn run() -> Result<(), String> {
         args.queue, args.addr, mode
     );
     let mut worker = Worker::new(client, config);
-    let stats = match &args.exec {
-        Some(cmd) => worker.run(exec_handler(cmd.clone())),
-        None => worker.run(dry_run_handler),
+    // A concurrency above 1 needs an Fn handler (it runs on several
+    // threads at once); exec_handler and dry_run_handler both are
+    // Fn, so the same handlers work either way.
+    let stats = if args.concurrency > 1 {
+        match &args.exec {
+            Some(cmd) => worker.run_concurrent(exec_handler(cmd.clone())),
+            None => worker.run_concurrent(dry_run_handler),
+        }
+    } else {
+        match &args.exec {
+            Some(cmd) => worker.run(exec_handler(cmd.clone())),
+            None => worker.run(dry_run_handler),
+        }
     }
     .map_err(|e| e.to_string())?;
     eprintln!(
-        "rq-worker: done — processed={} acked={} failed={} dead={} errors={} drained={}",
-        stats.processed, stats.acked, stats.failed, stats.dead, stats.errors, stats.drained
+        "rq-worker: done — processed={} acked={} failed={} dead={} errors={} peak_in_flight={} drained={}",
+        stats.processed, stats.acked, stats.failed, stats.dead, stats.errors, stats.peak_in_flight, stats.drained
     );
     Ok(())
 }
