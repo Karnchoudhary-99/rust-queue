@@ -12,6 +12,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy -- -D warnings
       - run: cargo test
+      # The std-only build (no TLS) must keep compiling: TLS is a
+      # default feature, not a hard dependency.
+      - run: cargo test --no-default-features
       # Smoke-test the benchmark harness (small N; numbers are not
       # asserted — they vary by runner — only that it runs cleanly).
       - run: cargo run --release --bin rq-bench -- --quick
