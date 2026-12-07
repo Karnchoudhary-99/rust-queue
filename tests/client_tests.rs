@@ -59,6 +59,57 @@ fn client_claim_empty_returns_none() {
 }
 
 #[test]
+fn client_claim_any_returns_winning_queue_and_task() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+    client
+        .enqueue(
+            "default",
+            Task::new(
+                "default-task",
+                "default",
+                serde_json::json!({"job": "nightly-report"}),
+            ),
+        )
+        .expect("enqueue default");
+    // The empty urgent queue is skipped; the answer names default.
+    let (queue, claimed) = client
+        .claim_any(&["urgent", "default"], 30)
+        .expect("claim_any")
+        .expect("a task");
+    assert_eq!(queue, "default");
+    assert_eq!(claimed.task.id, "default-task");
+    // The winning queue is the one to ack against.
+    client.ack(&queue, &claimed.task.id).expect("ack");
+    // Both queues empty now.
+    assert!(client
+        .claim_any(&["urgent", "default"], 30)
+        .expect("claim_any")
+        .is_none());
+    // And the long-poll variant waits across queues: a task landing
+    // in the second queue mid-wait is served.
+    let waiter_addr = addr;
+    let waiter = thread::spawn(move || {
+        let mut client = connect(&waiter_addr);
+        let start = std::time::Instant::now();
+        let claimed = client
+            .claim_any_wait(&["urgent", "default"], 30, 5)
+            .expect("claim_any_wait");
+        (claimed.map(|(q, c)| (q, c.task.id)), start.elapsed())
+    });
+    thread::sleep(Duration::from_millis(600));
+    let mut producer = connect(&addr);
+    producer.enqueue("default", task("late")).expect("enqueue");
+    let (claimed, waited) = waiter.join().expect("waiter thread");
+    assert_eq!(
+        claimed.as_ref().map(|(q, id)| (q.as_str(), id.as_str())),
+        Some(("default", "late"))
+    );
+    assert!(waited >= Duration::from_millis(500), "waited {waited:?}");
+    assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+}
+
+#[test]
 fn client_claim_wait_returns_task_enqueued_mid_wait() {
     let addr = start_server(Server::in_memory());
     // The test client connects with a 5 s timeout — shorter than
