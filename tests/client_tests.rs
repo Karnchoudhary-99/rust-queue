@@ -1430,3 +1430,32 @@ fn cli_worker_with_auth_token_consumes_tasks() {
     let status = checker.status("jobs").expect("status");
     assert_eq!((status.queued, status.claimed, status.dead), (0, 0, 0));
 }
+
+#[test]
+fn client_cancel_round_trip() {
+    let addr = start_server(Server::in_memory());
+    let mut client = connect(&addr);
+
+    client.enqueue("q", task("a")).expect("enqueue a");
+    client.enqueue("q", task("b")).expect("enqueue b");
+
+    // Cancel a queued task: it never runs — the next claim is b.
+    client.cancel("q", "a").expect("cancel");
+    let claimed = client.claim("q", 30).expect("claim").expect("a task");
+    assert_eq!(claimed.task.id, "b");
+
+    // A claimed task cannot be cancelled, and an unknown id is a
+    // server error, not a silent no-op.
+    let err = client.cancel("q", "b").unwrap_err();
+    assert!(matches!(err, ClientError::Server(_)), "got {err:?}");
+    let err = client.cancel("q", "nope").unwrap_err();
+    assert!(matches!(err, ClientError::Server(_)), "got {err:?}");
+    // The cancelled id is gone from the queue entirely.
+    assert!(client.get_task("q", "a").expect("get").is_none());
+    assert!(client.get_task("q", "b").expect("get").is_some());
+
+    // Stats count the cancellation for this process's lifetime.
+    let stats = client.queue_stats("q").expect("stats");
+    assert_eq!(stats.total_cancelled, 1);
+    assert_eq!(stats.total_enqueued, 2);
+}
