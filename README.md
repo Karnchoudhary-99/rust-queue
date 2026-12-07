@@ -320,6 +320,18 @@ The roadmap is complete; the pace rule holds the public flip until
   `GET /queues/<name>/tasks?label=` carry it. Labels travel with
   the task through journals, snapshots, and dumps, and never affect
   claiming. See [docs/task-labels.md](docs/task-labels.md).
+- [x] Multi-queue claim (2026-12-07): the wire `claim_any` op
+  claims the highest-priority ready task from the first queue in a
+  given list that has one — the answer is the existing `claimed`
+  response, whose `queue` names where the task came from. Order is
+  the priority: a busy first queue starves later ones by design.
+  A paused queue is skipped; an empty list and a bad name are
+  errors, validated before any claim is attempted; `wait_secs`
+  long-polls across all listed queues. Served claims count in
+  `rust_queue_claimed_total` like a plain claim. `Client::claim_any`
+  / `claim_any_wait` return the winning queue with the claim, and
+  `rq claim-any` demos the three outcomes. See
+  [docs/multi-queue-claim.md](docs/multi-queue-claim.md).
 
 ## Quick start
 
