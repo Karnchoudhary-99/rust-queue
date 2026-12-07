@@ -1200,3 +1200,64 @@ fn cancelled_task_stays_cancelled_across_reopen() {
     assert_eq!(pq.queue().get("t2").unwrap().state, TaskState::Claimed);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn visibility_timeout_survives_journal_replay() {
+    let dir = tmpdir("pq-vistimeout-journal");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.set_visibility_timeout(300).unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+    } // "crash": drop without checkpoint, journal only
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().visibility_timeout_secs(), 300);
+    assert_eq!(pq.queue().len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn visibility_timeout_survives_checkpoint_snapshot() {
+    let dir = tmpdir("pq-vistimeout-checkpoint");
+    {
+        let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+        pq.set_visibility_timeout(600).unwrap();
+        pq.enqueue(demo_task("t1")).unwrap();
+        pq.checkpoint().unwrap();
+    }
+    let pq = PersistentQueue::open(&dir, "demo").unwrap();
+    assert_eq!(pq.queue().visibility_timeout_secs(), 600);
+    assert_eq!(pq.queue().len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn visibility_timeout_rejection_journals_nothing() {
+    let dir = tmpdir("pq-vistimeout-reject");
+    let mut pq = PersistentQueue::open(&dir, "demo").unwrap();
+    pq.set_visibility_timeout(120).unwrap();
+    assert!(pq.set_visibility_timeout(0).is_err());
+    assert!(pq.set_visibility_timeout(86_401).is_err());
+    assert_eq!(pq.queue().visibility_timeout_secs(), 120);
+    let journal = fs::read_to_string(dir.join("journal.log")).unwrap();
+    assert_eq!(journal.lines().count(), 1);
+    assert!(journal.contains("visibility_timeout_set"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_without_visibility_timeout_defaults_to_thirty() {
+    // Snapshots written before the timeout existed carry no field:
+    // they must still load, with the historical 30 s behaviour.
+    let dir = tmpdir("pq-vistimeout-oldsnap");
+    let path = dir.join("snapshot.json");
+    fs::write(
+        &path,
+        r#"{"format_version":1,"queue":"demo","tasks":[],"dead":[],"max_depth":null,"aging":null,"rate_limit":null,"results":[],"paused":false}"#,
+    )
+    .unwrap();
+    let snap = Snapshot::read_from(&path).unwrap().unwrap();
+    assert_eq!(snap.visibility_timeout_secs, 30);
+    let q = Queue::restore(snap);
+    assert_eq!(q.visibility_timeout_secs(), 30);
+    let _ = fs::remove_dir_all(&dir);
+}
