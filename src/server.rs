@@ -134,6 +134,11 @@ pub struct Server {
     /// never logged and never leaves the process except in the
     /// constant-time comparison in [`Server::authenticate`].
     auth_token: Option<std::sync::Arc<str>>,
+    /// TLS config, when TLS is enabled (see
+    /// [`Server::with_tls_config`]). `None` means plain TCP, as
+    /// before. Present only with the `tls` feature.
+    #[cfg(feature = "tls")]
+    tls_config: Option<std::sync::Arc<rustls::ServerConfig>>,
 }
 
 impl Clone for Server {
@@ -148,6 +153,8 @@ impl Clone for Server {
             draining: Arc::clone(&self.draining),
             in_flight: Arc::clone(&self.in_flight),
             auth_token: self.auth_token.clone(),
+            #[cfg(feature = "tls")]
+            tls_config: self.tls_config.clone(),
         }
     }
 }
@@ -180,6 +187,8 @@ impl Server {
             draining: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(AtomicUsize::new(0)),
             auth_token: None,
+            #[cfg(feature = "tls")]
+            tls_config: None,
         }
     }
 
@@ -212,6 +221,61 @@ impl Server {
     /// authenticate and admin requests must carry a Bearer header.
     pub fn requires_auth(&self) -> bool {
         self.auth_token.is_some()
+    }
+
+    /// Serve the wire protocol over TLS (see `docs/tls.md`) with a
+    /// pre-built rustls config. Returns the server so the call
+    /// chains after [`Server::in_memory`] / [`Server::durable`]:
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "tls")]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use rust_queue::Server;
+    /// let config = rust_queue::tls::load_server_config(
+    ///     std::path::Path::new("server.crt"),
+    ///     std::path::Path::new("server.key"),
+    /// )?;
+    /// let _server = Server::in_memory().with_tls_config(config);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Only the wire port is TLS: the admin HTTP port stays plain
+    /// HTTP. A client that speaks plain TCP to a TLS server gets
+    /// its connection closed after a failed handshake — the two
+    /// protocols are never mixed on one port.
+    #[cfg(feature = "tls")]
+    pub fn with_tls_config(self, config: rustls::ServerConfig) -> Self {
+        Self {
+            tls_config: Some(std::sync::Arc::new(config)),
+            ..self
+        }
+    }
+
+    /// Like [`Server::with_tls_config`], loading the certificate
+    /// chain and private key from PEM files. Fails (instead of
+    /// serving plain by accident) when either file is missing or
+    /// unparseable, or the key does not match the certificate.
+    #[cfg(feature = "tls")]
+    pub fn with_tls_files(
+        self,
+        cert_path: &std::path::Path,
+        key_path: &std::path::Path,
+    ) -> Result<Self, crate::tls::TlsError> {
+        let config = crate::tls::load_server_config(cert_path, key_path)?;
+        Ok(self.with_tls_config(config))
+    }
+
+    /// True when TLS is enabled on the wire port.
+    #[cfg(feature = "tls")]
+    pub fn tls_enabled(&self) -> bool {
+        self.tls_config.is_some()
+    }
+
+    /// The TLS config, if one is set (cloned `Arc`, cheap).
+    #[cfg(feature = "tls")]
+    fn tls_config(&self) -> Option<std::sync::Arc<rustls::ServerConfig>> {
+        self.tls_config.clone()
     }
 
     /// Check a presented token against the configured one. When no
@@ -1412,6 +1476,15 @@ impl Server {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let server = self.clone();
+                    // A TLS server wraps the socket before the
+                    // connection loop runs: the handshake happens
+                    // first, so a plain-TCP client never reaches a
+                    // queue op. The plain path is unchanged.
+                    #[cfg(feature = "tls")]
+                    if let Some(config) = server.tls_config() {
+                        std::thread::spawn(move || server.serve_conn_tls(stream, config));
+                        continue;
+                    }
                     std::thread::spawn(move || server.serve_conn(stream));
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1480,8 +1553,56 @@ impl Server {
                 return;
             }
         };
-        let mut reader = BufReader::new(reader_stream);
-        let mut writer = BufWriter::new(stream);
+        let reader = BufReader::new(reader_stream);
+        let writer = BufWriter::new(stream);
+        self.serve_conn_io(reader, writer);
+    }
+
+    /// One TLS client connection: handshake first, then the same
+    /// request/response loop as [`Server::serve_conn`]. A failed
+    /// handshake is counted and the connection closed — a
+    /// plain-TCP client on a TLS port never reaches a queue op.
+    #[cfg(feature = "tls")]
+    fn serve_conn_tls(&self, stream: TcpStream, config: std::sync::Arc<rustls::ServerConfig>) {
+        if let Err(e) = stream.set_nodelay(true) {
+            eprintln!("rq-server: set_nodelay: {e}");
+        }
+        let conn = match rustls::ServerConnection::new(config) {
+            Ok(conn) => conn,
+            Err(e) => {
+                eprintln!("rq-server: tls connection: {e}");
+                self.metrics.inc_tls_handshake_failures();
+                return;
+            }
+        };
+        // Clone the socket before wrapping it: the shared stream
+        // needs a second handle for timeouts (see tls.rs).
+        let sock = match stream.try_clone() {
+            Ok(sock) => sock,
+            Err(e) => {
+                eprintln!("rq-server: clone stream: {e}");
+                self.metrics.inc_tls_handshake_failures();
+                return;
+            }
+        };
+        let tls = crate::tls::ServerTlsStream::new(rustls::StreamOwned::new(conn, stream), sock);
+        if let Err(e) = tls.handshake(crate::tls::HANDSHAKE_TIMEOUT) {
+            eprintln!("rq-server: tls handshake failed: {e}");
+            self.metrics.inc_tls_handshake_failures();
+            return;
+        }
+        self.metrics.inc_tls_handshakes();
+        let reader = BufReader::new(tls.clone());
+        let writer = BufWriter::new(tls);
+        self.serve_conn_io(reader, writer);
+    }
+
+    /// The request/response loop shared by the plain and TLS
+    /// connection handlers: read one NDJSON line, answer one
+    /// response line, until the client closes the connection or
+    /// sends a bad line. Generic over the stream halves so the
+    /// same loop serves `TcpStream` and a TLS stream.
+    fn serve_conn_io<R: Read, W: Write>(&self, mut reader: BufReader<R>, mut writer: BufWriter<W>) {
         // On a protected server a connection starts unauthenticated
         // and must send `{"op":"authenticate",...}` first: any other
         // request is rejected and the connection closed, so an
@@ -1560,7 +1681,7 @@ impl Server {
     }
 }
 
-fn write_response(writer: &mut BufWriter<TcpStream>, resp: &Response) -> std::io::Result<()> {
+fn write_response<W: Write>(writer: &mut BufWriter<W>, resp: &Response) -> std::io::Result<()> {
     writer.write_all(encode_response(resp).as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()
