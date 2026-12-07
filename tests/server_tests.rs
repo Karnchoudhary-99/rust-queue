@@ -3146,3 +3146,141 @@ fn cancel_stays_available_while_draining() {
     });
     assert!(matches!(status, Response::Status { queued: 1, .. }));
 }
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock before epoch")
+        .as_secs()
+}
+
+#[test]
+fn visibility_timeout_set_over_the_wire_and_reported_in_status() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("t1"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    // A fresh queue reports the 30 s default.
+    match client.request(&Request::Status {
+        queue: "emails".into(),
+    }) {
+        Response::Status {
+            visibility_timeout_secs,
+            ..
+        } => assert_eq!(visibility_timeout_secs, 30),
+        other => panic!("unexpected response: {other:?}"),
+    }
+    let set = client.request(&Request::SetVisibilityTimeout {
+        queue: "emails".into(),
+        secs: 300,
+    });
+    assert!(
+        matches!(set, Response::VisibilityTimeoutSet { secs: 300, .. }),
+        "got {set:?}"
+    );
+    match client.request(&Request::Status {
+        queue: "emails".into(),
+    }) {
+        Response::Status {
+            visibility_timeout_secs,
+            ..
+        } => assert_eq!(visibility_timeout_secs, 300),
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // A claim with no per-call timeout takes the queue's 300 s lease.
+    let before = now_secs();
+    match client.request(&Request::Claim {
+        queue: "emails".into(),
+        wait_secs: 0,
+        visibility_timeout_secs: None,
+    }) {
+        Response::Claimed {
+            task: Some(claimed),
+            ..
+        } => {
+            assert_eq!(claimed.task.id, "t1");
+            assert!(claimed.claim_deadline >= before + 300);
+            assert!(claimed.claim_deadline <= before + 301);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // An explicit per-call timeout overrides the queue's for one claim.
+    client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("t2"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    let before = now_secs();
+    match client.request(&Request::Claim {
+        queue: "emails".into(),
+        wait_secs: 0,
+        visibility_timeout_secs: Some(5),
+    }) {
+        Response::Claimed {
+            task: Some(claimed),
+            ..
+        } => {
+            assert_eq!(claimed.task.id, "t2");
+            assert!(claimed.claim_deadline >= before + 5);
+            assert!(claimed.claim_deadline <= before + 6);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // Out of range is an error and leaves the configured timeout alone.
+    let bad = client.request(&Request::SetVisibilityTimeout {
+        queue: "emails".into(),
+        secs: 0,
+    });
+    assert!(matches!(bad, Response::Error { .. }), "got {bad:?}");
+    match client.request(&Request::Status {
+        queue: "emails".into(),
+    }) {
+        Response::Status {
+            visibility_timeout_secs,
+            ..
+        } => assert_eq!(visibility_timeout_secs, 300),
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+#[test]
+fn visibility_timeout_claim_many_uses_queue_timeout() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for id in ["a", "b"] {
+        client.request(&Request::Enqueue {
+            queue: "emails".into(),
+            task: task(id),
+            delay_secs: 0,
+            ttl_secs: 0,
+        });
+    }
+    assert!(matches!(
+        client.request(&Request::SetVisibilityTimeout {
+            queue: "emails".into(),
+            secs: 600,
+        }),
+        Response::VisibilityTimeoutSet { secs: 600, .. }
+    ));
+    let before = now_secs();
+    match client.request(&Request::ClaimMany {
+        queue: "emails".into(),
+        wait_secs: 0,
+        visibility_timeout_secs: None,
+        count: 2,
+    }) {
+        Response::ClaimedMany { tasks, .. } => {
+            assert_eq!(tasks.len(), 2);
+            for claimed in &tasks {
+                assert!(claimed.claim_deadline >= before + 600);
+                assert!(claimed.claim_deadline <= before + 601);
+            }
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
