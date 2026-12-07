@@ -39,6 +39,18 @@ impl Client {
         decode_response(&line).expect("parse response")
     }
 
+    /// Read one raw response line; `None` when the server closed
+    /// the connection without answering (the auth gate closes
+    /// rejected connections, so this is how those tests observe it).
+    fn read_raw(&mut self) -> Option<String> {
+        let mut out = String::new();
+        match self.reader.read_line(&mut out) {
+            Ok(0) => None,
+            Ok(_) => Some(out),
+            Err(_) => None,
+        }
+    }
+
     /// Send a raw line (no JSON encoding) and read one raw response line.
     fn raw(&mut self, line: &str) -> String {
         self.writer.write_all(line.as_bytes()).expect("write raw");
@@ -2950,4 +2962,106 @@ fn import_rejected_while_draining_dump_still_works() {
         offset: 0,
     });
     assert!(matches!(dumped, Response::Dumped { total: 1, .. }));
+}
+
+#[test]
+fn wire_auth_gate_rejects_unauthenticated_and_wrong_token() {
+    let server = Server::in_memory().with_auth_token("secret");
+    let metrics = server.metrics();
+    let addr = start_server(server);
+
+    // No authentication at all: the request is rejected and the
+    // connection is closed — the client never learns whether the
+    // queue exists.
+    let mut raw = Client::connect(&addr);
+    let resp = raw.request(&Request::Ping);
+    assert!(
+        matches!(&resp, Response::Error { message } if message.contains("authentication required")),
+        "unexpected response: {resp:?}"
+    );
+    assert_eq!(raw.read_raw(), None);
+
+    // Wrong token: one try, then the connection is closed.
+    let mut raw = Client::connect(&addr);
+    let resp = raw.request(&Request::Authenticate {
+        token: "nope".into(),
+    });
+    assert!(
+        matches!(&resp, Response::Error { message } if message == "authentication failed"),
+        "unexpected response: {resp:?}"
+    );
+    assert_eq!(raw.read_raw(), None);
+
+    // Right token: the connection authenticates and works normally.
+    let mut raw = Client::connect(&addr);
+    assert!(matches!(
+        raw.request(&Request::Authenticate {
+            token: "secret".into()
+        }),
+        Response::Authenticated
+    ));
+    assert!(matches!(raw.request(&Request::Ping), Response::Pong));
+    let enqueued = raw.request(&Request::Enqueue {
+        queue: "jobs".into(),
+        task: task("j1"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    assert!(matches!(enqueued, Response::Enqueued { .. }));
+
+    // Both rejections counted; the successful auth is not a failure.
+    assert_eq!(metrics.snapshot().auth_failures, 2);
+}
+
+#[test]
+fn admin_requires_bearer_token_when_auth_is_set() {
+    use std::io::Read;
+    fn http(addr: &std::net::SocketAddr, path: &str, auth: Option<&str>) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect admin");
+        let mut req = format!("GET {path} HTTP/1.1\r\nHost: x\r\n");
+        if let Some(token) = auth {
+            req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).expect("write http");
+        let mut out = String::new();
+        stream.read_to_string(&mut out).expect("read http");
+        out
+    }
+
+    let server = Server::in_memory().with_auth_token("secret");
+    let metrics = server.metrics();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    thread::spawn(move || rust_queue::serve_admin(listener, server).expect("serve admin"));
+
+    let no_auth = http(&addr, "/healthz", None);
+    assert!(
+        no_auth.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+        "{no_auth}"
+    );
+    assert!(no_auth.contains(r#""error":"unauthorized""#));
+    let wrong = http(&addr, "/healthz", Some("nope"));
+    assert!(
+        wrong.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+        "{wrong}"
+    );
+    let ok = http(&addr, "/healthz", Some("secret"));
+    assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+    assert!(ok.contains(r#""status":"ok""#));
+    assert_eq!(metrics.snapshot().auth_failures, 2);
+
+    // And a server without a token answers without any header.
+    let plain = Server::in_memory();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    thread::spawn(move || rust_queue::serve_admin(listener, plain).expect("serve admin"));
+    let health = http(&addr, "/healthz", None);
+    assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "{health}");
+}
+
+#[test]
+#[should_panic(expected = "auth token must not be empty")]
+fn empty_auth_token_is_rejected() {
+    let _ = Server::in_memory().with_auth_token("");
 }

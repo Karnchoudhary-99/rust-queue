@@ -1124,3 +1124,180 @@ fn client_import_reports_skips() {
     assert_eq!(skipped[0].0, "a");
     assert!(skipped[0].1.contains("already exists"), "{}", skipped[0].1);
 }
+
+#[test]
+fn client_connect_auth_succeeds_with_right_token_and_fails_with_wrong() {
+    let addr = start_server(Server::in_memory().with_auth_token("secret"));
+
+    // Wrong token fails at connect, before any queue op is attempted.
+    let err = Client::connect_auth(&addr.to_string(), "nope").expect_err("wrong token must fail");
+    assert!(
+        matches!(&err, ClientError::Server(msg) if msg == "authentication failed"),
+        "unexpected error: {err:?}"
+    );
+
+    // Right token: full round-trip works.
+    let mut client = Client::connect_auth(&addr.to_string(), "secret").expect("connect_auth");
+    client.ping().expect("ping");
+    let id = client.enqueue("emails", task("t1")).expect("enqueue");
+    assert_eq!(id, "t1");
+
+    // connect_auth also works against a server with no token at all:
+    // auth off means any token is accepted.
+    let plain_addr = start_server(Server::in_memory());
+    let mut client =
+        Client::connect_auth(&plain_addr.to_string(), "anything").expect("connect_auth plain");
+    client.ping().expect("ping plain");
+}
+
+#[test]
+fn client_authenticate_on_plain_connection() {
+    let addr = start_server(Server::in_memory().with_auth_token("secret"));
+
+    // A plain connect leaves the connection unauthenticated: the
+    // first queue op is rejected by the gate.
+    let mut client = connect(&addr);
+    let err = client.ping().expect_err("ping without auth must fail");
+    assert!(
+        matches!(&err, ClientError::Server(msg) if msg.contains("authentication required")),
+        "unexpected error: {err:?}"
+    );
+
+    // A fresh plain connection can authenticate by hand.
+    let mut client = connect(&addr);
+    client.authenticate("secret").expect("authenticate");
+    client.ping().expect("ping after auth");
+
+    // And the wrong token fails the same way, closing the connection.
+    let mut client = connect(&addr);
+    let err = client
+        .authenticate("nope")
+        .expect_err("wrong token must fail");
+    assert!(
+        matches!(&err, ClientError::Server(msg) if msg == "authentication failed"),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn worker_heartbeat_authenticates_on_protected_server() {
+    let addr = start_server(Server::in_memory().with_auth_token("secret"));
+    let mut seeder = Client::connect_auth(&addr.to_string(), "secret").expect("connect_auth");
+    seeder.enqueue("jobs", task("slow")).expect("enqueue");
+    drop(seeder);
+
+    // A second client tries to steal the task 5s in — past the 4s
+    // visibility timeout. Without the heartbeat it would succeed;
+    // with it, the lease is still alive. The checker authenticates
+    // too: on a protected server an unauthenticated claim never
+    // reaches the queue.
+    let addr_for_checker = addr;
+    let stolen = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(5));
+        let mut checker =
+            Client::connect_auth(&addr_for_checker.to_string(), "secret").expect("connect_auth");
+        checker
+            .claim("jobs", 30)
+            .expect("checker claim")
+            .map(|c| c.task.id)
+    });
+
+    let config = WorkerConfig {
+        queue: "jobs".to_string(),
+        visibility_timeout_secs: 4,
+        heartbeat_secs: Some(Duration::from_secs(1)),
+        poll_interval: Duration::from_millis(10),
+        max_tasks: Some(1),
+        auth_token: Some("secret".to_string()),
+        ..WorkerConfig::default()
+    };
+    let worker_client = Client::connect_auth(&addr.to_string(), "secret").expect("connect_auth");
+    let mut worker = Worker::new(worker_client, config);
+    let stats = worker
+        .run(|_: &Task| {
+            // Slower than the 4s visibility timeout: without the
+            // heartbeat this task would be reclaimed mid-work.
+            thread::sleep(Duration::from_secs(6));
+            Ok(())
+        })
+        .expect("worker run");
+    assert_eq!((stats.processed, stats.acked), (1, 1));
+    assert_eq!(stolen.join().expect("checker thread"), None);
+}
+
+#[test]
+fn cli_worker_with_auth_token_consumes_tasks() {
+    use std::process::{Command, Stdio};
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port()
+    }
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_rq-server"))
+        .arg("--addr")
+        .arg(addr.to_string())
+        .arg("--auth-token")
+        .arg("secret")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rq-server");
+    struct Guard(std::process::Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = Guard(child);
+    // Wait until the server accepts connections.
+    for _ in 0..100 {
+        if TcpStream::connect(addr).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // A plain client cannot enqueue on the protected server.
+    let mut plain = connect(&addr);
+    assert!(plain.enqueue("jobs", task("cli-auth")).is_err());
+    drop(plain);
+
+    // An authenticated client can.
+    let mut client = Client::connect_auth(&addr.to_string(), "secret").expect("connect_auth");
+    client.enqueue("jobs", task("cli-auth")).expect("enqueue");
+    drop(client);
+
+    // rq-worker with the flag consumes the task.
+    let out = Command::new(env!("CARGO_BIN_EXE_rq-worker"))
+        .arg("--addr")
+        .arg(addr.to_string())
+        .arg("--queue")
+        .arg("jobs")
+        .arg("--dry-run")
+        .arg("--max-tasks")
+        .arg("1")
+        .arg("--auth-token")
+        .arg("secret")
+        .output()
+        .expect("run rq-worker");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("cli-auth"),
+        "stdout was: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let mut checker = Client::connect_auth(&addr.to_string(), "secret").expect("connect_auth");
+    let status = checker.status("jobs").expect("status");
+    assert_eq!((status.queued, status.claimed, status.dead), (0, 0, 0));
+}
