@@ -98,6 +98,15 @@ println!("acked={} failed={} dead={}", stats.acked, stats.failed, stats.dead);
   server started with `rq-server --tls-cert … --tls-key …`.
   Connect the main client with `Client::connect_tls`. See
   [tls.md](tls.md).
+- Parallel handlers: `WorkerConfig.concurrency` (`--concurrency`
+  on the CLI, 1..=64, default 1) runs N handler threads at once via
+  `Worker::run_concurrent` / `run_concurrent_with_result`, each
+  with its own connection, so slow handlers overlap. The handler
+  must be `Fn`, not `FnMut`. `max_tasks` is a soft cap there (up
+  to `concurrency - 1` extra tasks may slip past it), and
+  `stats.peak_in_flight` reports the observed overlap. A drain
+  still finishes every in-flight task. See
+  [concurrent-worker.md](concurrent-worker.md).
 
 ## `rq-worker`: the CLI consumer
 
@@ -125,7 +134,8 @@ Flags: `--addr` (default `127.0.0.1:7878`), `--queue` (required),
 `--stop-file` (drain when the file appears), `--heartbeat-secs`
 (renew the claim every N seconds while a task runs; pick N well
 under `--visibility-timeout`), `--long-poll-secs` (wait up to N
-seconds server-side for a task instead of polling; max 20).
+seconds server-side for a task instead of polling; max 20),
+`--concurrency` (run N handler threads at once; default 1).
 
 ## Honest limitations
 

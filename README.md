@@ -277,6 +277,19 @@ The roadmap is complete; the pace rule holds the public flip until
   is still the shared secret, now inside the encrypted session.
   `rq tls` demos the three outcomes (plain / wrong CA / right CA).
   See [docs/tls.md](docs/tls.md).
+- [x] Concurrent worker (2026-12-07): `WorkerConfig.concurrency`
+  (1..=64) runs N handler threads at once via
+  `Worker::run_concurrent` / `run_concurrent_with_result`, each
+  with its own connection (TLS + auth when configured), so slow
+  handlers overlap instead of queueing behind each other — 8 tasks
+  with a 200 ms handler take ~1.7 s with 1 thread vs ~0.5 s with 4.
+  One task is still claimed by exactly one thread; a drain still
+  finishes every in-flight task; `max_tasks` is a documented soft
+  cap (up to `concurrency - 1` extra tasks may slip past it); and
+  `WorkerStats.peak_in_flight` reports the observed overlap.
+  `rq-worker --concurrency N` on the CLI; `rq concurrent` demos
+  the wall-clock difference. See
+  [docs/concurrent-worker.md](docs/concurrent-worker.md).
 
 ## Quick start
 

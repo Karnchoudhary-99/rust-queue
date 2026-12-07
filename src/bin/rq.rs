@@ -195,6 +195,14 @@ fn run() -> Result<(), String> {
         return reprioritize_demo(now);
     }
 
+    // The concurrent-worker demo runs against a real server on an
+    // ephemeral port: 8 tasks with a 200 ms handler, first with 1
+    // thread (sequential, ~1.6 s) then with 4 threads (~0.4 s) — the
+    // wall clock shows the overlap, and peak_in_flight reports it.
+    if command.as_deref() == Some("concurrent") {
+        return concurrent_demo();
+    }
+
     match data_dir {
         None => {
             let mut q = Queue::new("demo");
@@ -847,6 +855,63 @@ fn longpoll_demo() -> Result<(), String> {
     producer
         .join()
         .map_err(|e| format!("producer thread panicked: {e:?}"))??;
+    Ok(())
+}
+
+fn concurrent_demo() -> Result<(), String> {
+    // The overlap only shows against a real server: each handler
+    // thread needs its own connection, and an in-memory queue has
+    // no connections at all.
+    let server = rust_queue::Server::in_memory();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = server.serve(listener);
+    });
+    let seed = |addr: std::net::SocketAddr| -> Result<(), String> {
+        let mut producer =
+            rust_queue::Client::connect(&addr.to_string()).map_err(|e| e.to_string())?;
+        for i in 0..8 {
+            producer
+                .enqueue(
+                    "concurrent-demo",
+                    Task::new(
+                        format!("task-{i}"),
+                        "concurrent-demo",
+                        serde_json::json!({"job": i}),
+                    ),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    };
+    println!("8 tasks per run; each handler sleeps 200 ms");
+    for concurrency in [1usize, 4] {
+        seed(addr)?;
+        let config = rust_queue::WorkerConfig {
+            queue: "concurrent-demo".to_string(),
+            concurrency,
+            poll_interval: std::time::Duration::from_millis(10),
+            max_tasks: Some(8),
+            ..rust_queue::WorkerConfig::default()
+        };
+        let client = rust_queue::Client::connect(&addr.to_string()).map_err(|e| e.to_string())?;
+        let mut worker = rust_queue::Worker::new(client, config);
+        let start = std::time::Instant::now();
+        let stats = worker
+            .run_concurrent(|_: &rust_queue::Task| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        println!(
+            "concurrency {concurrency}: processed={} acked={} peak_in_flight={} in {:.2}s",
+            stats.processed,
+            stats.acked,
+            stats.peak_in_flight,
+            start.elapsed().as_secs_f32()
+        );
+    }
     Ok(())
 }
 
