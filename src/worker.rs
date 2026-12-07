@@ -148,6 +148,16 @@ pub struct WorkerConfig {
     /// server would be rejected and long handlers would lose their
     /// claim mid-work.
     pub auth_token: Option<String>,
+    /// TLS settings for a TLS server (see `docs/tls.md`). `None`
+    /// (the default) means plain TCP. When set, the worker's main
+    /// client must already be a TLS client (connect with
+    /// [`Client::connect_tls`](crate::client::Client::connect_tls)),
+    /// and the heartbeat thread opens its own TLS connection with
+    /// the same settings — without it, extensions on a TLS server
+    /// would fail the handshake and long handlers would lose their
+    /// claim mid-work.
+    #[cfg(feature = "tls")]
+    pub tls: Option<crate::tls::TlsClientConfig>,
 }
 
 impl WorkerConfig {
@@ -172,6 +182,8 @@ impl Default for WorkerConfig {
             heartbeat_secs: None,
             long_poll_secs: None,
             auth_token: None,
+            #[cfg(feature = "tls")]
+            tls: None,
         }
     }
 }
@@ -282,7 +294,25 @@ impl Worker {
         let id = id.to_string();
         let extra = self.config.visibility_timeout_secs;
         let auth_token = self.config.auth_token.clone();
+        #[cfg(feature = "tls")]
+        let tls = self.config.tls.clone();
         let handle = std::thread::spawn(move || {
+            // The heartbeat opens its own connection with the same
+            // transport as the worker's main client: TLS when the
+            // worker is on a TLS server (plus auth when the server
+            // is protected), plain otherwise.
+            #[cfg(feature = "tls")]
+            let hb = match (&tls, &auth_token) {
+                (Some(tls), Some(token)) => {
+                    Client::connect_timeout_tls_auth(&addr, Duration::from_secs(30), tls, token)
+                }
+                (Some(tls), None) => {
+                    Client::connect_timeout_tls(&addr, Duration::from_secs(30), tls)
+                }
+                (None, Some(token)) => Client::connect_auth(&addr, token),
+                (None, None) => Client::connect(&addr),
+            };
+            #[cfg(not(feature = "tls"))]
             let hb = match &auth_token {
                 Some(token) => Client::connect_auth(&addr, token),
                 None => Client::connect(&addr),

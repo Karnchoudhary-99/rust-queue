@@ -2,9 +2,11 @@
 //!
 //! [`Client`] is a thin wrapper over one TCP connection: it writes one
 //! NDJSON request line and reads one response line per call. It is
-//! deliberately synchronous (std only, no async runtime) — a worker
-//! process runs one client per thread, and [`crate::worker::Worker`]
-//! drives the claim/handle/ack loop on top of it.
+//! deliberately synchronous (no async runtime) — a worker process
+//! runs one client per thread, and [`crate::worker::Worker`] drives
+//! the claim/handle/ack loop on top of it. TLS is available via
+//! [`Client::connect_tls`] (feature `tls`, on by default); building
+//! with `--no-default-features` keeps the std-only client.
 //!
 //! A client is bound to a single connection for its whole lifetime:
 //! if the server closes it (or the connection drops), calls start
@@ -21,6 +23,8 @@ use crate::queue::{BatchAcked, BatchFailed, BatchImported, ClaimedTask};
 use crate::rate_limit::RateLimit;
 use crate::stats::QueueStats;
 use crate::task::{Priority, Task, TaskState};
+#[cfg(feature = "tls")]
+use crate::tls::TlsClientConfig;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -58,6 +62,82 @@ pub enum ClientError {
     /// and should be dropped.
     #[error("response line exceeds {MAX_LINE_BYTES} bytes")]
     ResponseTooLong,
+    /// TLS setup failed (bad CA file, bad server name) or the
+    /// handshake failed (wrong CA, expired cert, plain server).
+    #[cfg(feature = "tls")]
+    #[error("tls error: {0}")]
+    Tls(#[from] crate::tls::TlsError),
+}
+
+/// One half of a client connection: plain TCP, or a TLS stream
+/// shared with the other half (see
+/// [`SharedStream`](crate::tls::SharedStream)). A `Client` holds a
+/// reader and a writer half; `TcpStream` clones for that, a TLS
+/// stream does not, so both variants funnel through this enum.
+#[derive(Debug)]
+enum ConnStream {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(crate::tls::ClientTlsStream),
+}
+
+impl Read for ConnStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            ConnStream::Plain(stream) => stream.read(buf),
+            #[cfg(feature = "tls")]
+            ConnStream::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for ConnStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ConnStream::Plain(stream) => stream.write(buf),
+            #[cfg(feature = "tls")]
+            ConnStream::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ConnStream::Plain(stream) => stream.flush(),
+            #[cfg(feature = "tls")]
+            ConnStream::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+impl ConnStream {
+    /// Socket read timeout: timeouts are socket-level, so one
+    /// handle covers both halves (and, for TLS, the wrapped
+    /// socket inside the shared stream).
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            ConnStream::Plain(stream) => stream.set_read_timeout(timeout),
+            #[cfg(feature = "tls")]
+            ConnStream::Tls(stream) => stream.set_read_timeout(timeout),
+        }
+    }
+
+    /// Socket write timeout.
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            ConnStream::Plain(stream) => stream.set_write_timeout(timeout),
+            #[cfg(feature = "tls")]
+            ConnStream::Tls(stream) => stream.set_write_timeout(timeout),
+        }
+    }
+
+    /// Disable Nagle on the socket.
+    fn set_nodelay(&self, nodelay: bool) -> std::io::Result<()> {
+        match self {
+            ConnStream::Plain(stream) => stream.set_nodelay(nodelay),
+            #[cfg(feature = "tls")]
+            ConnStream::Tls(stream) => stream.set_nodelay(nodelay),
+        }
+    }
 }
 
 /// Queue depth snapshot, as returned by [`Client::status`].
@@ -95,8 +175,8 @@ pub struct Client {
     /// The address this client connected to — a worker's heartbeat
     /// thread opens its own connection to the same server.
     addr: String,
-    writer: TcpStream,
-    reader: BufReader<TcpStream>,
+    writer: ConnStream,
+    reader: BufReader<ConnStream>,
 }
 
 impl Client {
@@ -110,17 +190,93 @@ impl Client {
     /// in tests so a dead server fails fast instead of hanging the run.
     pub fn connect_timeout(addr: &str, timeout: Duration) -> Result<Self, ClientError> {
         let stream = TcpStream::connect(addr)?;
+        let reader_stream = stream.try_clone()?;
         // Match the server: one small NDJSON line each way, so Nagle
         // would add ~40 ms of delayed-ACK latency per round-trip.
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        let reader = BufReader::new(stream.try_clone()?);
+        let writer = ConnStream::Plain(stream);
+        writer.set_nodelay(true)?;
+        writer.set_read_timeout(Some(timeout))?;
+        writer.set_write_timeout(Some(timeout))?;
+        let reader = BufReader::new(ConnStream::Plain(reader_stream));
         Ok(Self {
             addr: addr.to_string(),
-            writer: stream,
+            writer,
             reader,
         })
+    }
+
+    /// Connect over TLS to a server started with
+    /// `--tls-cert/--tls-key` (see `docs/tls.md`), with
+    /// [`DEFAULT_TIMEOUT`] read/write timeouts. `tls` says which CA
+    /// to trust and which server name to verify; the handshake runs
+    /// at connect time, so a wrong CA, an expired certificate, or a
+    /// plain-TCP server fails here, before any queue op is
+    /// attempted. A plain [`Client::connect`] to a TLS server fails
+    /// the same way on the other side.
+    #[cfg(feature = "tls")]
+    pub fn connect_tls(addr: &str, tls: &TlsClientConfig) -> Result<Self, ClientError> {
+        Self::connect_timeout_tls(addr, DEFAULT_TIMEOUT, tls)
+    }
+
+    /// Like [`Client::connect_tls`], with explicit read/write
+    /// timeouts.
+    #[cfg(feature = "tls")]
+    pub fn connect_timeout_tls(
+        addr: &str,
+        timeout: Duration,
+        tls: &TlsClientConfig,
+    ) -> Result<Self, ClientError> {
+        let config = tls.load()?;
+        let name = tls.server_name()?;
+        let stream = TcpStream::connect(addr)?;
+        let conn =
+            rustls::ClientConnection::new(config, name).map_err(crate::tls::TlsError::Rustls)?;
+        // Clone the socket before wrapping it: the shared stream
+        // needs a second handle for timeouts (see tls.rs).
+        let sock = stream.try_clone()?;
+        let tls_stream =
+            crate::tls::ClientTlsStream::new(rustls::StreamOwned::new(conn, stream), sock);
+        tls_stream.handshake(crate::tls::HANDSHAKE_TIMEOUT)?;
+        let reader = BufReader::new(ConnStream::Tls(tls_stream.clone()));
+        let writer = ConnStream::Tls(tls_stream);
+        // Match the server: one small NDJSON line each way, so Nagle
+        // would add ~40 ms of delayed-ACK latency per round-trip.
+        writer.set_nodelay(true)?;
+        writer.set_read_timeout(Some(timeout))?;
+        writer.set_write_timeout(Some(timeout))?;
+        Ok(Self {
+            addr: addr.to_string(),
+            writer,
+            reader,
+        })
+    }
+
+    /// Connect over TLS to a server that requires authentication
+    /// (see `docs/auth.md` + `docs/tls.md`), with
+    /// [`DEFAULT_TIMEOUT`] read/write timeouts. Authenticates
+    /// immediately after the handshake: a wrong token fails here,
+    /// before any queue op is attempted.
+    #[cfg(feature = "tls")]
+    pub fn connect_tls_auth(
+        addr: &str,
+        tls: &TlsClientConfig,
+        token: &str,
+    ) -> Result<Self, ClientError> {
+        Self::connect_timeout_tls_auth(addr, DEFAULT_TIMEOUT, tls, token)
+    }
+
+    /// Like [`Client::connect_tls_auth`], with explicit read/write
+    /// timeouts.
+    #[cfg(feature = "tls")]
+    pub fn connect_timeout_tls_auth(
+        addr: &str,
+        timeout: Duration,
+        tls: &TlsClientConfig,
+        token: &str,
+    ) -> Result<Self, ClientError> {
+        let mut client = Self::connect_timeout_tls(addr, timeout, tls)?;
+        client.authenticate(token)?;
+        Ok(client)
     }
 
     /// Connect to a server that requires authentication (see

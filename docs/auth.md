@@ -94,10 +94,11 @@ spike here is someone (or something) guessing — alert on it. See
 - **One token, all access.** There are no per-queue or read-only
   scopes. It stops casual access and mistakes on a shared box; it
   does not give different clients different powers.
-- **The token travels in cleartext.** There is no TLS on the wire
-  protocol or the admin port. Bind the server to localhost (the
+- **The token travels in cleartext unless TLS is on.** TLS on the
+  wire protocol encrypts the token (and the payloads) — see
+  [tls.md](tls.md). Without TLS, bind the server to localhost (the
   default) and put a reverse proxy with TLS in front of it if it
-  ever leaves the box.
+  ever leaves the box. The admin port stays plain HTTP either way.
 - **Comparison is constant-time in content**, so an attacker cannot
   learn the token byte by byte from response timing. Length is not
   hidden — a token's length is not treated as a secret here.

@@ -13,10 +13,10 @@
 //! This is a shared secret, not a capability system: one token, all
 //! access, no per-queue or read-only scopes. It stops casual access
 //! and mistakes on a shared box; it is **not** a substitute for TLS
-//! (the token travels in cleartext on the wire) or for network
-//! isolation. Bind the server to localhost and put a reverse proxy
-//! with TLS in front of it if it ever leaves the box — see
-//! `docs/auth.md`.
+//! (the token travels in cleartext on the wire unless TLS is on —
+//! see `docs/tls.md` for native TLS) or for network isolation.
+//! Bind the server to localhost and use TLS if it ever leaves the
+//! box — see `docs/tls.md`.
 //!
 //! Token comparison is constant-time in the token's *content* (a
 //! wrong token takes the same time as a right one), so an attacker

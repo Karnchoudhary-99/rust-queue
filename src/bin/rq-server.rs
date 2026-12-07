@@ -8,6 +8,8 @@
 //! rq-server --drain-timeout-secs 60       # wait up to 60 s for in-flight work on shutdown
 //! rq-server --auth-token hunter2           # require the token on every wire connection
 //!                                          # and every admin request (or set RQ_AUTH_TOKEN)
+//! rq-server --tls-cert server.crt --tls-key server.key  # serve the wire protocol over TLS
+//!                                          # (see docs/tls.md; admin HTTP stays plain)
 //! ```
 //!
 //! Clients speak newline-delimited JSON (see `docs/wire-protocol.md`).
@@ -21,13 +23,18 @@
 //! token set, wire clients authenticate first (`Client::connect_auth`,
 //! `rq-worker --auth-token …`) and admin clients send
 //! `Authorization: Bearer <token>`. The token is never logged.
+//!
+//! TLS (see `docs/tls.md`) encrypts the wire protocol: with
+//! `--tls-cert/--tls-key` the server speaks TLS on the wire port
+//! (clients use `Client::connect_tls` / `rq-worker --tls-ca …`);
+//! the admin HTTP port stays plain HTTP.
 use rust_queue::{serve_admin_addr, Server};
 use std::env;
 use std::process::ExitCode;
 use std::time::Duration;
 
 fn usage() -> String {
-    "usage: rq-server [--addr <host:port>] [--data-dir <path>] [--admin-addr <host:port>] [--drain-timeout-secs <n>] [--auth-token <token>]".to_string()
+    "usage: rq-server [--addr <host:port>] [--data-dir <path>] [--admin-addr <host:port>] [--drain-timeout-secs <n>] [--auth-token <token>] [--tls-cert <path> --tls-key <path>]".to_string()
 }
 
 fn run() -> Result<(), String> {
@@ -40,6 +47,8 @@ fn run() -> Result<(), String> {
     // not have to be exported into the shell. The token itself is
     // never printed anywhere.
     let mut auth_token: Option<String> = env::var("RQ_AUTH_TOKEN").ok();
+    let mut tls_cert: Option<String> = None;
+    let mut tls_key: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -65,6 +74,14 @@ fn run() -> Result<(), String> {
             "--auth-token" => {
                 i += 1;
                 auth_token = Some(args.get(i).ok_or("--auth-token needs a token")?.clone());
+            }
+            "--tls-cert" => {
+                i += 1;
+                tls_cert = Some(args.get(i).ok_or("--tls-cert needs a path")?.clone());
+            }
+            "--tls-key" => {
+                i += 1;
+                tls_key = Some(args.get(i).ok_or("--tls-key needs a path")?.clone());
             }
             "--help" | "-h" => {
                 println!("{}", usage());
@@ -96,6 +113,31 @@ fn run() -> Result<(), String> {
             );
         }
         None => server,
+    };
+    // TLS is a compile-time feature: a binary built without it has
+    // no TLS code at all, so passing the flags there is an error,
+    // not a silent plain server.
+    #[cfg(feature = "tls")]
+    let server = match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => {
+            eprintln!("rq-server: TLS enabled on the wire port (admin HTTP stays plain)");
+            server
+                .with_tls_files(std::path::Path::new(&cert), std::path::Path::new(&key))
+                .map_err(|e| e.to_string())?
+        }
+        (None, None) => server,
+        _ => {
+            return Err("--tls-cert and --tls-key must be given together".to_string());
+        }
+    };
+    #[cfg(not(feature = "tls"))]
+    let server = match (tls_cert, tls_key) {
+        (None, None) => server,
+        _ => {
+            return Err(
+                "this build has no TLS support (rebuild with default features)".to_string(),
+            );
+        }
     };
     server.start_scheduler();
     if let Some(admin_addr) = admin_addr {

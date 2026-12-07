@@ -108,12 +108,13 @@ queued task is still claimable afterwards.
 
 ## Honest limitations
 
-- **No TLS.** The server binds `127.0.0.1` by default. Authentication
+- **TLS is available, not default.** The server binds `127.0.0.1` by
+  default and serves plain TCP unless started with
+  `--tls-cert/--tls-key` (see [tls.md](tls.md)). Authentication
   exists — a shared-secret token (`rq-server --auth-token …`, see
   [auth.md](auth.md)) guards every wire connection and every admin
-  request — but the token travels in cleartext, so do not expose the
-  server to an untrusted network without a TLS-terminating proxy in
-  front of it.
+  request — but without TLS the token travels in cleartext, so do
+  not expose a plain server to an untrusted network.
 - **One global lock.** All queues share a single `Mutex`, locked for
   the duration of one request. Concurrent clients are correct, but
   requests never run in parallel; throughput is bounded by that lock

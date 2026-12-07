@@ -44,6 +44,9 @@
 //!                                    # it instead of answering empty
 //! rq auth                            # wire demo: no token / wrong token /
 //!                                    # right token against a protected server
+//! rq tls                             # wire demo: plain client / wrong CA /
+//!                                    # right CA against a TLS server (mints
+//!                                    # a self-signed cert with openssl)
 //! rq reprioritize                    # in-memory demo: a Normal task bumped
 //!                                    # to Critical jumps the queue — and a
 //!                                    # claimed task cannot move
@@ -173,6 +176,16 @@ fn run() -> Result<(), String> {
     // token — showing each outcome in turn.
     if command.as_deref() == Some("auth") {
         return auth_demo();
+    }
+
+    // The TLS demo runs against a real TLS server on an ephemeral
+    // port: a plain client, a TLS client with the wrong CA, and one
+    // with the right CA — showing each outcome in turn. The
+    // self-signed certificate is minted with `openssl` into a temp
+    // dir (deleted afterwards); tests mint theirs with rcgen.
+    #[cfg(feature = "tls")]
+    if command.as_deref() == Some("tls") {
+        return tls_demo();
     }
 
     // The reprioritize demo runs on a fresh in-memory queue: three
@@ -902,6 +915,120 @@ fn auth_demo() -> Result<(), String> {
         metrics.snapshot().auth_failures
     );
     Ok(())
+}
+
+#[cfg(feature = "tls")]
+fn tls_demo() -> Result<(), String> {
+    use rust_queue::TlsClientConfig;
+    // Mint a self-signed cert for localhost with openssl (a demo
+    // convenience — the server and client never see a real secret
+    // here; the temp dir is deleted at the end). A second cert
+    // plays the wrong CA.
+    let dir = std::env::temp_dir().join(format!("rq-tls-demo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let cleanup = |dir: &std::path::Path| {
+        let _ = std::fs::remove_dir_all(dir);
+    };
+    let mint = |name: &str| -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+        let cert = dir.join(format!("{name}.crt"));
+        let key = dir.join(format!("{name}.key"));
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                // A plain `openssl req -x509` cert is a CA cert
+                // (CA:TRUE), and rustls refuses to use a CA cert as
+                // an end-entity leaf — so pin the extensions: a
+                // non-CA leaf for localhost, usable for a TLS
+                // server. (The same extensions are in docs/tls.md.)
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
+                "-addext",
+                "keyUsage=digitalSignature,keyEncipherment",
+                "-addext",
+                "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                "-keyout",
+                key.to_str().ok_or("non-utf8 temp path")?,
+                "-out",
+                cert.to_str().ok_or("non-utf8 temp path")?,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("openssl is required for the tls demo: {e}"))?;
+        if !status.success() {
+            return Err("openssl req failed — is openssl installed?".to_string());
+        }
+        Ok((cert, key))
+    };
+    let demo = (|| -> Result<(), String> {
+        let (cert, key) = mint("server")?;
+        let (wrong_cert, _) = mint("wrong")?;
+        let server = rust_queue::Server::in_memory()
+            .with_tls_files(&cert, &key)
+            .map_err(|e| e.to_string())?;
+        let metrics = server.metrics();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let _ = server.serve(listener);
+        });
+        let addr_str = addr.to_string();
+
+        // 1. A plain client on a TLS port: the handshake fails and
+        // the server closes the connection.
+        match rust_queue::Client::connect(&addr_str) {
+            Ok(mut client) => match client.ping() {
+                Ok(()) => println!("plain client: ping ok (unexpected)"),
+                Err(e) => println!("plain client: {e}"),
+            },
+            Err(e) => println!("plain client: {e}"),
+        }
+
+        // 2. A TLS client trusting the wrong CA: fails at connect.
+        let wrong_ca = TlsClientConfig::new(&wrong_cert);
+        match rust_queue::Client::connect_tls(&addr_str, &wrong_ca) {
+            Ok(_) => println!("wrong CA: connected (unexpected)"),
+            Err(e) => println!("wrong CA: {e}"),
+        }
+
+        // 3. A TLS client trusting the server's cert: works end
+        // to end.
+        let ca = TlsClientConfig::new(&cert);
+        let mut client =
+            rust_queue::Client::connect_tls(&addr_str, &ca).map_err(|e| e.to_string())?;
+        client.ping().map_err(|e| e.to_string())?;
+        println!("right CA: ping ok");
+        client
+            .enqueue(
+                "tls-demo",
+                Task::new("t1", "tls-demo", serde_json::json!({"job": "secret"})),
+            )
+            .map_err(|e| e.to_string())?;
+        let claimed = client
+            .claim("tls-demo", 30)
+            .map_err(|e| e.to_string())?
+            .expect("task claimable");
+        client
+            .ack("tls-demo", &claimed.task.id)
+            .map_err(|e| e.to_string())?;
+        println!("right CA: enqueue -> claim -> ack ok");
+        let snapshot = metrics.snapshot();
+        println!(
+            "tls handshakes: {}, handshake failures: {}",
+            snapshot.tls_handshakes, snapshot.tls_handshake_failures
+        );
+        Ok(())
+    })();
+    cleanup(&dir);
+    demo
 }
 
 fn heartbeat_demo(now: u64) -> Result<(), String> {

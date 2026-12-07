@@ -25,9 +25,19 @@ path = "src/bin/rq-worker.rs"
 name = "rq-bench"
 path = "src/bin/rq-bench.rs"
 
+[features]
+# TLS on the wire protocol (rustls, ring). On by default so `cargo
+# test` exercises it; `--no-default-features` keeps the std-only
+# build (serde only) for minimal deployments.
+default = ["tls"]
+tls = ["dep:rustls", "dep:rustls-pemfile"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
 
 [dev-dependencies]
+rcgen = "0.14"

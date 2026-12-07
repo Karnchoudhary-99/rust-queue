@@ -62,6 +62,12 @@ pub struct Metrics {
     /// unauthenticated wire connection. A spike here is someone (or
     /// something) guessing — alert on it.
     auth_failures: AtomicU64,
+    /// TLS handshakes completed (see `docs/tls.md`).
+    tls_handshakes: AtomicU64,
+    /// TLS handshakes that failed before any request was served:
+    /// a plain client on a TLS port, a wrong CA, an expired cert.
+    /// A spike here is a misconfigured client — or a probe.
+    tls_handshake_failures: AtomicU64,
     errors: AtomicU64,
 }
 
@@ -158,6 +164,14 @@ impl Metrics {
     pub fn inc_auth_failures(&self) {
         self.auth_failures.fetch_add(1, Ordering::Relaxed);
     }
+    /// A TLS handshake completed (see `docs/tls.md`).
+    pub fn inc_tls_handshakes(&self) {
+        self.tls_handshakes.fetch_add(1, Ordering::Relaxed);
+    }
+    /// A TLS handshake failed before any request was served.
+    pub fn inc_tls_handshake_failures(&self) {
+        self.tls_handshake_failures.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_errors(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -186,6 +200,8 @@ impl Metrics {
             imported: self.imported.load(Ordering::Relaxed),
             import_skipped: self.import_skipped.load(Ordering::Relaxed),
             auth_failures: self.auth_failures.load(Ordering::Relaxed),
+            tls_handshakes: self.tls_handshakes.load(Ordering::Relaxed),
+            tls_handshake_failures: self.tls_handshake_failures.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
@@ -236,6 +252,10 @@ pub struct MetricsSnapshot {
     /// Authentication failures (wrong token / missing header /
     /// unauthenticated connection).
     pub auth_failures: u64,
+    /// TLS handshakes completed.
+    pub tls_handshakes: u64,
+    /// TLS handshakes that failed before any request was served.
+    pub tls_handshake_failures: u64,
     pub errors: u64,
 }
 
@@ -338,6 +358,16 @@ impl MetricsSnapshot {
                 "rust_queue_auth_failures_total",
                 self.auth_failures,
                 "Authentication failures (wrong token, missing header, unauthenticated connection).",
+            ),
+            (
+                "rust_queue_tls_handshakes_total",
+                self.tls_handshakes,
+                "TLS handshakes completed.",
+            ),
+            (
+                "rust_queue_tls_handshake_failures_total",
+                self.tls_handshake_failures,
+                "TLS handshakes that failed before any request was served.",
             ),
             (
                 "rust_queue_errors_total",
