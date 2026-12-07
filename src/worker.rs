@@ -112,6 +112,19 @@ pub struct WorkerConfig {
     /// forever). A processed task is one that was claimed, whether it
     /// was acked or failed.
     pub max_tasks: Option<usize>,
+    /// How many tasks to handle at once
+    /// ([`Worker::run_concurrent`](Worker::run_concurrent)). `1`
+    /// (the default) is the sequential loop: claim one task, run its
+    /// handler to completion, ack/fail it, then claim the next. `N >
+    /// 1` runs N handler threads, each with its own connection, so
+    /// slow handlers overlap instead of queueing behind each other.
+    /// Must be in `1..=MAX_CONCURRENCY` (64); anything else makes
+    /// `run_concurrent` return [`WorkerError::Config`]. With
+    /// concurrency above 1, `max_tasks` is a soft cap: up to
+    /// `concurrency - 1` extra tasks may be processed past it,
+    /// because threads claim in parallel and each checks the budget
+    /// before its own claim.
+    pub concurrency: usize,
     /// Give up after this many transport errors in a row.
     pub max_consecutive_errors: usize,
     /// Drain when this file appears (`None` = no file watch). The
@@ -177,6 +190,7 @@ impl Default for WorkerConfig {
             poll_interval: Duration::from_millis(500),
             backoff_secs: None,
             max_tasks: None,
+            concurrency: 1,
             max_consecutive_errors: 5,
             stop_file: None,
             heartbeat_secs: None,
@@ -219,6 +233,11 @@ pub struct WorkerStats {
     pub dead: usize,
     /// Transport errors seen (including ones the worker recovered from).
     pub errors: usize,
+    /// Most handlers running at once. A sequential run that processed
+    /// at least one task reports 1; a run that processed nothing
+    /// reports 0; a concurrent run reports the observed peak, which
+    /// is how you tell the threads actually overlapped.
+    pub peak_in_flight: usize,
     /// True when the loop stopped because a drain was requested
     /// (shutdown handle or stop file), rather than `max_tasks`.
     pub drained: bool,
@@ -230,7 +249,17 @@ pub enum WorkerError {
     /// The client failed `max_consecutive_errors` times in a row.
     #[error("client error: {0}")]
     Client(#[from] ClientError),
+    /// The configuration is unusable — e.g. `concurrency` outside
+    /// `1..=MAX_CONCURRENCY`. Returned before any thread starts, so
+    /// nothing is claimed.
+    #[error("invalid worker config: {0}")]
+    Config(String),
 }
+
+/// The most handler threads a concurrent worker may run. Above this
+/// a worker is almost certainly misconfigured (each thread holds a
+/// connection and a claim); raise it deliberately, not by accident.
+pub const MAX_CONCURRENCY: usize = 64;
 
 /// A queue consumer: claims tasks and hands them to a handler.
 pub struct Worker {
@@ -238,6 +267,77 @@ pub struct Worker {
     config: WorkerConfig,
     stats: WorkerStats,
     shutdown: WorkerShutdown,
+}
+
+/// Open a second connection to the server at `addr`, with the same
+/// transport the worker's main client uses: TLS when the config
+/// carries TLS settings (plus auth when the server is protected),
+/// plain otherwise. Heartbeat threads and concurrent-worker threads
+/// both need one — a [`Client`] is a single TCP stream and cannot be
+/// shared — so the match lives here once instead of in each caller.
+fn connect_like(config: &WorkerConfig, addr: &str) -> Result<Client, ClientError> {
+    #[cfg(feature = "tls")]
+    {
+        match (&config.tls, &config.auth_token) {
+            (Some(tls), Some(token)) => {
+                Client::connect_timeout_tls_auth(addr, Duration::from_secs(30), tls, token)
+            }
+            (Some(tls), None) => Client::connect_timeout_tls(addr, Duration::from_secs(30), tls),
+            (None, Some(token)) => Client::connect_auth(addr, token),
+            (None, None) => Client::connect(addr),
+        }
+    }
+    #[cfg(not(feature = "tls"))]
+    {
+        match &config.auth_token {
+            Some(token) => Client::connect_auth(addr, token),
+            None => Client::connect(addr),
+        }
+    }
+}
+
+/// Start the claim heartbeat for task `id`, if `config` asks for
+/// one ([`WorkerConfig::heartbeat_secs`]). Returns the stop flag and
+/// the thread handle: the caller sets the flag and joins the thread
+/// once the handler returns. The thread opens its own connection
+/// (see [`connect_like`]) and extends the claim by
+/// `visibility_timeout_secs` every interval. A failed extension is
+/// logged, never fatal: the worst case is the old behaviour (the
+/// claim lapses and the task is reclaimed by another worker). A
+/// failed heartbeat connection logs once and the thread exits; the
+/// handler still runs to completion.
+fn start_heartbeat(
+    config: &WorkerConfig,
+    addr: &str,
+    id: &str,
+) -> Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
+    let interval = config.heartbeat_secs?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let addr = addr.to_string();
+    let queue = config.queue.clone();
+    let id = id.to_string();
+    let extra = config.visibility_timeout_secs;
+    let config = config.clone();
+    let handle = std::thread::spawn(move || {
+        let mut hb = match connect_like(&config, &addr) {
+            Ok(client) => client,
+            Err(e) => {
+                eprintln!("rq-worker: heartbeat connect failed: {e}");
+                return;
+            }
+        };
+        loop {
+            std::thread::sleep(interval);
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Err(e) = hb.extend_claim(&queue, &id, extra) {
+                eprintln!("rq-worker: heartbeat extend failed for {id}: {e}");
+            }
+        }
+    });
+    Some((stop, handle))
 }
 
 impl Worker {
@@ -286,55 +386,7 @@ impl Worker {
     /// worker). A failed heartbeat connection logs once and the
     /// thread exits; the handler still runs to completion.
     fn start_heartbeat(&self, id: &str) -> Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
-        let interval = self.config.heartbeat_secs?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let addr = self.client.addr().to_string();
-        let queue = self.config.queue.clone();
-        let id = id.to_string();
-        let extra = self.config.visibility_timeout_secs;
-        let auth_token = self.config.auth_token.clone();
-        #[cfg(feature = "tls")]
-        let tls = self.config.tls.clone();
-        let handle = std::thread::spawn(move || {
-            // The heartbeat opens its own connection with the same
-            // transport as the worker's main client: TLS when the
-            // worker is on a TLS server (plus auth when the server
-            // is protected), plain otherwise.
-            #[cfg(feature = "tls")]
-            let hb = match (&tls, &auth_token) {
-                (Some(tls), Some(token)) => {
-                    Client::connect_timeout_tls_auth(&addr, Duration::from_secs(30), tls, token)
-                }
-                (Some(tls), None) => {
-                    Client::connect_timeout_tls(&addr, Duration::from_secs(30), tls)
-                }
-                (None, Some(token)) => Client::connect_auth(&addr, token),
-                (None, None) => Client::connect(&addr),
-            };
-            #[cfg(not(feature = "tls"))]
-            let hb = match &auth_token {
-                Some(token) => Client::connect_auth(&addr, token),
-                None => Client::connect(&addr),
-            };
-            let mut hb = match hb {
-                Ok(client) => client,
-                Err(e) => {
-                    eprintln!("rq-worker: heartbeat connect failed: {e}");
-                    return;
-                }
-            };
-            loop {
-                std::thread::sleep(interval);
-                if stop_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                if let Err(e) = hb.extend_claim(&queue, &id, extra) {
-                    eprintln!("rq-worker: heartbeat extend failed for {id}: {e}");
-                }
-            }
-        });
-        Some((stop, handle))
+        start_heartbeat(&self.config, self.client.addr(), id)
     }
 
     /// Run the claim/handle/ack loop until `max_tasks` is reached, a
