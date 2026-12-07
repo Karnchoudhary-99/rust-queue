@@ -24,8 +24,8 @@
 //!   for an idempotency-key duplicate).
 //! - `POST /queues/<name>/tasks/batch` — enqueue several tasks at
 //!   once, atomically (201).
-//! - `GET /queues/<name>/tasks?state=&limit=&offset=` — list tasks,
-//!   oldest first.
+//! - `GET /queues/<name>/tasks?state=&label=&limit=&offset=` — list
+//!   tasks, oldest first, optionally filtered by one label.
 //! - `GET /queues/<name>/tasks/<id>` — fetch one task (404 when
 //!   unknown or already acked).
 //! - `DELETE /queues/<name>/tasks/<id>` — cancel a queued task

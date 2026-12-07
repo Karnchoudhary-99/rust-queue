@@ -39,6 +39,7 @@
 //! rq --data-dir ./data tasks               # list tasks, oldest first
 //! rq --data-dir ./data tasks queued         # list only queued tasks
 //! rq --data-dir ./data tasks --limit 2 --offset 2  # page through them
+//! rq --data-dir ./data tasks --label team-a # list only tasks labelled team-a
 //! rq --data-dir ./data inspect <id>        # show one task as JSON
 //! rq --data-dir ./data dump               # print every task as a JSON array
 //! rq --data-dir ./data restore backup.json # import a dump back into the queue
@@ -100,6 +101,7 @@ fn run() -> Result<(), String> {
     let mut command_arg: Option<String> = None;
     let mut limit: usize = 100;
     let mut offset: usize = 0;
+    let mut label: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -122,6 +124,10 @@ fn run() -> Result<(), String> {
                     .ok_or("--offset needs a number")?
                     .parse()
                     .map_err(|_| "--offset needs a number".to_string())?;
+            }
+            "--label" => {
+                i += 1;
+                label = Some(args.get(i).ok_or("--label needs a label")?.clone());
             }
             other => {
                 if command.is_none() {
@@ -239,7 +245,15 @@ fn run() -> Result<(), String> {
                     claim_in_memory(&mut q, now);
                     Ok(())
                 }
-                Some(cmd) => run_admin(&mut q, cmd, command_arg.as_deref(), now, limit, offset),
+                Some(cmd) => run_admin(
+                    &mut q,
+                    cmd,
+                    command_arg.as_deref(),
+                    now,
+                    limit,
+                    offset,
+                    label.as_deref(),
+                ),
             }
         }
         Some(dir) => {
@@ -306,7 +320,15 @@ fn run() -> Result<(), String> {
                     println!("checkpoint written; journal truncated");
                     Ok(())
                 }
-                Some(cmd) => run_admin(&mut pq, cmd, command_arg.as_deref(), now, limit, offset),
+                Some(cmd) => run_admin(
+                    &mut pq,
+                    cmd,
+                    command_arg.as_deref(),
+                    now,
+                    limit,
+                    offset,
+                    label.as_deref(),
+                ),
                 None => Ok(()),
             }
         }
@@ -324,6 +346,7 @@ fn run_admin(
     now: u64,
     limit: usize,
     offset: usize,
+    label: Option<&str>,
 ) -> Result<(), String> {
     match command {
         "stats" => {
@@ -395,17 +418,18 @@ fn run_admin(
                     ));
                 }
             };
-            let (page, total) = store.list_tasks(state, None, limit, offset);
+            let (page, total) = store.list_tasks(state, label, limit, offset);
             if page.is_empty() {
                 println!("no tasks (total {total})");
             } else {
                 println!("showing {} of {total} task(s)", page.len(),);
                 for task in &page {
                     println!(
-                        "{} {:?} {:?} attempts={}/{} created_at={} payload={}",
+                        "{} {:?} {:?} labels=[{}] attempts={}/{} created_at={} payload={}",
                         task.id,
                         task.state,
                         task.priority,
+                        task.labels.join(","),
                         task.attempts,
                         task.max_attempts,
                         task.created_at,

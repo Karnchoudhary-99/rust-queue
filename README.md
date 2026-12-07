@@ -312,6 +312,14 @@ The roadmap is complete; the pace rule holds the public flip until
   body follows the same rule. Journaled in durable mode and folded
   into checkpoints; old snapshots load with the historical 30 s.
   See [docs/visibility-timeout.md](docs/visibility-timeout.md).
+- [x] Task labels (2026-12-07): free-form tags on tasks (max 10
+  per task, 64 chars each, enforced at enqueue; import skips a
+  bad-label task with a reason). `list_tasks` filters by one exact
+  label, composing with the state filter and pagination;
+  `Client::list_tasks_with_label`, `rq tasks --label`, and the REST
+  `GET /queues/<name>/tasks?label=` carry it. Labels travel with
+  the task through journals, snapshots, and dumps, and never affect
+  claiming. See [docs/task-labels.md](docs/task-labels.md).
 
 ## Quick start
 
