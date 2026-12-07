@@ -1482,6 +1482,13 @@ impl Server {
         };
         let mut reader = BufReader::new(reader_stream);
         let mut writer = BufWriter::new(stream);
+        // On a protected server a connection starts unauthenticated
+        // and must send `{"op":"authenticate",...}` first: any other
+        // request is rejected and the connection closed, so an
+        // unauthenticated client can never reach a queue op (or even
+        // learn whether a queue name exists). On a server without a
+        // token this starts true and nothing changes.
+        let mut authenticated = !self.requires_auth();
         loop {
             let mut line = Vec::new();
             // Cap the read: at most MAX_LINE_BYTES + 1, so a client that
@@ -1510,7 +1517,38 @@ impl Server {
             }
             let text = String::from_utf8_lossy(&line);
             let response = match decode_request(&text) {
-                Ok(req) => self.handle(req),
+                Ok(req) => {
+                    if authenticated {
+                        self.handle(req)
+                    } else {
+                        match req {
+                            Request::Authenticate { .. } => {
+                                let resp = self.handle(req);
+                                if matches!(resp, Response::Authenticated) {
+                                    authenticated = true;
+                                    resp
+                                } else {
+                                    // Wrong token: the failure is
+                                    // already counted in dispatch.
+                                    // Answer, then close — a guessing
+                                    // client gets one try per
+                                    // connection.
+                                    let _ = write_response(&mut writer, &resp);
+                                    return;
+                                }
+                            }
+                            _ => {
+                                self.metrics.inc_auth_failures();
+                                let resp = Response::Error {
+                                    message: "authentication required: send {\"op\":\"authenticate\",\"token\":\"...\"} first"
+                                        .to_string(),
+                                };
+                                let _ = write_response(&mut writer, &resp);
+                                return;
+                            }
+                        }
+                    }
+                }
                 Err(e) => Response::Error {
                     message: format!("malformed request: {e}"),
                 },
