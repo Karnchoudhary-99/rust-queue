@@ -510,6 +510,11 @@ impl Queue {
             }
         }
         for task in tasks {
+            if let Some(reason) = task.label_error() {
+                return Err(QueueError::InvalidLabels(reason));
+            }
+        }
+        for task in tasks {
             for dep in &task.depends_on {
                 if !self.tasks.contains_key(dep) && !seen.contains(dep) {
                     return Err(QueueError::UnknownDependency(task.id.clone(), dep.clone()));
@@ -1143,6 +1148,9 @@ impl Queue {
     ///   is skipped: the queue already has that work;
     /// - an expired task (`expires_at` already passed) is skipped:
     ///   it could never be claimed again anyway;
+    /// - a task with invalid labels (more than [`MAX_LABELS`](crate::task::MAX_LABELS),
+    ///   or a label longer than [`MAX_LABEL_LEN`](crate::task::MAX_LABEL_LEN)) is skipped:
+    ///   the queue would reject it on enqueue too;
     /// - a task in state `Done` is skipped: finished work is not a
     ///   task, and re-running it would be a surprise;
     /// - a task whose dependency is unknown — not in the queue and
@@ -1191,6 +1199,10 @@ impl Queue {
             }
             if task.is_expired(now) {
                 skipped.push((id, "task is expired".to_string()));
+                continue;
+            }
+            if let Some(reason) = task.label_error() {
+                skipped.push((id, reason));
                 continue;
             }
             if self.tasks.contains_key(&id)
