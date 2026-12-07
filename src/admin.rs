@@ -583,25 +583,14 @@ fn rest_get_task(name: &str, id: &str, server: &Server) -> (u16, &'static str, S
 /// appear, like the wire claim. Answers 200 with
 /// `{"queue","task": <claimed task or null>}`; no ready task is a
 /// 200 with `task: null`, not an error.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct ClaimBody {
-    #[serde(default = "default_visibility_timeout")]
-    visibility_timeout_secs: u64,
+    /// Omitted means the queue's configured timeout (see
+    /// [`Request::SetVisibilityTimeout`]).
+    #[serde(default)]
+    visibility_timeout_secs: Option<u64>,
     #[serde(default)]
     wait_secs: u64,
-}
-
-impl Default for ClaimBody {
-    fn default() -> Self {
-        Self {
-            visibility_timeout_secs: default_visibility_timeout(),
-            wait_secs: 0,
-        }
-    }
-}
-
-fn default_visibility_timeout() -> u64 {
-    30
 }
 
 fn rest_claim(
@@ -1265,7 +1254,7 @@ mod tests {
         });
         server.handle(Request::Claim {
             queue: "emails".into(),
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
             wait_secs: 0,
         });
         server.handle(Request::Ack {

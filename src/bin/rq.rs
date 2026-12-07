@@ -25,6 +25,9 @@
 //! rq --data-dir ./data rate-limit        # show the intake rate limit
 //! rq --data-dir ./data rate-limit 10:5   # 10 tasks/s, bursts of up to 5
 //! rq --data-dir ./data rate-limit none   # turn rate limiting off
+//! rq --data-dir ./data visibility        # show the per-queue visibility timeout
+//! rq --data-dir ./data visibility 300    # claims without an explicit timeout
+//!                                    # get a 300s lease (1s..=24h)
 //! rq --data-dir ./data extend <id>:<extra_secs>  # renew a claimed task's lease
 //! rq --data-dir ./data priority <id>:<level>  # reprioritize a queued task
 //!                                    # (low | normal | high | critical)
@@ -703,6 +706,29 @@ fn run_admin(
                     })?;
                     store.set_rate_limit(Some(cfg)).map_err(|e| e.to_string())?;
                     println!("rate limit: {rate_per_sec}/s, burst {burst}");
+                    Ok(())
+                }
+            }
+        }
+        "visibility" => {
+            // `rq visibility` prints the per-queue timeout; `rq
+            // visibility <secs>` sets it (1..=86400). A set timeout
+            // is journaled in durable mode, so it survives restarts,
+            // and applies to claims that carry no explicit per-call
+            // timeout — see docs/visibility-timeout.md.
+            match arg {
+                None => {
+                    println!("visibility timeout: {}s", store.visibility_timeout_secs());
+                    Ok(())
+                }
+                Some(spec) => {
+                    let secs: u64 = spec.parse().map_err(|_| {
+                        format!("visibility needs '<secs>' (1..=86400), got {spec}")
+                    })?;
+                    store
+                        .set_visibility_timeout(secs)
+                        .map_err(|e| e.to_string())?;
+                    println!("visibility timeout: {secs}s");
                     Ok(())
                 }
             }

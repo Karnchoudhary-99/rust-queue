@@ -302,6 +302,16 @@ The roadmap is complete; the pace rule holds the public flip until
   `Client::cancel`, `DELETE /queues/<name>/tasks/<id>` on the admin
   endpoint, `rq cancel <id>` on the CLI; `rq cancel-demo` demos
   the flow. See [docs/task-cancellation.md](docs/task-cancellation.md).
+- [x] Per-queue visibility timeout (2026-12-07): the wire
+  `set_visibility_timeout` op sets the lease applied to claims that
+  carry no explicit per-call timeout (30 s default, 1 s..=24 h);
+  an explicit per-call timeout still overrides it for one claim.
+  `status` reports the timeout, `Client::set_visibility_timeout` /
+  `claim_with_queue_timeout` / `claim_many_with_queue_timeout` on
+  the typed client, `rq visibility` on the CLI, and the REST claim
+  body follows the same rule. Journaled in durable mode and folded
+  into checkpoints; old snapshots load with the historical 30 s.
+  See [docs/visibility-timeout.md](docs/visibility-timeout.md).
 
 ## Quick start
 

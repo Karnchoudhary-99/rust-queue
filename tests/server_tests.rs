@@ -102,7 +102,7 @@ fn enqueue_claim_ack_round_trip() {
     let claimed = client.request(&Request::Claim {
         queue: "emails".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     let claimed_id = match claimed {
         Response::Claimed { task: Some(c), .. } => c.task.id,
@@ -138,7 +138,7 @@ fn claim_empty_queue_returns_none() {
     let resp = client.request(&Request::Claim {
         queue: "empty".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(resp, Response::Claimed { task: None, .. }));
 }
@@ -156,7 +156,7 @@ fn long_poll_claim_returns_task_enqueued_mid_wait() {
         client.request(&Request::Claim {
             queue: "jobs".into(),
             wait_secs: 5,
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
         })
     });
     thread::sleep(Duration::from_millis(600));
@@ -191,7 +191,7 @@ fn long_poll_claim_times_out_empty() {
     let resp = client.request(&Request::Claim {
         queue: "empty".into(),
         wait_secs: 2,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(resp, Response::Claimed { task: None, .. }));
     assert!(start.elapsed() >= Duration::from_secs(2));
@@ -208,7 +208,7 @@ fn long_poll_claim_many_waits_for_first_task() {
         client.request(&Request::ClaimMany {
             queue: "jobs".into(),
             wait_secs: 5,
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
             count: 3,
         })
     });
@@ -251,7 +251,7 @@ fn long_poll_claim_returns_immediately_when_task_ready() {
     let resp = client.request(&Request::Claim {
         queue: "jobs".into(),
         wait_secs: 5,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(resp, Response::Claimed { task: Some(_), .. }));
     // No waiting happened: the answer came back at once, and the
@@ -267,7 +267,7 @@ fn wait_secs_above_cap_is_an_error() {
     let resp = client.request(&Request::Claim {
         queue: "q".into(),
         wait_secs: 21,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     match resp {
         Response::Error { message } => assert!(message.contains("wait_secs"), "{message}"),
@@ -319,7 +319,7 @@ fn fail_retries_then_dead_letters() {
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
     let failed = client.request(&Request::Fail {
@@ -375,7 +375,7 @@ fn queues_are_isolated() {
     let claimed = client.request(&Request::Claim {
         queue: "a".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     match claimed {
         Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "t1"),
@@ -527,7 +527,7 @@ fn durable_server_survives_kill_and_restart() {
         let claimed = client.request(&Request::Claim {
             queue: "jobs".into(),
             wait_secs: 0,
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
         });
         match claimed {
             Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "survivor"),
@@ -553,7 +553,7 @@ fn delayed_task_is_not_claimable_until_its_time() {
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(claimed, Response::Claimed { task: None, .. }));
     let status = client.request(&Request::Status { queue: "q".into() });
@@ -579,14 +579,14 @@ fn delayed_task_is_not_claimable_until_its_time() {
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(claimed, Response::Claimed { task: None, .. }));
     std::thread::sleep(std::time::Duration::from_millis(2300));
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     match claimed {
         Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "soon"),
@@ -675,7 +675,7 @@ fn schedule_fires_recurring_tasks_and_cancel_stops_it() {
     let claimed = client.request(&Request::Claim {
         queue: "ticks".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     match claimed {
         Response::Claimed { task: Some(c), .. } => {
@@ -787,7 +787,7 @@ fn server_metrics_count_handled_requests() {
         server.handle(Request::Claim {
             queue: "q".into(),
             wait_secs: 0,
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
         }),
         Response::Claimed { task: Some(_), .. }
     ));
@@ -807,7 +807,7 @@ fn server_metrics_count_handled_requests() {
     let claimed = server.handle(Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     let claimed_id = match claimed {
         Response::Claimed { task: Some(c), .. } => c.task.id,
@@ -956,7 +956,7 @@ fn dead_letter(client: &mut Client, id: &str) {
     let claimed = client.request(&Request::Claim {
         queue: "jobs".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     let claimed_id = match claimed {
         Response::Claimed { task: Some(c), .. } => c.task.id,
@@ -1012,7 +1012,7 @@ fn dead_letter_admin_over_tcp() {
     let claimed = client.request(&Request::Claim {
         queue: "jobs".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
     let failed = client.request(&Request::Fail {
@@ -1119,7 +1119,7 @@ fn enqueue_many_and_claim_many_round_trip() {
     let resp = client.request(&Request::ClaimMany {
         queue: "jobs".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
         count: 2,
     });
     match resp {
@@ -1179,7 +1179,7 @@ fn expired_task_is_never_claimable_and_expire_drops_it() {
     let resp = client.request(&Request::Claim {
         queue: "jobs".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     match resp {
         Response::Claimed { task: Some(c), .. } => assert_eq!(c.task.id, "fresh"),
@@ -1214,7 +1214,7 @@ fn ttl_secs_on_enqueue_expires_task_in_real_time() {
     let resp = client.request(&Request::Claim {
         queue: "jobs".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(resp, Response::Claimed { task: Some(_), .. }));
     // A fresh task with a 1s TTL is gone after the TTL passes.
@@ -1228,7 +1228,7 @@ fn ttl_secs_on_enqueue_expires_task_in_real_time() {
     let resp = client.request(&Request::Claim {
         queue: "jobs".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(resp, Response::Claimed { task: None, .. }));
 }
@@ -1295,7 +1295,7 @@ fn dependency_chain_over_tcp() {
     match client.request(&Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     }) {
         Response::Claimed {
             task: Some(claimed),
@@ -1306,7 +1306,7 @@ fn dependency_chain_over_tcp() {
     match client.request(&Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     }) {
         Response::Claimed { task: None, .. } => {}
         other => panic!("expected no claimable task, got: {other:?}"),
@@ -1323,7 +1323,7 @@ fn dependency_chain_over_tcp() {
     match client.request(&Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     }) {
         Response::Claimed {
             task: Some(claimed),
@@ -1384,7 +1384,7 @@ fn enqueue_many_chain_over_tcp() {
         match client.request(&Request::Claim {
             queue: "q".into(),
             wait_secs: 0,
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
         }) {
             Response::Claimed {
                 task: Some(claimed),
@@ -1418,7 +1418,7 @@ fn shutdown_rejects_new_work_but_allows_ack_and_status() {
     let claimed = client.request(&Request::Claim {
         queue: "emails".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
 
@@ -1438,7 +1438,7 @@ fn shutdown_rejects_new_work_but_allows_ack_and_status() {
     let rejected = client.request(&Request::Claim {
         queue: "emails".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(rejected, Response::Error { message } if message.contains("draining")));
     let rejected = client.request(&Request::Schedule {
@@ -1519,7 +1519,7 @@ fn serve_waits_for_claimed_tasks_before_exiting() {
     let claimed = client.request(&Request::Claim {
         queue: "emails".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
     client.request(&Request::Shutdown);
@@ -1568,7 +1568,7 @@ fn serve_exits_on_drain_timeout_with_claimed_task() {
     let claimed = client.request(&Request::Claim {
         queue: "emails".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
     client.request(&Request::Shutdown);
@@ -1726,7 +1726,7 @@ fn server_metrics_count_aged_claims() {
     let claimed = server.handle(Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     match claimed {
         Response::Claimed { task: Some(c), .. } => {
@@ -1739,7 +1739,7 @@ fn server_metrics_count_aged_claims() {
     let claimed = server.handle(Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     match claimed {
         Response::Claimed { task: Some(c), .. } => {
@@ -1778,7 +1778,7 @@ fn get_result_and_status_see_durable_state_after_restart() {
         server.handle(Request::Claim {
             queue: "reports".into(),
             wait_secs: 0,
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
         }),
         Response::Claimed { task: Some(_), .. }
     ));
@@ -1857,7 +1857,7 @@ fn extend_claim_renews_lease_over_tcp() {
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     let first_deadline = match claimed {
         Response::Claimed { task: Some(c), .. } => c.claim_deadline,
@@ -1881,7 +1881,7 @@ fn extend_claim_renews_lease_over_tcp() {
         client.request(&Request::Claim {
             queue: "q".into(),
             wait_secs: 0,
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
         }),
         Response::Claimed { task: None, .. }
     ));
@@ -1913,7 +1913,7 @@ fn extend_claim_renews_lease_over_tcp() {
     client.request(&Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(
         client.request(&Request::ExtendClaim {
@@ -1947,7 +1947,7 @@ fn pause_blocks_claims_over_the_wire() {
         client.request(&Request::Claim {
             queue: "emails".into(),
             wait_secs: 0,
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
         }),
         Response::Claimed { task: None, .. }
     ));
@@ -1979,7 +1979,7 @@ fn pause_blocks_claims_over_the_wire() {
     match client.request(&Request::Claim {
         queue: "emails".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     }) {
         Response::Claimed {
             task: Some(claimed),
@@ -2024,7 +2024,7 @@ fn ack_many_and_fail_many_over_the_wire() {
     let claimed = client.request(&Request::ClaimMany {
         queue: "emails".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
         count: 3,
     });
     assert!(matches!(claimed, Response::ClaimedMany { tasks, .. } if tasks.len() == 3));
@@ -2082,7 +2082,7 @@ fn batch_ack_and_fail_stay_available_while_draining() {
     server.handle(Request::ClaimMany {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
         count: 2,
     });
     server.handle(Request::Shutdown);
@@ -2127,7 +2127,7 @@ fn list_tasks_over_tcp_filters_and_paginates() {
         client.request(&Request::Claim {
             queue: "q".into(),
             wait_secs: 0,
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
         }),
         Response::Claimed { task: Some(_), .. }
     ));
@@ -2214,7 +2214,7 @@ fn get_task_over_tcp_finds_live_and_dead_but_not_acked() {
         client.request(&Request::Claim {
             queue: "q".into(),
             wait_secs: 0,
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
         }),
         Response::Claimed { task: Some(_), .. }
     ));
@@ -2267,7 +2267,7 @@ fn get_task_over_tcp_finds_live_and_dead_but_not_acked() {
         let claimed = match client.request(&Request::Claim {
             queue: "q".into(),
             wait_secs: 0,
-            visibility_timeout_secs: 30,
+            visibility_timeout_secs: Some(30),
         }) {
             Response::Claimed { task: Some(c), .. } => c.task.id,
             other => panic!("unexpected claim response: {other:?}"),
@@ -2389,7 +2389,7 @@ fn queue_stats_over_tcp_reports_depth_totals_and_timing() {
     let claimed = match client.request(&Request::Claim {
         queue: "jobs".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     }) {
         Response::Claimed {
             task: Some(task), ..
@@ -2658,7 +2658,7 @@ fn schedule_firings_are_rate_limited_and_stamped() {
     let claimed = client.request(&Request::Claim {
         queue: "ticks".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     match claimed {
         Response::Claimed { task: Some(c), .. } => {
@@ -2702,7 +2702,7 @@ fn set_priority_reorders_claims_over_tcp() {
     let claimed = client.request(&Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     let claimed_id = match claimed {
         Response::Claimed { task: Some(c), .. } => c.task.id,
@@ -2769,7 +2769,7 @@ fn dump_and_import_round_trip_over_wire() {
     let claimed = client.request(&Request::Claim {
         queue: "src".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
     let failed = client.request(&Request::Fail {
@@ -2822,7 +2822,7 @@ fn dump_and_import_round_trip_over_wire() {
     let claimed = client.request(&Request::Claim {
         queue: "dst".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(matches!(claimed, Response::Claimed { task: Some(_), .. }));
     let dead = client.request(&Request::ListDead {
@@ -3092,7 +3092,7 @@ fn cancel_over_the_wire() {
     let resp = client.request(&Request::Claim {
         queue: "q".into(),
         wait_secs: 0,
-        visibility_timeout_secs: 30,
+        visibility_timeout_secs: Some(30),
     });
     assert!(
         matches!(resp, Response::Claimed { task: Some(ref t), .. } if t.task.id == "b"),
@@ -3145,4 +3145,142 @@ fn cancel_stays_available_while_draining() {
         queue: "emails".into(),
     });
     assert!(matches!(status, Response::Status { queued: 1, .. }));
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock before epoch")
+        .as_secs()
+}
+
+#[test]
+fn visibility_timeout_set_over_the_wire_and_reported_in_status() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("t1"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    // A fresh queue reports the 30 s default.
+    match client.request(&Request::Status {
+        queue: "emails".into(),
+    }) {
+        Response::Status {
+            visibility_timeout_secs,
+            ..
+        } => assert_eq!(visibility_timeout_secs, 30),
+        other => panic!("unexpected response: {other:?}"),
+    }
+    let set = client.request(&Request::SetVisibilityTimeout {
+        queue: "emails".into(),
+        secs: 300,
+    });
+    assert!(
+        matches!(set, Response::VisibilityTimeoutSet { secs: 300, .. }),
+        "got {set:?}"
+    );
+    match client.request(&Request::Status {
+        queue: "emails".into(),
+    }) {
+        Response::Status {
+            visibility_timeout_secs,
+            ..
+        } => assert_eq!(visibility_timeout_secs, 300),
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // A claim with no per-call timeout takes the queue's 300 s lease.
+    let before = now_secs();
+    match client.request(&Request::Claim {
+        queue: "emails".into(),
+        wait_secs: 0,
+        visibility_timeout_secs: None,
+    }) {
+        Response::Claimed {
+            task: Some(claimed),
+            ..
+        } => {
+            assert_eq!(claimed.task.id, "t1");
+            assert!(claimed.claim_deadline >= before + 300);
+            assert!(claimed.claim_deadline <= before + 302);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // An explicit per-call timeout overrides the queue's for one claim.
+    client.request(&Request::Enqueue {
+        queue: "emails".into(),
+        task: task("t2"),
+        delay_secs: 0,
+        ttl_secs: 0,
+    });
+    let before = now_secs();
+    match client.request(&Request::Claim {
+        queue: "emails".into(),
+        wait_secs: 0,
+        visibility_timeout_secs: Some(5),
+    }) {
+        Response::Claimed {
+            task: Some(claimed),
+            ..
+        } => {
+            assert_eq!(claimed.task.id, "t2");
+            assert!(claimed.claim_deadline >= before + 5);
+            assert!(claimed.claim_deadline <= before + 7);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    // Out of range is an error and leaves the configured timeout alone.
+    let bad = client.request(&Request::SetVisibilityTimeout {
+        queue: "emails".into(),
+        secs: 0,
+    });
+    assert!(matches!(bad, Response::Error { .. }), "got {bad:?}");
+    match client.request(&Request::Status {
+        queue: "emails".into(),
+    }) {
+        Response::Status {
+            visibility_timeout_secs,
+            ..
+        } => assert_eq!(visibility_timeout_secs, 300),
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+#[test]
+fn visibility_timeout_claim_many_uses_queue_timeout() {
+    let addr = start_server(Server::in_memory());
+    let mut client = Client::connect(&addr);
+    for id in ["a", "b"] {
+        client.request(&Request::Enqueue {
+            queue: "emails".into(),
+            task: task(id),
+            delay_secs: 0,
+            ttl_secs: 0,
+        });
+    }
+    assert!(matches!(
+        client.request(&Request::SetVisibilityTimeout {
+            queue: "emails".into(),
+            secs: 600,
+        }),
+        Response::VisibilityTimeoutSet { secs: 600, .. }
+    ));
+    let before = now_secs();
+    match client.request(&Request::ClaimMany {
+        queue: "emails".into(),
+        wait_secs: 0,
+        visibility_timeout_secs: None,
+        count: 2,
+    }) {
+        Response::ClaimedMany { tasks, .. } => {
+            assert_eq!(tasks.len(), 2);
+            for claimed in &tasks {
+                assert!(claimed.claim_deadline >= before + 600);
+                assert!(claimed.claim_deadline <= before + 602);
+            }
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
 }

@@ -91,11 +91,15 @@ pub enum Request {
     /// non-zero the server waits up to that many seconds for a task
     /// to become claimable before answering `None` (long-polling —
     /// see `docs/long-polling.md`); `wait_secs` above
-    /// [`MAX_WAIT_SECS`] is rejected.
+    /// [`MAX_WAIT_SECS`] is rejected. When
+    /// `visibility_timeout_secs` is omitted the server uses the
+    /// queue's configured timeout (see
+    /// [`Request::SetVisibilityTimeout`]); an explicit value
+    /// overrides it for this one claim only.
     Claim {
         queue: String,
-        #[serde(default = "default_visibility_timeout")]
-        visibility_timeout_secs: u64,
+        #[serde(default)]
+        visibility_timeout_secs: Option<u64>,
         #[serde(default)]
         wait_secs: u64,
     },
@@ -104,10 +108,12 @@ pub enum Request {
     /// than `count` when fewer tasks are ready. `wait_secs` works
     /// like on [`Request::Claim`]: the server waits for the *first*
     /// task and answers with whatever is ready then.
+    /// `visibility_timeout_secs` works like on [`Request::Claim`]:
+    /// omitted means the queue's configured timeout.
     ClaimMany {
         queue: String,
-        #[serde(default = "default_visibility_timeout")]
-        visibility_timeout_secs: u64,
+        #[serde(default)]
+        visibility_timeout_secs: Option<u64>,
         #[serde(default)]
         wait_secs: u64,
         count: usize,
@@ -302,6 +308,16 @@ pub enum Request {
     /// work, so it stays available while the server is draining.
     /// See `docs/queue-pause.md`.
     SetPaused { queue: String, paused: bool },
+    /// Set the per-queue visibility timeout (seconds) for `queue`:
+    /// the lease applied to claims that do not carry an explicit
+    /// per-call timeout. Creates the queue if needed. Answered by
+    /// [`Response::VisibilityTimeoutSet`]. The timeout is durable:
+    /// in durable mode it is journaled and survives restarts and
+    /// checkpoints. Out of range (1 s..=24 h) is rejected with an
+    /// error. A config change, not new work, so it stays available
+    /// while the server is draining. See
+    /// `docs/visibility-timeout.md`.
+    SetVisibilityTimeout { queue: String, secs: u64 },
     /// Change a queued task's priority. Answered by
     /// [`Response::PrioritySet`] with the old and the new priority,
     /// or an error when the id is unknown (including dead-lettered
@@ -529,6 +545,12 @@ pub enum Response {
         /// older servers (which had no pause).
         #[serde(default)]
         paused: bool,
+        /// The per-queue visibility timeout (seconds) applied to
+        /// claims without an explicit per-call timeout. Defaults
+        /// to 30 for responses from older servers (which had no
+        /// per-queue timeout).
+        #[serde(default = "default_visibility_timeout")]
+        visibility_timeout_secs: u64,
     },
     /// The live-task cap for a queue was set (or cleared).
     MaxDepthSet {
@@ -549,6 +571,11 @@ pub enum Response {
     PausedSet {
         queue: String,
         paused: bool,
+    },
+    /// The per-queue visibility timeout was set.
+    VisibilityTimeoutSet {
+        queue: String,
+        secs: u64,
     },
     /// A queued task's priority was changed; `old_priority` is what
     /// the task had before, `priority` is what it has now.
@@ -674,12 +701,12 @@ mod tests {
             },
             Request::Claim {
                 queue: "emails".into(),
-                visibility_timeout_secs: 60,
+                visibility_timeout_secs: Some(60),
                 wait_secs: 0,
             },
             Request::ClaimMany {
                 queue: "emails".into(),
-                visibility_timeout_secs: 60,
+                visibility_timeout_secs: Some(60),
                 wait_secs: 0,
                 count: 5,
             },
@@ -810,6 +837,10 @@ mod tests {
                 queue: "emails".into(),
                 paused: false,
             },
+            Request::SetVisibilityTimeout {
+                queue: "emails".into(),
+                secs: 300,
+            },
             Request::Shutdown,
             Request::Authenticate {
                 token: "hunter2".into(),
@@ -843,7 +874,9 @@ mod tests {
     }
 
     #[test]
-    fn claim_many_defaults_visibility_timeout() {
+    fn claim_many_defaults_visibility_timeout_to_queue_config() {
+        // An omitted timeout decodes to None: the server resolves it
+        // against the queue's configured timeout, not a hard-coded 30.
         let req = decode_request(r#"{"op":"claim_many","queue":"q","count":3}"#).unwrap();
         match req {
             Request::ClaimMany {
@@ -851,8 +884,34 @@ mod tests {
                 count,
                 ..
             } => {
-                assert_eq!(visibility_timeout_secs, 30);
+                assert_eq!(visibility_timeout_secs, None);
                 assert_eq!(count, 3);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn claim_explicit_visibility_timeout_parses() {
+        let req =
+            decode_request(r#"{"op":"claim","queue":"q","visibility_timeout_secs":120}"#).unwrap();
+        match req {
+            Request::Claim {
+                visibility_timeout_secs,
+                ..
+            } => assert_eq!(visibility_timeout_secs, Some(120)),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_visibility_timeout_decodes() {
+        let req =
+            decode_request(r#"{"op":"set_visibility_timeout","queue":"q","secs":300}"#).unwrap();
+        match req {
+            Request::SetVisibilityTimeout { queue, secs } => {
+                assert_eq!(queue, "q");
+                assert_eq!(secs, 300);
             }
             other => panic!("unexpected variant: {other:?}"),
         }
@@ -897,13 +956,15 @@ mod tests {
     }
 
     #[test]
-    fn claim_and_fail_use_defaults_when_omitted() {
+    fn claim_defaults_to_queue_timeout_when_omitted() {
+        // An omitted timeout decodes to None: the server resolves it
+        // against the queue's configured timeout.
         let req = decode_request(r#"{"op":"claim","queue":"q"}"#).unwrap();
         match req {
             Request::Claim {
                 visibility_timeout_secs,
                 ..
-            } => assert_eq!(visibility_timeout_secs, 30),
+            } => assert_eq!(visibility_timeout_secs, None),
             other => panic!("unexpected variant: {other:?}"),
         }
         let req = decode_request(r#"{"op":"fail","queue":"q","id":"t1"}"#).unwrap();
@@ -1039,6 +1100,7 @@ mod tests {
                 aging: AgingConfig::new(60, 2),
                 rate_limit: RateLimit::new(10.0, 5),
                 paused: true,
+                visibility_timeout_secs: 120,
             },
             Response::MaxDepthSet {
                 queue: "q".into(),
