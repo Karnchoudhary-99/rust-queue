@@ -34,6 +34,8 @@ pub enum QueueError {
     InvalidRateLimit(String),
     #[error("invalid aging config: {0}")]
     InvalidAging(String),
+    #[error("invalid labels: {0}")]
+    InvalidLabels(String),
     #[error("invalid claim extension: {0}")]
     InvalidExtension(String),
     #[error("invalid visibility timeout: {0}")]

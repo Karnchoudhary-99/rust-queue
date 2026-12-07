@@ -43,7 +43,7 @@ pub use schedule::{Schedule, ScheduleError, ScheduleRegistry};
 pub use server::Server;
 pub use stats::{QueueStats, TimingStats};
 pub use store::{QueueCounts, QueueStore, StoreError};
-pub use task::{Priority, Task, TaskState};
+pub use task::{Priority, Task, TaskState, MAX_LABELS, MAX_LABEL_LEN};
 #[cfg(feature = "tls")]
 pub use tls::{TlsClientConfig, TlsError};
 pub use worker::{
