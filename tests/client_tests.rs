@@ -2,8 +2,10 @@
 //! ephemeral port, the library [`Client`], and the [`Worker`] loop.
 use rust_queue::{
     Client, ClientError, HandlerError, Priority, Server, Task, TaskState, Worker, WorkerConfig,
+    WorkerError, MAX_CONCURRENCY,
 };
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -119,6 +121,133 @@ fn worker_long_poll_waits_for_task() {
     // The worker waited server-side instead of spinning on empty
     // claims: the run took at least until the task arrived.
     assert!(start.elapsed() >= Duration::from_millis(500));
+}
+
+#[test]
+fn worker_concurrent_processes_tasks_in_parallel() {
+    let addr = start_server(Server::in_memory());
+    let mut producer = connect(&addr);
+    for i in 0..8 {
+        producer
+            .enqueue("jobs", task(&format!("t{i}")))
+            .expect("enqueue");
+    }
+    // The handler tracks how many of its own invocations overlap,
+    // independently of the worker's peak_in_flight stat.
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let handler_peak = Arc::new(AtomicUsize::new(0));
+    let in_flight_h = Arc::clone(&in_flight);
+    let handler_peak_h = Arc::clone(&handler_peak);
+    let config = WorkerConfig {
+        queue: "jobs".to_string(),
+        concurrency: 4,
+        poll_interval: Duration::from_millis(10),
+        max_tasks: Some(8),
+        ..WorkerConfig::default()
+    };
+    let mut worker = Worker::new(worker_client(&addr), config);
+    let start = std::time::Instant::now();
+    let stats = worker
+        .run_concurrent(move |_: &Task| {
+            let n = in_flight_h.fetch_add(1, Ordering::SeqCst) + 1;
+            handler_peak_h.fetch_max(n, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            in_flight_h.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .expect("worker run");
+    let elapsed = start.elapsed();
+    assert_eq!((stats.processed, stats.acked), (8, 8));
+    assert!(
+        stats.peak_in_flight >= 2,
+        "peak_in_flight {}",
+        stats.peak_in_flight
+    );
+    assert!(
+        handler_peak.load(Ordering::SeqCst) >= 2,
+        "handlers never overlapped"
+    );
+    // Sequential would take at least 8 x 200 ms = 1.6 s; four
+    // threads should finish in about 400 ms. The 1.4 s bar leaves
+    // generous headroom for a loaded machine while still proving
+    // the work overlapped.
+    assert!(
+        elapsed < Duration::from_millis(1400),
+        "elapsed {elapsed:?} — no parallelism"
+    );
+}
+
+#[test]
+fn worker_concurrent_drains_after_in_flight_task() {
+    let addr = start_server(Server::in_memory());
+    let mut producer = connect(&addr);
+    producer.enqueue("jobs", task("slow")).expect("enqueue");
+    let config = WorkerConfig {
+        queue: "jobs".to_string(),
+        concurrency: 2,
+        poll_interval: Duration::from_millis(10),
+        ..WorkerConfig::default()
+    };
+    let mut worker = Worker::new(worker_client(&addr), config);
+    let shutdown = worker.shutdown_handle();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        shutdown.request();
+    });
+    let stats = worker
+        .run_concurrent(|_: &Task| {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(())
+        })
+        .expect("worker run");
+    // The drain was requested mid-handler: the in-flight task still
+    // ran to completion and was acked, and no second task was
+    // claimed after it.
+    assert_eq!((stats.processed, stats.acked), (1, 1));
+    assert!(stats.drained);
+}
+
+#[test]
+fn worker_concurrent_rejects_bad_concurrency() {
+    let addr = start_server(Server::in_memory());
+    for bad in [0, MAX_CONCURRENCY + 1] {
+        let config = WorkerConfig {
+            queue: "jobs".to_string(),
+            concurrency: bad,
+            ..WorkerConfig::default()
+        };
+        let mut worker = Worker::new(worker_client(&addr), config);
+        let err = worker.run_concurrent(|_: &Task| Ok(())).unwrap_err();
+        assert!(
+            matches!(err, WorkerError::Config(_)),
+            "concurrency {bad}: got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn worker_concurrent_counts_failures() {
+    let addr = start_server(Server::in_memory());
+    let mut producer = connect(&addr);
+    for i in 0..4 {
+        producer
+            .enqueue("jobs", task(&format!("f{i}")))
+            .expect("enqueue");
+    }
+    let config = WorkerConfig {
+        queue: "jobs".to_string(),
+        concurrency: 2,
+        poll_interval: Duration::from_millis(10),
+        max_tasks: Some(4),
+        ..WorkerConfig::default()
+    };
+    let mut worker = Worker::new(worker_client(&addr), config);
+    let stats = worker
+        .run_concurrent(|_: &Task| Err(HandlerError::retry("boom")))
+        .expect("worker run");
+    // Each task failed once (its retry policy puts it back after a
+    // backoff, so no task is claimed twice within this run).
+    assert_eq!((stats.processed, stats.failed, stats.acked), (4, 4, 0));
 }
 
 #[test]

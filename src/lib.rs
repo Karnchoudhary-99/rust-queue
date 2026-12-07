@@ -46,4 +46,6 @@ pub use store::{QueueCounts, QueueStore, StoreError};
 pub use task::{Priority, Task, TaskState};
 #[cfg(feature = "tls")]
 pub use tls::{TlsClientConfig, TlsError};
-pub use worker::{HandlerError, Worker, WorkerConfig, WorkerError, WorkerShutdown, WorkerStats};
+pub use worker::{
+    HandlerError, Worker, WorkerConfig, WorkerError, WorkerShutdown, WorkerStats, MAX_CONCURRENCY,
+};
