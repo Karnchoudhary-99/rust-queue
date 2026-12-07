@@ -123,6 +123,49 @@ impl Client {
         })
     }
 
+    /// Connect to a server that requires authentication (see
+    /// `docs/auth.md`), with [`DEFAULT_TIMEOUT`] read/write
+    /// timeouts. Authenticates immediately after connecting: the
+    /// first request on the connection is `authenticate`, so a wrong
+    /// token fails here, before any queue op is attempted. On a
+    /// server without a token configured this works too — the server
+    /// accepts any token when auth is off.
+    pub fn connect_auth(addr: &str, token: &str) -> Result<Self, ClientError> {
+        Self::connect_timeout_auth(addr, DEFAULT_TIMEOUT, token)
+    }
+
+    /// Like [`Client::connect_auth`], with explicit read/write
+    /// timeouts.
+    pub fn connect_timeout_auth(
+        addr: &str,
+        timeout: Duration,
+        token: &str,
+    ) -> Result<Self, ClientError> {
+        let mut client = Self::connect_timeout(addr, timeout)?;
+        client.authenticate(token)?;
+        Ok(client)
+    }
+
+    /// Authenticate this connection with the server's shared secret.
+    /// Send this as the first request on a protected server; a wrong
+    /// token fails with [`ClientError::Server`] ("authentication
+    /// failed") and the server closes the connection, so the client
+    /// must be dropped and reconnected. On a server without a token
+    /// configured any token authenticates. Exposed so raw-socket
+    /// callers and demos can authenticate an already-open
+    /// connection; [`Client::connect_auth`] does this for you.
+    pub fn authenticate(&mut self, token: &str) -> Result<(), ClientError> {
+        match Self::ok_or_server(self.request(&Request::Authenticate {
+            token: token.to_string(),
+        })?)? {
+            Response::Authenticated => Ok(()),
+            other => Err(ClientError::UnexpectedResponse {
+                expected: "authenticated",
+                got: Box::new(other),
+            }),
+        }
+    }
+
     /// The address this client is connected to, as passed to
     /// [`Client::connect`]. A heartbeat thread uses it to open a
     /// second connection to the same server.
