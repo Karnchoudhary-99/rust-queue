@@ -32,8 +32,8 @@
 use crate::client::{Client, ClientError};
 use crate::task::{Task, TaskState};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -123,7 +123,9 @@ pub struct WorkerConfig {
     /// concurrency above 1, `max_tasks` is a soft cap: up to
     /// `concurrency - 1` extra tasks may be processed past it,
     /// because threads claim in parallel and each checks the budget
-    /// before its own claim.
+    /// before its own claim. [`Worker::run`] stays sequential
+    /// whatever this is set to — concurrency only applies to
+    /// `run_concurrent`.
     pub concurrency: usize,
     /// Give up after this many transport errors in a row.
     pub max_consecutive_errors: usize,
@@ -340,6 +342,175 @@ fn start_heartbeat(
     Some((stop, handle))
 }
 
+/// State shared by the threads of one concurrent run: atomic run
+/// totals, the drain flag, and the first fatal transport error.
+/// Everything a thread needs that the sequential loop kept in
+/// `self` lives here, so no `&mut Worker` crosses a thread.
+struct ConcurrentShared {
+    config: WorkerConfig,
+    shutdown: WorkerShutdown,
+    processed: AtomicUsize,
+    acked: AtomicUsize,
+    failed: AtomicUsize,
+    dead: AtomicUsize,
+    errors: AtomicUsize,
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
+    /// First transport error that exhausted a thread's retries (or a
+    /// failed connect). Once set, every thread stops claiming and
+    /// the run fails with it — the same fail-fast the sequential
+    /// loop has when its client gives up.
+    fatal: Mutex<Option<ClientError>>,
+}
+
+impl ConcurrentShared {
+    /// True when a drain was requested via the shutdown handle or
+    /// when the configured stop file exists — the same rule the
+    /// sequential loop uses, shared so every thread sees it.
+    fn drain_requested(&self) -> bool {
+        self.shutdown.is_requested()
+            || self
+                .config
+                .stop_file
+                .as_ref()
+                .map(|p| p.exists())
+                .unwrap_or(false)
+    }
+
+    fn stats(&self) -> WorkerStats {
+        WorkerStats {
+            processed: self.processed.load(Ordering::SeqCst),
+            acked: self.acked.load(Ordering::SeqCst),
+            failed: self.failed.load(Ordering::SeqCst),
+            dead: self.dead.load(Ordering::SeqCst),
+            errors: self.errors.load(Ordering::SeqCst),
+            peak_in_flight: self.peak_in_flight.load(Ordering::SeqCst),
+            drained: self.drain_requested(),
+        }
+    }
+}
+
+/// One thread of a concurrent run: the sequential loop's body, minus
+/// the `&mut self`. Each thread owns its own connection (a `Client`
+/// is a single TCP stream), claims, runs the shared handler, and
+/// acks/fails on that connection. Transport errors behave like the
+/// sequential loop — retry a few times, then fail the run — except
+/// the failure is recorded in `shared.fatal` so the other threads
+/// stop claiming too instead of working on a dead server.
+fn concurrent_thread<G>(shared: Arc<ConcurrentShared>, handler: Arc<G>, addr: String)
+where
+    G: Fn(&Task) -> Result<Option<serde_json::Value>, HandlerError> + Send + Sync,
+{
+    let mut client = match connect_like(&shared.config, &addr) {
+        Ok(client) => client,
+        Err(e) => {
+            *shared.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+            return;
+        }
+    };
+    let mut consecutive_errors = 0usize;
+    loop {
+        if shared.drain_requested()
+            || shared
+                .fatal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            break;
+        }
+        if let Some(max) = shared.config.max_tasks {
+            if shared.processed.load(Ordering::SeqCst) >= max {
+                break;
+            }
+        }
+        let claimed = match shared.config.long_poll_secs {
+            Some(wait) => client.claim_wait(
+                &shared.config.queue,
+                shared.config.visibility_timeout_secs,
+                wait.as_secs(),
+            ),
+            None => client.claim(&shared.config.queue, shared.config.visibility_timeout_secs),
+        };
+        match claimed {
+            Ok(Some(claimed)) => {
+                consecutive_errors = 0;
+                shared.processed.fetch_add(1, Ordering::SeqCst);
+                let in_flight = shared.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                shared.peak_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+                let id = claimed.task.id.clone();
+                // The heartbeat runs while the handler runs, then
+                // stops before the ack/fail — the ack must not race
+                // an extension of a task that is already done.
+                let heartbeat = start_heartbeat(&shared.config, &addr, &id);
+                let outcome = handler(&claimed.task);
+                if let Some((stop, handle)) = heartbeat {
+                    stop.store(true, Ordering::SeqCst);
+                    let _ = handle.join();
+                }
+                // An ack/fail error fails the run, like the
+                // sequential loop's `?` — the task itself is not
+                // lost: its visibility timeout requeues it.
+                let mut fatal: Option<ClientError> = None;
+                match outcome {
+                    Ok(result) => match client.ack_with_result(&shared.config.queue, &id, result) {
+                        Ok(_stored) => {
+                            shared.acked.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(e) => fatal = Some(e),
+                    },
+                    Err(e) => {
+                        let kind = if e.retry { "retryable" } else { "permanent" };
+                        eprintln!("rq-worker: task {id} failed ({kind}): {}", e.message);
+                        let state = match shared.config.backoff_secs {
+                            Some(backoff) => client.fail(&shared.config.queue, &id, backoff),
+                            // No worker-level override: the server
+                            // applies the task's own retry policy.
+                            None => client.fail_with_policy(&shared.config.queue, &id),
+                        };
+                        match state {
+                            Ok(state) => {
+                                shared.failed.fetch_add(1, Ordering::SeqCst);
+                                if state == TaskState::Dead {
+                                    shared.dead.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            Err(e) => fatal = Some(e),
+                        }
+                    }
+                }
+                shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+                if let Some(e) = fatal {
+                    *shared.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                    break;
+                }
+            }
+            Ok(None) => {
+                consecutive_errors = 0;
+                // A long-poll already waited server-side; sleeping
+                // again would double the idle delay between tasks.
+                // Plain polling still sleeps poll_interval.
+                if shared.config.long_poll_secs.is_none() {
+                    std::thread::sleep(shared.config.poll_interval);
+                }
+            }
+            Err(e) => {
+                consecutive_errors += 1;
+                shared.errors.fetch_add(1, Ordering::SeqCst);
+                eprintln!(
+                    "rq-worker: claim error ({consecutive_errors}/{}): {e}",
+                    shared.config.max_consecutive_errors
+                );
+                if consecutive_errors >= shared.config.max_consecutive_errors {
+                    *shared.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                    break;
+                }
+                std::thread::sleep(shared.config.poll_interval);
+            }
+        }
+    }
+}
+
 impl Worker {
     pub fn new(client: Client, config: WorkerConfig) -> Self {
         Self {
@@ -506,6 +677,94 @@ impl Worker {
                 }
             }
         }
+        if self.stats.processed > 0 {
+            self.stats.peak_in_flight = 1;
+        }
         Ok(self.stats)
+    }
+
+    /// Like [`Worker::run`], but the handler runs on
+    /// [`WorkerConfig::concurrency`] threads at once, each with its
+    /// own connection (see [`connect_like`]). A task is still claimed
+    /// by exactly one thread, and a drain still finishes every
+    /// in-flight task before the run returns — the threads join, so
+    /// nothing is cut short. `max_tasks` is a soft cap here (see the
+    /// `concurrency` docs): up to `concurrency - 1` extra tasks may
+    /// be processed past it.
+    pub fn run_concurrent<F>(&mut self, handler: F) -> Result<WorkerStats, WorkerError>
+    where
+        F: Fn(&Task) -> Result<(), HandlerError> + Send + Sync + 'static,
+    {
+        self.run_concurrent_inner(move |task| handler(task).map(|()| None))
+    }
+
+    /// Like [`Worker::run_with_result`], but concurrent — see
+    /// [`Worker::run_concurrent`].
+    pub fn run_concurrent_with_result<F>(&mut self, handler: F) -> Result<WorkerStats, WorkerError>
+    where
+        F: Fn(&Task) -> Result<Option<serde_json::Value>, HandlerError> + Send + Sync + 'static,
+    {
+        self.run_concurrent_inner(handler)
+    }
+
+    /// The shared loop behind [`Worker::run_concurrent`] and
+    /// [`Worker::run_concurrent_with_result`]: the handler's `Ok`
+    /// carries an optional result value to store on ack.
+    fn run_concurrent_inner<G>(&mut self, handler: G) -> Result<WorkerStats, WorkerError>
+    where
+        G: Fn(&Task) -> Result<Option<serde_json::Value>, HandlerError> + Send + Sync + 'static,
+    {
+        if self.config.concurrency == 0 || self.config.concurrency > MAX_CONCURRENCY {
+            return Err(WorkerError::Config(format!(
+                "concurrency must be 1..={MAX_CONCURRENCY}, got {}",
+                self.config.concurrency
+            )));
+        }
+        if self.config.concurrency == 1 {
+            // One thread is the sequential loop: same stats, same
+            // error behaviour, no thread-spawn overhead.
+            return self.run_inner(handler);
+        }
+        let shared = Arc::new(ConcurrentShared {
+            config: self.config.clone(),
+            shutdown: self.shutdown.clone(),
+            processed: AtomicUsize::new(0),
+            acked: AtomicUsize::new(0),
+            failed: AtomicUsize::new(0),
+            dead: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
+            fatal: Mutex::new(None),
+        });
+        let handler = Arc::new(handler);
+        let addr = self.client.addr().to_string();
+        let mut handles = Vec::with_capacity(self.config.concurrency);
+        for _ in 0..self.config.concurrency {
+            let shared = Arc::clone(&shared);
+            let handler = Arc::clone(&handler);
+            let addr = addr.clone();
+            handles.push(std::thread::spawn(move || {
+                concurrent_thread(shared, handler, addr);
+            }));
+        }
+        for handle in handles {
+            // A handler panic must not hang the run: the thread is
+            // already gone, the task it held reappears when its
+            // visibility timeout expires, and the other threads keep
+            // working. Join errors are swallowed for the same reason
+            // the sequential loop never panics on a handler — the
+            // run's stats still report what was processed.
+            let _ = handle.join();
+        }
+        if let Some(e) = shared
+            .fatal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Err(WorkerError::Client(e));
+        }
+        Ok(shared.stats())
     }
 }
