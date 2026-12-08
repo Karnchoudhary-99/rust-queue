@@ -3,7 +3,7 @@
 A Redis-style distributed task queue in Rust — named queues, priority
 claiming, visibility timeouts, retries with backoff, and dead-lettering.
 
-> **Status:** in progress (project #42 of the portfolio program).
+> **Status:** complete — project #42 of the portfolio program (public since 2026-12-08).
 
 ## Roadmap
 
@@ -18,8 +18,8 @@ claiming, visibility timeouts, retries with backoff, and dead-lettering.
 
 ## Depth (post-roadmap hardening)
 
-The roadmap is complete; the pace rule holds the public flip until
-~Dec 8–10, so the extra days go into depth, not an early flip:
+The roadmap is complete, and the depth phase hardened it further before
+the public flip on 2026-12-08 (pace rule: minimum 5–7 days per project):
 
 - [x] Dead-letter management (2026-12-04): list / requeue / discard /
   purge-dead / purge-queue over the wire, on the typed client, and on
